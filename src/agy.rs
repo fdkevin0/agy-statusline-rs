@@ -3,6 +3,7 @@
 
 pub mod db;
 pub mod hub;
+pub(crate) mod model;
 pub mod paths;
 pub mod protobuf;
 pub mod quota;

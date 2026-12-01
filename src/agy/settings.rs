@@ -6,10 +6,38 @@ use std::path::{self, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::sys::fmt::sanitize_inline_text;
 use crate::sys::fs::{atomic_write_preserving_mode, read_bounded_file_to_string};
 
 /// Maximum size accepted when loading AGY `settings.json`.
 const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Custom Orchestrator role configuration persisted in AGY `settings.json` (`>= 1.5.14`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OrchestratorSettings {
+    /// Custom planner model display label or slug (omitted when using AGY's default).
+    pub(crate) planner: Option<String>,
+    /// Custom executor model display label or slug (omitted when using AGY's default).
+    pub(crate) executor: Option<String>,
+}
+
+fn sanitize_optional_setting(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_inline_text).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn extract_orchestrator_settings(
+    root: &Map<String, Value>,
+) -> Option<OrchestratorSettings> {
+    let obj = root.get("orchestrator").and_then(Value::as_object)?;
+    let planner = sanitize_optional_setting(obj.get("planner").and_then(Value::as_str));
+    let executor = sanitize_optional_setting(obj.get("executor").and_then(Value::as_str));
+    (planner.is_some() || executor.is_some()).then_some(OrchestratorSettings { planner, executor })
+}
+
+pub(crate) fn read_orchestrator_settings(cli_dir: &Path) -> Option<OrchestratorSettings> {
+    let map = read_settings_object(&cli_dir.join("settings.json"), true).ok()?;
+    extract_orchestrator_settings(&map)
+}
 
 /// Resolves the preferred binary path to register in AGY `settings.json`.
 ///
@@ -62,9 +90,12 @@ pub(crate) fn read_settings_object(
     allow_missing: bool,
 ) -> io::Result<Map<String, Value>> {
     match read_bounded_file_to_string(settings_path, MAX_SETTINGS_FILE_BYTES) {
-        Ok(content) if content.trim().is_empty() => Ok(Map::new()),
         Ok(content) => {
-            let parsed: Value = serde_json::from_str(&content).map_err(|e| {
+            let trimmed_bom = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            if trimmed_bom.trim().is_empty() {
+                return Ok(Map::new());
+            }
+            let parsed: Value = serde_json::from_str(trimmed_bom).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid JSON in {}: {e}", settings_path.display()),
@@ -182,5 +213,62 @@ mod tests {
             Value::String("/bin/agy-statusline".to_string())
         );
         assert_eq!(obj["statusLine"]["stack_with_default"], Value::Bool(true));
+    }
+
+    #[test]
+    fn extract_orchestrator_settings_sanitizes_and_preserves_on_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        fs::write(
+            &settings,
+            "\u{feff}{\n  \"model\": \"Orchestrator (Neon)\",\n  \"orchestrator\": {\n    \"planner\": \"  Gemini 4 Carbon (High) \",\n    \"executor\": \"\"\n  },\n  \"effortByBase\": {\n    \"gemini-4-carbon\": \"high\"\n  }\n}",
+        )
+        .unwrap();
+
+        let root = read_settings_object(&settings, false).unwrap();
+        assert_eq!(
+            extract_orchestrator_settings(&root),
+            Some(OrchestratorSettings {
+                planner: Some("Gemini 4 Carbon (High)".to_string()),
+                executor: None,
+            })
+        );
+
+        let mut ansi_sanitized = Map::new();
+        ansi_sanitized.insert(
+            "orchestrator".to_string(),
+            serde_json::json!({
+                "planner": "\x1b[31m  \x1b[0m",
+                "executor": "\x1b[32mClaude Sonnet 5.5\t(Medium)\x1b[0m"
+            }),
+        );
+        assert_eq!(
+            extract_orchestrator_settings(&ansi_sanitized),
+            Some(OrchestratorSettings {
+                planner: None,
+                executor: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+            })
+        );
+
+        let mut empty = Map::new();
+        empty.insert(
+            "orchestrator".to_string(),
+            serde_json::json!({"planner": " \x1b[31m\x1b[0m ", "executor": ""}),
+        );
+        assert_eq!(extract_orchestrator_settings(&empty), None);
+
+        apply_statusline_config(&settings, Path::new("/bin/agy-statusline"), false).unwrap();
+        let updated = read_settings_object(&settings, false).unwrap();
+        assert_eq!(
+            updated["orchestrator"],
+            serde_json::json!({
+                "planner": "  Gemini 4 Carbon (High) ",
+                "executor": ""
+            })
+        );
+        assert_eq!(
+            updated["effortByBase"],
+            serde_json::json!({"gemini-4-carbon": "high"})
+        );
     }
 }

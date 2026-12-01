@@ -16,7 +16,7 @@ use crate::statusline::metrics::{
     resolve_quota_views_for_map, valid_cache_usage, CreditView, QuotaView,
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
-use crate::statusline::{valid_cost_usd, QuotaBucket, StatuslinePayload};
+use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
 use crate::sys::time::unix_now_secs;
 
 use emit::{compute_geometry, StyleGeometry};
@@ -32,6 +32,7 @@ enum CompactStage {
     CtxDropLimit,
     CtxCollapseBar,
     ModelAbbreviate,
+    ModelDropEffort,
     ModelTruncate,
     AccountDropDomain,
     TitleTruncate,
@@ -139,6 +140,7 @@ pub(crate) struct RenderExtras<'a> {
     pub(crate) quota_history: Option<&'a BTreeMap<String, BucketHistory>>,
     pub(crate) plan_tier_override: Option<&'a str>,
     pub(crate) ai_credits_fallback: Option<i64>,
+    pub(crate) resolved_model: Option<&'a ResolvedModel>,
 }
 
 struct RenderContext<'a> {
@@ -157,7 +159,14 @@ struct RenderContext<'a> {
     layout_has_quota_5h: bool,
     layout_has_quota_weekly: bool,
     plan_tier_override: Option<&'a str>,
+    resolved_model: Option<&'a ResolvedModel>,
     git: &'a GitInfo,
+}
+
+struct ResolvedQuotas {
+    quota_5h: Option<QuotaView>,
+    quota_weekly: Option<QuotaView>,
+    primary_credit: Option<CreditView>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -165,8 +174,8 @@ impl<'a> RenderContext<'a> {
         payload: &StatuslinePayload,
         meta: &SessionMetadata,
         git: &'a GitInfo,
-        (quota_5h, quota_weekly): (Option<QuotaView>, Option<QuotaView>),
-        primary_credit: Option<CreditView>,
+        quotas: ResolvedQuotas,
+        resolved_model: Option<&'a ResolvedModel>,
         extras: &RenderExtras<'a>,
         cfg: &LayoutConfig,
     ) -> Self {
@@ -236,12 +245,13 @@ impl<'a> RenderContext<'a> {
             ttft_secs: meta.ttft_secs.filter(|t| t.is_finite() && *t >= 0.0),
             thinking_tokens: meta.thinking_tokens.filter(|&t| t > 0),
             cost,
-            quota_5h,
-            quota_weekly,
-            primary_credit,
+            quota_5h: quotas.quota_5h,
+            quota_weekly: quotas.quota_weekly,
+            primary_credit: quotas.primary_credit,
             layout_has_quota_5h,
             layout_has_quota_weekly,
             plan_tier_override: extras.plan_tier_override,
+            resolved_model,
             git,
         }
     }
@@ -311,11 +321,17 @@ fn layout_statusline_rows<'a>(
     now_unix_secs: u64,
     cfg: &'a LayoutConfig,
 ) -> (Renderer<'a>, Vec<Vec<Vec<Segment>>>) {
+    let fallback_model = extras
+        .resolved_model
+        .is_none()
+        .then(|| payload.model.as_ref().and_then(ResolvedModel::from_payload))
+        .flatten();
+    let active_model = extras.resolved_model.or(fallback_model.as_ref());
     let effective_quota = extras
         .quota_override
         .or_else(|| payload.quota.as_ref().filter(|q| !q.is_empty()));
-    let quotas = effective_quota.map_or((None, None), |q| {
-        resolve_quota_views_for_map(payload, q, extras.quota_history, now_unix_secs)
+    let (quota_5h, quota_weekly) = effective_quota.map_or((None, None), |q| {
+        resolve_quota_views_for_map(active_model, q, extras.quota_history, now_unix_secs)
     });
     let primary_credit = effective_quota
         .and_then(|q| resolve_primary_credit_from_map(q, now_unix_secs))
@@ -328,8 +344,21 @@ fn layout_statusline_rows<'a>(
                 severity: classify_credit_severity(amt),
             })
         });
+    let resolved_quotas = ResolvedQuotas {
+        quota_5h,
+        quota_weekly,
+        primary_credit,
+    };
     let renderer = Renderer::new(cfg);
-    let ctx = RenderContext::build(payload, meta, git, quotas, primary_credit, extras, cfg);
+    let ctx = RenderContext::build(
+        payload,
+        meta,
+        git,
+        resolved_quotas,
+        active_model,
+        extras,
+        cfg,
+    );
     let max_width = cfg.responsive.then_some(payload.terminal_width).flatten();
 
     let rows = cfg
@@ -2319,6 +2348,121 @@ mod tests {
         assert!(
             raw_cache_crit.contains("\x1b[1m\x1b[38;5;203m◈ cache 10.0%"),
             "raw_cache_crit: {raw_cache_crit:?}"
+        );
+    }
+
+    #[test]
+    fn renders_custom_orchestrator_variants_and_compaction() {
+        use crate::agy::db::OrchestratorPhase;
+        use crate::statusline::ResolvedModel;
+
+        let orch_placeholder = || {
+            Some(ModelInfo {
+                id: Some("gemini-pro-orchestrator-neon".to_string()),
+                display_name: Some("Orchestrator (Neon)".to_string()),
+                effort: None,
+            })
+        };
+
+        let mut cfg = LayoutConfig::preset_minimal();
+        cfg.rows = vec![vec![WidgetId::Model]];
+        cfg.theme = ThemeStyle::Mono;
+        cfg.glyph_mode = GlyphMode::Unicode;
+        cfg.no_color = true;
+        cfg.responsive = false;
+
+        let render_orch = |payload: &StatuslinePayload,
+                           resolved: Option<&ResolvedModel>,
+                           layout: &LayoutConfig|
+         -> String {
+            let mut out = Vec::new();
+            write_statusline_with(
+                payload,
+                &SessionMetadata::default(),
+                &GitInfo::default(),
+                &RenderExtras {
+                    resolved_model: resolved,
+                    ..Default::default()
+                },
+                0,
+                layout,
+                &mut out,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        // 1) Active Planner + ModelAbbreviate + ModelDropEffort compaction.
+        let planner_model = ResolvedModel {
+            phase: Some(OrchestratorPhase::Planner),
+            display_name: Some("Gemini 4 Carbon".to_string()),
+            effort: Some("high".to_string()),
+            quota_id: None,
+        };
+        let wide_payload = StatuslinePayload {
+            model: orch_placeholder(),
+            terminal_width: Some(30),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_orch(&wide_payload, Some(&planner_model), &cfg),
+            "Orch·P · Gemini 4 Carbon · high\n"
+        );
+        let mut ascii_cfg = cfg.clone();
+        ascii_cfg.glyph_mode = GlyphMode::Ascii;
+        assert_eq!(
+            render_orch(&wide_payload, Some(&planner_model), &ascii_cfg),
+            "Orch-P / Gemini 4 Carbon / high\n"
+        );
+        let mut resp_cfg = cfg.clone();
+        resp_cfg.responsive = true;
+        assert_eq!(
+            render_orch(&wide_payload, Some(&planner_model), &resp_cfg),
+            "Orch·P · G4 Carbon · high\n"
+        );
+        let drop_effort_payload = StatuslinePayload {
+            model: orch_placeholder(),
+            terminal_width: Some(18),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_orch(&drop_effort_payload, Some(&planner_model), &resp_cfg),
+            "Orch·P · G4 Carbon\n"
+        );
+
+        // 2) Active Executor role indicator + effort compaction.
+        let executor_model = ResolvedModel {
+            phase: Some(OrchestratorPhase::Executor),
+            display_name: Some("Claude Sonnet 5.5".to_string()),
+            effort: Some("medium".to_string()),
+            quota_id: Some("claude-sonnet-5-5".to_string()),
+        };
+        assert_eq!(
+            render_orch(&wide_payload, Some(&executor_model), &cfg),
+            "Orch·E · Claude Sonnet 5.5 · medium\n"
+        );
+        assert_eq!(
+            render_orch(&wide_payload, Some(&executor_model), &ascii_cfg),
+            "Orch-E / Claude Sonnet 5.5 / medium\n"
+        );
+        assert_eq!(
+            render_orch(&wide_payload, Some(&executor_model), &resp_cfg),
+            "Orch·E · CSonnet 5.5 · med\n"
+        );
+
+        // 3) Embedded parenthetical effort compacts consistently with separate `effort` under narrow cols.
+        let embedded_narrow = StatuslinePayload {
+            model: Some(ModelInfo {
+                id: Some("gemini-4-carbon".to_string()),
+                display_name: Some("Gemini 4 Carbon (High)".to_string()),
+                effort: None,
+            }),
+            terminal_width: Some(11),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_orch(&embedded_narrow, None, &resp_cfg),
+            "G4 Carbon\n"
         );
     }
 }

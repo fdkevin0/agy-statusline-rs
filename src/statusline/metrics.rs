@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agy::quota::{BucketHistory, BurnProjection};
-use crate::statusline::{QuotaBucket, StatuslinePayload};
+use crate::statusline::{QuotaBucket, ResolvedModel, StatuslinePayload};
 use crate::sys::fmt::{format_duration_compact, tokenize_alnum_lower};
 use crate::sys::time::{parse_rfc3339_unix_secs, SECS_PER_DAY as SECS_PER_DAY_I64, SECS_PER_HOUR};
 
@@ -67,23 +67,10 @@ pub(crate) struct CreditView {
 /// Canonical model pool classification for multi-pool summaries (`doctor` and `stats`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum QuotaPoolKind {
-    Gemini,
-    Argon,
-    Carbon,
+    ProviderBase,
+    ProviderQualified,
     ThirdParty,
     Other,
-}
-
-impl QuotaPoolKind {
-    pub(crate) fn display_name(self) -> &'static str {
-        match self {
-            Self::Gemini => "Gemini",
-            Self::Argon => "Argon",
-            Self::Carbon => "Carbon",
-            Self::ThirdParty => "Claude/3P",
-            Self::Other => "Other",
-        }
-    }
 }
 
 /// Grouped short-window and multi-day quota views for a single model pool.
@@ -170,7 +157,7 @@ pub(crate) fn format_quota_pct(remaining_pct: f64) -> String {
     }
 }
 
-fn parse_window_token(token: &str) -> Option<(u64, String)> {
+pub(crate) fn parse_window_token(token: &str) -> Option<(u64, String)> {
     match token {
         "hourly" | "hour" => return Some((SECS_PER_HOUR, "1h".to_string())),
         "daily" | "day" => return Some((SECS_PER_DAY, "1d".to_string())),
@@ -191,26 +178,61 @@ fn parse_window_token(token: &str) -> Option<(u64, String)> {
     None
 }
 
+/// Parses an adjacent `(number | "five", unit)` window token pair at `idx`, falling back to
+/// single-token [`parse_window_token`]. Returns `(window_secs, win_short, tokens_consumed)`.
+pub(crate) fn parse_window_tokens_at(
+    tokens: &[String],
+    idx: usize,
+) -> Option<(u64, String, usize)> {
+    if let (Some(num_tok), Some(unit_tok)) = (tokens.get(idx), tokens.get(idx + 1)) {
+        let count = if num_tok == "five" {
+            Some(5u64)
+        } else {
+            num_tok.parse::<u64>().ok().filter(|&n| n > 0)
+        };
+        if let Some(n) = count {
+            let pair = match unit_tok.as_str() {
+                "h" | "hr" | "hrs" | "hour" | "hours" => {
+                    n.checked_mul(SECS_PER_HOUR).map(|s| (s, format!("{n}h")))
+                }
+                "d" | "day" | "days" => n.checked_mul(SECS_PER_DAY).map(|s| (s, format!("{n}d"))),
+                _ => None,
+            };
+            if let Some((secs, short)) = pair {
+                return Some((secs, short, 2));
+            }
+        }
+    }
+    parse_window_token(tokens.get(idx)?).map(|(secs, short)| (secs, short, 1))
+}
+
 fn parse_bucket_descriptor(key: &str) -> Option<BucketDescriptor> {
     let mut window_info: Option<(u64, String)> = None;
     let mut is_3p = false;
     let mut non_3p_tokens = Vec::new();
+    let tokens = tokenize_alnum_lower(key);
+    let mut i = 0;
 
-    for tok in tokenize_alnum_lower(key) {
-        if let Some(parsed) = parse_window_token(&tok) {
+    while i < tokens.len() {
+        if let Some((secs, short, consumed)) = parse_window_tokens_at(&tokens, i) {
             if window_info.is_none() {
-                window_info = Some(parsed);
+                window_info = Some((secs, short));
             }
+            i += consumed;
             continue;
         }
+        let tok = &tokens[i];
         if STRUCTURAL_NOISE_TOKENS.contains(&tok.as_str()) {
+            i += 1;
             continue;
         }
         if tok == "3p" {
             is_3p = true;
+            i += 1;
             continue;
         }
-        non_3p_tokens.push(tok);
+        non_3p_tokens.push(tok.clone());
+        i += 1;
     }
 
     let (window_secs, win_short) = window_info?;
@@ -243,17 +265,19 @@ fn synthesize_label(desc: &BucketDescriptor) -> String {
     desc.win_short.clone()
 }
 
-fn collect_model_tokens(payload: &StatuslinePayload) -> BTreeSet<String> {
+fn collect_model_tokens(model: Option<&ResolvedModel>) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
-    let Some(model) = payload.model.as_ref() else {
+    let Some(model) = model else {
         return tokens;
     };
-    if let Some(id) = model.id.as_deref() {
+    if let Some(id) = model.quota_id.as_deref() {
         tokens.extend(tokenize_alnum_lower(id));
     }
     if let Some(name) = model.display_name.as_deref() {
         tokens.extend(tokenize_alnum_lower(name));
     }
+    tokens.remove("orchestrator");
+    tokens.remove("coordinator");
     tokens
 }
 
@@ -588,48 +612,43 @@ pub(crate) fn resolve_primary_credit_from_map(
         .or_else(|| credits.into_iter().min_by_key(|c| c.remaining_amount))
 }
 
-fn classify_pool_kind(key: &str, desc: &BucketDescriptor) -> (QuotaPoolKind, String) {
-    let tokens = tokenize_alnum_lower(key);
-    if tokens.iter().any(|t| t == "carbon") {
-        return (
-            QuotaPoolKind::Carbon,
-            QuotaPoolKind::Carbon.display_name().to_string(),
-        );
-    }
-    if tokens.iter().any(|t| t == "argon") {
-        return (
-            QuotaPoolKind::Argon,
-            QuotaPoolKind::Argon.display_name().to_string(),
-        );
-    }
-    if desc.is_3p
-        || tokens
-            .iter()
-            .any(|t| matches!(t.as_str(), "claude" | "gpt" | "anthropic" | "openai" | "3p"))
-    {
-        return (
-            QuotaPoolKind::ThirdParty,
-            QuotaPoolKind::ThirdParty.display_name().to_string(),
-        );
-    }
-    if tokens.iter().any(|t| t == "gemini") {
-        return (
-            QuotaPoolKind::Gemini,
-            QuotaPoolKind::Gemini.display_name().to_string(),
-        );
-    }
-    let name = desc
-        .provider
-        .as_deref()
-        .map(|p| {
-            let mut chars = p.chars();
+fn title_case_words(words: &[String]) -> String {
+    words
+        .iter()
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
             match chars.next() {
                 Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => QuotaPoolKind::Other.display_name().to_string(),
+                None => String::new(),
             }
         })
-        .unwrap_or_else(|| QuotaPoolKind::Other.display_name().to_string());
-    (QuotaPoolKind::Other, name)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn classify_pool_kind(desc: &BucketDescriptor) -> (QuotaPoolKind, String) {
+    if desc.is_3p {
+        let name = if desc.qualifiers.is_empty() {
+            "Claude/3P".to_string()
+        } else {
+            title_case_words(&desc.qualifiers)
+        };
+        return (QuotaPoolKind::ThirdParty, name);
+    }
+    if !desc.qualifiers.is_empty() {
+        return (
+            QuotaPoolKind::ProviderQualified,
+            title_case_words(&desc.qualifiers),
+        );
+    }
+    if let Some(provider) = desc.provider.as_ref().filter(|p| p.as_str() != "other") {
+        return (
+            QuotaPoolKind::ProviderBase,
+            title_case_words(std::slice::from_ref(provider)),
+        );
+    }
+    (QuotaPoolKind::Other, "Other".to_string())
 }
 
 fn update_tightest_view(slot: &mut Option<(QuotaView, bool)>, view: QuotaView, has_frac: bool) {
@@ -666,7 +685,7 @@ pub(crate) fn summarize_quota_pools_with_history(
         else {
             continue;
         };
-        let pool_key = classify_pool_kind(key, &desc);
+        let pool_key = classify_pool_kind(&desc);
         let entry = grouped.entry(pool_key).or_insert((None, None));
         if desc.window_secs < SECS_PER_DAY {
             update_tightest_view(&mut entry.0, view, has_frac);
@@ -692,12 +711,12 @@ pub(crate) fn summarize_quota_pools_with_history(
 /// Resolves both the active short-window (`< 24h`) and multi-day (`>= 24h`) quota buckets
 /// against an explicit `quota` map and optional sample `history`.
 pub(crate) fn resolve_quota_views_for_map(
-    payload: &StatuslinePayload,
+    model: Option<&ResolvedModel>,
     quota: &BTreeMap<String, QuotaBucket>,
     history: Option<&BTreeMap<String, BucketHistory>>,
     now_unix_secs: u64,
 ) -> (Option<QuotaView>, Option<QuotaView>) {
-    let model_tokens = collect_model_tokens(payload);
+    let model_tokens = collect_model_tokens(model);
     let all_descriptors: Vec<(&String, BucketDescriptor, &QuotaBucket)> = quota
         .iter()
         .filter_map(|(key, bucket)| parse_bucket_descriptor(key).map(|desc| (key, desc, bucket)))
@@ -746,10 +765,11 @@ mod tests {
         payload: &StatuslinePayload,
         now_unix_secs: u64,
     ) -> (Option<QuotaView>, Option<QuotaView>) {
+        let model = payload.model.as_ref().and_then(ResolvedModel::from_payload);
         payload
             .quota
             .as_ref()
-            .map(|q| resolve_quota_views_for_map(payload, q, None, now_unix_secs))
+            .map(|q| resolve_quota_views_for_map(model.as_ref(), q, None, now_unix_secs))
             .unwrap_or((None, None))
     }
 
@@ -1578,6 +1598,14 @@ mod tests {
                 },
             ),
             (
+                "gemini-neon-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.65),
+                    reset_in_seconds: Some(7_200),
+                    ..Default::default()
+                },
+            ),
+            (
                 "3p-5h".to_string(),
                 QuotaBucket {
                     remaining_fraction: Some(0.45),
@@ -1595,20 +1623,23 @@ mod tests {
         ]);
 
         let summary = summarize_quota_pools_with_history(&quota, None, 1_700_000_000);
-        assert_eq!(summary.pools.len(), 4);
-        assert_eq!(summary.pools[0].kind, QuotaPoolKind::Gemini);
+        assert_eq!(summary.pools.len(), 5);
+        assert_eq!(summary.pools[0].kind, QuotaPoolKind::ProviderBase);
         assert_eq!(summary.pools[0].name, "Gemini");
         assert!(summary.pools[0].short_window.is_some());
         assert!(summary.pools[0].long_window.is_some());
-        assert_eq!(summary.pools[1].kind, QuotaPoolKind::Argon);
+        assert_eq!(summary.pools[1].kind, QuotaPoolKind::ProviderQualified);
         assert_eq!(summary.pools[1].name, "Argon");
         assert!(summary.pools[1].long_window.is_some());
-        assert_eq!(summary.pools[2].kind, QuotaPoolKind::Carbon);
+        assert_eq!(summary.pools[2].kind, QuotaPoolKind::ProviderQualified);
         assert_eq!(summary.pools[2].name, "Carbon");
         assert!(summary.pools[2].long_window.is_some());
-        assert_eq!(summary.pools[3].kind, QuotaPoolKind::ThirdParty);
-        assert_eq!(summary.pools[3].name, "Claude/3P");
+        assert_eq!(summary.pools[3].kind, QuotaPoolKind::ProviderQualified);
+        assert_eq!(summary.pools[3].name, "Neon");
         assert!(summary.pools[3].short_window.is_some());
+        assert_eq!(summary.pools[4].kind, QuotaPoolKind::ThirdParty);
+        assert_eq!(summary.pools[4].name, "Claude/3P");
+        assert!(summary.pools[4].short_window.is_some());
         assert_eq!(summary.credits.len(), 1);
         assert_eq!(summary.credits[0].remaining_amount, 30);
         assert_eq!(summary.credits[0].severity, CreditSeverity::Low);
@@ -1637,8 +1668,9 @@ mod tests {
             ..Default::default()
         };
 
+        let model = payload.model.as_ref().and_then(ResolvedModel::from_payload);
         let q_with_hist = resolve_quota_views_for_map(
-            &payload,
+            model.as_ref(),
             payload.quota.as_ref().unwrap(),
             Some(&history_map),
             4_600,
@@ -1653,5 +1685,178 @@ mod tests {
         assert_eq!(q_no_hist.burn_rate_pct_per_hr, None);
         assert_eq!(q_no_hist.eta_secs, None);
         assert_eq!(q_no_hist.will_exhaust_before_reset, q_no_hist.pace_behind);
+    }
+
+    #[test]
+    fn orchestrator_custom_role_matches_carbon_and_3p_quota_pools() {
+        use crate::agy::db::OrchestratorPhase;
+        use crate::statusline::ResolvedModel;
+
+        let now = 1_000_000;
+        let quota = BTreeMap::from([
+            (
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.90),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gemini-neon-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.80),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gemini-carbon-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.55),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "3p-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.40),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let carbon_planner = ResolvedModel {
+            phase: Some(OrchestratorPhase::Planner),
+            display_name: Some("Gemini 4 Carbon".to_string()),
+            effort: Some("high".to_string()),
+            quota_id: None,
+        };
+        let carbon_view = resolve_quota_views_for_map(Some(&carbon_planner), &quota, None, now)
+            .0
+            .unwrap();
+        assert_eq!(carbon_view.label, "carbon 5h");
+        assert!((carbon_view.remaining_pct - 55.0).abs() < 1e-6);
+
+        let claude_executor = ResolvedModel {
+            phase: Some(OrchestratorPhase::Executor),
+            display_name: Some("Claude Opus 5.5".to_string()),
+            effort: Some("high".to_string()),
+            quota_id: Some("claude-opus-5-5".to_string()),
+        };
+        let claude_view = resolve_quota_views_for_map(Some(&claude_executor), &quota, None, now)
+            .0
+            .unwrap();
+        assert_eq!(claude_view.label, "3p 5h");
+        assert!((claude_view.remaining_pct - 40.0).abs() < 1e-6);
+
+        // Wrapper ID alongside concrete display_name drops wrapper tokens and matches 3p-5h.
+        let payload_concrete_display = StatuslinePayload {
+            model: Some(ModelInfo {
+                id: Some("gemini-pro-orchestrator-neon".to_string()),
+                display_name: Some("Claude Opus 5.5 (High)".to_string()),
+                effort: None,
+            }),
+            quota: Some(quota.clone()),
+            ..Default::default()
+        };
+        let concrete_view = resolve_quota_5h_at(&payload_concrete_display, now).unwrap();
+        assert_eq!(concrete_view.label, "3p 5h");
+        assert!((concrete_view.remaining_pct - 40.0).abs() < 1e-6);
+
+        // Unconfigured placeholder keeps neon wrapper pool affinity.
+        let payload_wrapper = StatuslinePayload {
+            model: Some(ModelInfo {
+                id: Some("gemini-pro-orchestrator-neon".to_string()),
+                display_name: Some("Orchestrator (Neon)".to_string()),
+                effort: None,
+            }),
+            quota: Some(quota),
+            ..Default::default()
+        };
+        let fallback_view = resolve_quota_5h_at(&payload_wrapper, now).unwrap();
+        assert_eq!(fallback_view.label, "neon 5h");
+        assert!((fallback_view.remaining_pct - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_hyphen_and_space_numeric_window_labels_without_leaking_qualifiers() {
+        let d_hyphen = parse_bucket_descriptor("gemini-5-hour").unwrap();
+        assert_eq!(d_hyphen.window_secs, 5 * SECS_PER_HOUR);
+        assert_eq!(d_hyphen.win_short, "5h");
+        assert_eq!(d_hyphen.provider.as_deref(), Some("gemini"));
+        assert!(d_hyphen.qualifiers.is_empty());
+
+        let d_space = parse_bucket_descriptor("gemini 5 hour").unwrap();
+        assert_eq!(d_space.window_secs, 5 * SECS_PER_HOUR);
+        assert_eq!(d_space.win_short, "5h");
+        assert!(d_space.qualifiers.is_empty());
+
+        let d_7day = parse_bucket_descriptor("gemini-7-day").unwrap();
+        assert_eq!(d_7day.window_secs, 7 * SECS_PER_DAY);
+        assert_eq!(d_7day.win_short, "7d");
+        assert!(d_7day.qualifiers.is_empty());
+
+        let d_24h = parse_bucket_descriptor("gemini-24-hour").unwrap();
+        assert_eq!(d_24h.window_secs, 24 * SECS_PER_HOUR);
+        assert_eq!(d_24h.win_short, "24h");
+        assert!(d_24h.qualifiers.is_empty());
+
+        let d_five = parse_bucket_descriptor("gemini-five-hour").unwrap();
+        assert_eq!(d_five.window_secs, 5 * SECS_PER_HOUR);
+        assert_eq!(d_five.win_short, "5h");
+        assert!(d_five.qualifiers.is_empty());
+
+        let d_five_space = parse_bucket_descriptor("3p five hour").unwrap();
+        assert_eq!(d_five_space.window_secs, 5 * SECS_PER_HOUR);
+        assert_eq!(d_five_space.win_short, "5h");
+        assert!(d_five_space.is_3p);
+        assert!(d_five_space.qualifiers.is_empty());
+    }
+
+    #[test]
+    fn unconfigured_orchestrator_without_gemini_tokens_resolves_as_unknown_affinity() {
+        let now = 1_000_000;
+        let quota = BTreeMap::from([
+            (
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.90),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "3p-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.40),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let model = ResolvedModel {
+            phase: None,
+            display_name: Some("Orchestrator".to_string()),
+            effort: Some("high".to_string()),
+            quota_id: Some("orchestrator".to_string()),
+        };
+        let descriptors: Vec<BucketDescriptor> = quota
+            .keys()
+            .filter_map(|k| parse_bucket_descriptor(k))
+            .collect();
+        assert_eq!(
+            resolve_model_affinity(&collect_model_tokens(Some(&model)), &descriptors),
+            ModelAffinity::Unknown
+        );
+
+        let view = resolve_quota_views_for_map(Some(&model), &quota, None, now)
+            .0
+            .unwrap();
+        assert_eq!(view.label, "5h");
+        assert!((view.remaining_pct - 90.0).abs() < 1e-6);
     }
 }

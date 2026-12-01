@@ -483,43 +483,8 @@ impl PricingCatalog {
     }
 }
 
-pub(super) fn is_effort_token(word: &str) -> bool {
-    matches!(
-        word,
-        "xlow"
-            | "extralow"
-            | "low"
-            | "medium"
-            | "med"
-            | "high"
-            | "xhigh"
-            | "extrahigh"
-            | "extra"
-            | "minimal"
-            | "max"
-            | "none"
-            | "off"
-    )
-}
-
-fn is_generic_orchestrator_token(word: &str) -> bool {
-    is_effort_token(word)
-        || matches!(
-            word,
-            "pro"
-                | "flash"
-                | "agy"
-                | "g1"
-                | "worker"
-                | "tiered"
-                | "thinking"
-                | "preview"
-                | "latest"
-        )
-}
-
 fn is_generic_family_token(word: &str) -> bool {
-    is_generic_orchestrator_token(word)
+    crate::agy::model::is_generic_model_noise_token(word)
         || matches!(word, "gemini" | "orchestrator" | "antigravity" | "google")
 }
 
@@ -527,7 +492,10 @@ fn orchestrator_codename_candidates(norm: &str) -> impl Iterator<Item = &str> {
     norm.split_whitespace()
         .skip_while(|&w| w != "orchestrator")
         .skip(1)
-        .filter(|w| !is_generic_orchestrator_token(w) && !w.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|w| {
+            !crate::agy::model::is_generic_model_noise_token(w)
+                && !w.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 fn extract_orchestrator_codename(norm: &str) -> Option<&str> {

@@ -15,7 +15,10 @@ use agy_statusline::config::layout::{
     save_layout_config, GlyphMode, LayoutConfig, ThemeStyle, WidgetId,
 };
 
-use common::{build_gen_blob, isolated_agy_cmd, run_statusline_stdin, unix_now_secs, TestGenSpec};
+use common::{
+    build_gen_blob, build_step_system_payload_blob, build_step_tool_call_meta_blob,
+    isolated_agy_cmd, run_statusline_stdin, unix_now_secs, TestGenSpec,
+};
 
 fn seed_alpha_rate(home: &Path) {
     let cache_path = home.join("cache/agy-statusline/models_dev_pricing.json");
@@ -659,4 +662,180 @@ fn cli_statusline_persists_quota_snapshot_falls_back_on_empty_tick_and_shows_ret
     .to_string();
     let out2 = run_statusline_stdin(home, &[], &idle_payload);
     assert!(out2.contains("5h 72%"), "out2: {out2:?}");
+}
+
+#[test]
+fn tier2_orchestrator_tracks_live_roles_settings_fallback_and_quota_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cli = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&cli).unwrap();
+    // 1) BOM-prefixed settings.json works cleanly (#4) and dual-role config tracks live Planner vs Executor.
+    fs::write(
+        cli.join("settings.json"),
+        format!(
+            "\u{feff}{}",
+            serde_json::json!({
+                "model": "Orchestrator (Neon)",
+                "orchestrator": {
+                    "planner": "Gemini 4 Carbon (High)",
+                    "executor": "Claude Sonnet 5.5 (Medium)"
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Mono;
+    cfg.glyph_mode = GlyphMode::Unicode;
+    cfg.no_color = true;
+    cfg.responsive = false;
+    cfg.rows = vec![vec![WidgetId::State, WidgetId::Model, WidgetId::Quota5h]];
+    save_layout_config(&home.join("config/agy-statusline/config.json"), &cfg).unwrap();
+
+    let conv_id = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+    let db_path = cli.join("conversations").join(format!("{conv_id}.db"));
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+        [],
+    )
+    .unwrap();
+    // Planner active turn: step 0 = user input, gen 0 at step 1 = Gemini 4 Carbon.
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (0, 14, NULL, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+        [build_gen_blob(TestGenSpec {
+            step_idx: 1,
+            disp_name: "Gemini 4 Carbon (High)",
+            resp_model: "gemini-4-carbon",
+            ..Default::default()
+        })],
+    )
+    .unwrap();
+
+    // Even while DB currently has Planner, idle state displays upcoming Planner,
+    // and active Planner displays Orch·P · Gemini 4 Carbon · high + carbon quota.
+    let orch_idle_payload = serde_json::json!({
+        "agent_state": "idle",
+        "conversation_id": conv_id,
+        "model": {
+            "id": "gemini-pro-orchestrator-neon",
+            "display_name": "Orchestrator (Neon)"
+        },
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.90, "reset_in_seconds": 3600 },
+            "gemini-carbon-5h": { "remaining_fraction": 0.42, "reset_in_seconds": 3600 },
+            "3p-5h": { "remaining_fraction": 0.85, "reset_in_seconds": 3600 }
+        }
+    })
+    .to_string();
+    let orch_idle_out = run_statusline_stdin(home, &[], &orch_idle_payload);
+    assert!(
+        orch_idle_out.contains("Orch·P · Gemini 4 Carbon · high"),
+        "orch_idle_out: {orch_idle_out:?}"
+    );
+    assert!(
+        orch_idle_out.contains("carbon 5h 42%"),
+        "orch_idle_out: {orch_idle_out:?}"
+    );
+
+    // Transition DB to Executor (exit_plan_mode + Plan mode is off + Executor gen) and verify live switch!
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (2, 132, ?1, NULL)",
+        [build_step_tool_call_meta_blob("exit_plan_mode")],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (3, 101, NULL, ?1)",
+        [build_step_system_payload_blob("Plan mode is off. Execute.")],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+        [build_gen_blob(TestGenSpec {
+            step_idx: 4,
+            disp_name: "Claude Sonnet 5.5 (Medium)",
+            resp_model: "claude-sonnet-5-5",
+            ..Default::default()
+        })],
+    )
+    .unwrap();
+    drop(conn);
+
+    let orch_exec_payload = serde_json::json!({
+        "agent_state": "tool_use",
+        "conversation_id": conv_id,
+        "model": {
+            "id": "gemini-pro-orchestrator-neon",
+            "display_name": "Orchestrator (Neon)"
+        },
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.90, "reset_in_seconds": 3600 },
+            "gemini-carbon-5h": { "remaining_fraction": 0.42, "reset_in_seconds": 3600 },
+            "3p-5h": { "remaining_fraction": 0.85, "reset_in_seconds": 3600 }
+        }
+    })
+    .to_string();
+    let orch_exec_out = run_statusline_stdin(home, &[], &orch_exec_payload);
+    assert!(
+        orch_exec_out.contains("Orch·E · Claude Sonnet 5.5 · medium"),
+        "orch_exec_out: {orch_exec_out:?}"
+    );
+    assert!(
+        orch_exec_out.contains("3p 5h 85%"),
+        "expected 3p quota pool in orch_exec_out: {orch_exec_out:?}"
+    );
+
+    // 2) Wrapper ID + concrete display_name overrides disk settings.
+    let concrete_with_wrapper_id_payload = serde_json::json!({
+        "model": {
+            "id": "gemini-pro-orchestrator-neon",
+            "display_name": "Claude Opus 5.5 (High)"
+        },
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.90, "reset_in_seconds": 3600 },
+            "gemini-carbon-5h": { "remaining_fraction": 0.42, "reset_in_seconds": 3600 },
+            "3p-5h": { "remaining_fraction": 0.77, "reset_in_seconds": 3600 }
+        }
+    })
+    .to_string();
+    let concrete_out = run_statusline_stdin(home, &[], &concrete_with_wrapper_id_payload);
+    assert!(
+        concrete_out.contains("Claude Opus 5.5 (High)"),
+        "concrete_out: {concrete_out:?}"
+    );
+    assert!(
+        concrete_out.contains("3p 5h 77%"),
+        "expected 3p quota pool in concrete_out: {concrete_out:?}"
+    );
+
+    // 3) Valid Unicode model slug in settings.json never panics (exits 0).
+    fs::write(
+        cli.join("settings.json"),
+        serde_json::json!({
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {
+                "planner": "模型-high"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unicode_out = run_statusline_stdin(home, &[], &orch_idle_payload);
+    assert!(
+        unicode_out.contains("Orch·P · 模型 · high"),
+        "unicode_out: {unicode_out:?}"
+    );
 }

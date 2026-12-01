@@ -232,9 +232,29 @@ struct SourceTrajectoryStepInfo {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct StepToolCall {
+    #[prost(string, optional, tag = "2")]
+    name: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StepSystemMessage {
+    #[prost(string, optional, tag = "1")]
+    text: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StepPayloadBlob {
+    #[prost(message, optional, tag = "114")]
+    system_message: Option<StepSystemMessage>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct StepMetadataBlob {
     #[prost(message, optional, tag = "1")]
     created_at: Option<ProtoTimestamp>,
+    #[prost(message, optional, tag = "4")]
+    tool_call: Option<StepToolCall>,
     #[prost(message, optional, tag = "8")]
     secondary_created_at: Option<ProtoTimestamp>,
     #[prost(message, optional, tag = "9")]
@@ -558,6 +578,12 @@ pub(crate) struct GenMetadataSummary {
     pub(crate) origin_cascade_id: Option<String>,
     /// Decoded retry attempts (`chat(1).retries(17)`).
     pub(crate) retry_attempts: Vec<RetryAttemptRecord>,
+    /// All step indices covered by this generation (`step_indices`, field `2`).
+    pub(crate) step_indices: Vec<u64>,
+    /// Server-reported response model slug (`chat(1).response_model(19)`).
+    pub(crate) response_model: Option<String>,
+    /// Server-reported model display name (`chat(1).model_display_name(21)`).
+    pub(crate) model_display_name: Option<String>,
 }
 
 /// Full generation record decoded from `CortexStepGeneratorMetadata` (`gen_metadata.data`).
@@ -660,8 +686,12 @@ fn trim_non_empty(value: Option<String>) -> Option<String> {
 /// Enforces unified speed sanity bounds: `decode_secs >= 0.01`, `output_tokens > 0`,
 /// and `0.0 < output_tokens / decode_secs < 10_000.0`.
 pub(crate) fn extract_gen_metadata_summary(data: &[u8]) -> Option<GenMetadataSummary> {
-    let chat = GenMetadataBlob::decode(data).ok()?.chat_model?;
+    let blob = GenMetadataBlob::decode(data).ok()?;
+    let step_indices = blob.step_indices;
+    let chat = blob.chat_model?;
     let origin_cascade_id = extract_origin_cascade_id(&chat.extra_meta);
+    let response_model = trim_non_empty(chat.response_model);
+    let model_display_name = trim_non_empty(chat.model_display_name);
     let (_, retry_attempts) = decode_retry_attempts(chat.retries);
     let turn = match (
         chat.usage,
@@ -699,7 +729,34 @@ pub(crate) fn extract_gen_metadata_summary(data: &[u8]) -> Option<GenMetadataSum
         estimated_context_tokens,
         origin_cascade_id,
         retry_attempts,
+        step_indices,
+        response_model,
+        model_display_name,
     })
+}
+
+/// Minimal step metadata needed for live Orchestrator phase detection (`steps.metadata`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StepPhaseMetadata {
+    pub(crate) origin_cascade_id: Option<String>,
+    pub(crate) tool_name: Option<String>,
+}
+
+/// Extracts originating `cascade_id` (`20.4`) and tool call name (`4.2`) from `steps.metadata`.
+pub(crate) fn extract_step_phase_metadata(data: &[u8]) -> Option<StepPhaseMetadata> {
+    let blob = StepMetadataBlob::decode(data).ok()?;
+    Some(StepPhaseMetadata {
+        origin_cascade_id: blob
+            .source_trajectory_step_info
+            .and_then(|info| trim_non_empty(info.cascade_id)),
+        tool_name: blob.tool_call.and_then(|tc| trim_non_empty(tc.name)),
+    })
+}
+
+/// Extracts `system_message.text` (`114.1`) from `steps.step_payload` for `step_type = 101`.
+pub(crate) fn extract_step_payload_system_text(data: &[u8]) -> Option<String> {
+    let blob = StepPayloadBlob::decode(data).ok()?;
+    blob.system_message.and_then(|sm| trim_non_empty(sm.text))
 }
 
 /// Extracts a complete [`GenMetadataRecord`] from `CortexStepGeneratorMetadata` (`gen_metadata.data`).
@@ -981,6 +1038,33 @@ pub(crate) fn encode_gen_blob(spec: GenBlobSpec<'_>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) fn encode_step_tool_call_meta(
+    tool_name: Option<&str>,
+    origin_cascade_id: Option<&str>,
+) -> Vec<u8> {
+    StepMetadataBlob {
+        tool_call: tool_name.map(|name| StepToolCall {
+            name: Some(name.to_string()),
+        }),
+        source_trajectory_step_info: origin_cascade_id.map(|cid| SourceTrajectoryStepInfo {
+            cascade_id: Some(cid.to_string()),
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[cfg(test)]
+pub(crate) fn encode_step_system_payload(text: &str) -> Vec<u8> {
+    StepPayloadBlob {
+        system_message: Some(StepSystemMessage {
+            text: Some(text.to_string()),
+        }),
+    }
+    .encode_to_vec()
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct StepBlobSpec<'a> {
     pub(crate) created_at_secs: Option<i64>,
@@ -1004,6 +1088,7 @@ pub(crate) fn encode_step_blob(spec: StepBlobSpec<'_>) -> Vec<u8> {
         created_at: spec
             .created_at_secs
             .map(|seconds| ProtoTimestamp { seconds }),
+        tool_call: None,
         secondary_created_at: spec
             .secondary_created_at_secs
             .map(|seconds| ProtoTimestamp { seconds }),
