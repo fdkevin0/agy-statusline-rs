@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::agy::model::is_generic_model_noise_token;
 use crate::agy::quota::{load_quota_snapshot, save_quota_snapshot, QuotaSnapshot, QuotaSource};
+use crate::statusline::metrics::{parse_window_token, parse_window_tokens_at};
 use crate::statusline::QuotaBucket;
 use crate::sys::fmt::{tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{is_real_dir, modified_timestamp, read_bounded_regular_file};
@@ -508,6 +510,55 @@ fn is_third_party_text(text: &str) -> bool {
         || lower.contains("third party")
 }
 
+fn is_placeholder_model_token(tok: &str) -> bool {
+    tok.strip_prefix('m')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_generic_pool_noise_token(tok: &str) -> bool {
+    tok.bytes().all(|b| b.is_ascii_digit())
+        || parse_window_token(tok).is_some()
+        || is_generic_model_noise_token(tok)
+        || is_placeholder_model_token(tok)
+        || matches!(
+            tok,
+            "wtu"
+                | "quota"
+                | "pool"
+                | "limit"
+                | "bucket"
+                | "model"
+                | "models"
+                | "shared"
+                | "google"
+                | "placeholder"
+                | "orchestrator"
+                | "coordinator"
+                | "five"
+                | "hr"
+                | "hrs"
+                | "hour"
+                | "hours"
+                | "week"
+                | "day"
+                | "days"
+                | "month"
+        )
+}
+
+fn collect_pool_qualifiers(raw: &str, exclude: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in tokenize_alnum_lower(raw) {
+        if is_generic_pool_noise_token(&tok) || exclude.iter().any(|e| *e == tok) {
+            continue;
+        }
+        if !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
 fn classify_rpc_pool_slug(
     group_name: &str,
     group_desc: &str,
@@ -517,86 +568,71 @@ fn classify_rpc_pool_slug(
     let primary = format!("{bucket_id} {bucket_name} {group_name}");
     let primary_lower = primary.to_ascii_lowercase();
     let desc_lower = group_desc.to_ascii_lowercase();
-    let gname_trim = group_name.trim();
-    let is_generic_gemini_group = gname_trim.eq_ignore_ascii_case("gemini models");
 
-    let desc_tokens = tokenize_alnum_lower(&desc_lower);
-    let desc_has_named_pool = |pool: &str| {
-        contains_any_token(&desc_tokens, &[pool])
-            && !contains_any_token(&desc_tokens, &["flash"])
-            && !is_generic_gemini_group
-    };
-    if primary_lower.contains("carbon") || desc_has_named_pool("carbon") {
-        return "gemini-carbon".to_string();
-    }
-    if primary_lower.contains("argon") || desc_has_named_pool("argon") {
-        return "gemini-argon".to_string();
-    }
     if is_third_party_text(&primary)
         || (!primary_lower.contains("gemini") && is_third_party_text(group_desc))
     {
         return "3p".to_string();
     }
     if primary_lower.contains("gemini") || desc_lower.contains("gemini") {
-        return "gemini".to_string();
+        let mut qualifiers = collect_pool_qualifiers(bucket_id, &["gemini"]);
+        if qualifiers.is_empty() {
+            qualifiers = collect_pool_qualifiers(bucket_name, &["gemini"]);
+        }
+        if qualifiers.is_empty() {
+            qualifiers = collect_pool_qualifiers(group_name, &["gemini"]);
+        }
+        return if qualifiers.is_empty() {
+            "gemini".to_string()
+        } else {
+            format!("gemini-{}", qualifiers.join("-"))
+        };
     }
 
-    let fallback_src = trimmed_non_empty(Some(gname_trim))
-        .or_else(|| trimmed_non_empty(Some(bucket_id)))
-        .unwrap_or("other");
-    let fallback_tokens = tokenize_alnum_lower(fallback_src);
-    if fallback_tokens.is_empty() {
-        "other".to_string()
-    } else {
-        fallback_tokens.join("-")
+    for src in [bucket_id, bucket_name, group_name] {
+        let tokens = collect_pool_qualifiers(src, &[]);
+        if !tokens.is_empty() {
+            return tokens.join("-");
+        }
     }
+    "other".to_string()
 }
 
-fn classify_rpc_bucket_window(bucket: &Value, now_unix_secs: u64) -> &'static str {
-    let win = bucket
-        .get("window")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let id_and_name = format!(
-        "{} {}",
-        bucket.get("bucketId").and_then(Value::as_str).unwrap_or(""),
-        bucket
-            .get("displayName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    )
-    .to_ascii_lowercase();
+fn extract_window_slug(raw: &str) -> Option<String> {
+    let tokens = tokenize_alnum_lower(raw);
+    for i in 0..tokens.len() {
+        if let Some((_, win_short, _)) = parse_window_tokens_at(&tokens, i) {
+            return Some(if win_short == "7d" {
+                "weekly".to_string()
+            } else {
+                win_short
+            });
+        }
+    }
+    None
+}
 
-    let win_tokens = tokenize_alnum_lower(&win);
-    let id_tokens = tokenize_alnum_lower(&id_and_name);
-    if contains_any_token(&win_tokens, &["5h"])
-        || win.contains("five-hour")
-        || win.contains("five_hour")
-        || contains_any_token(&id_tokens, &["5h"])
-        || id_and_name.contains("five-hour")
-        || id_and_name.contains("five_hour")
-    {
-        return "5h";
+fn classify_rpc_bucket_window(bucket: &Value, now_unix_secs: u64) -> String {
+    for key in ["window", "bucketId", "displayName"] {
+        if let Some(slug) = bucket
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(extract_window_slug)
+        {
+            return slug;
+        }
     }
-    if win.contains("week")
-        || contains_any_token(&win_tokens, &["7d"])
-        || id_and_name.contains("week")
-        || contains_any_token(&id_tokens, &["7d"])
-    {
-        return "weekly";
-    }
-    if let Some(reset_unix) = bucket
+    let diff = bucket
         .get("resetTime")
         .and_then(Value::as_str)
         .and_then(parse_rfc3339_unix_secs)
-    {
-        let diff = reset_unix - (now_unix_secs as i64);
-        if diff > 0 && diff <= SIX_HOURS_SECS {
-            return "5h";
-        }
+        .map(|r| r - (now_unix_secs as i64))
+        .or_else(|| bucket.get("resetInSeconds").and_then(parse_i64_flexible));
+    if diff.is_some_and(|d| d > 0 && d <= SIX_HOURS_SECS) {
+        "5h".to_string()
+    } else {
+        "weekly".to_string()
     }
-    "weekly"
 }
 
 fn normalize_rpc_quota_bucket(raw: &Value, now_unix_secs: u64) -> Option<QuotaBucket> {
@@ -679,6 +715,33 @@ fn quotas_match_shared_pool(a: &QuotaBucket, b: &QuotaBucket) -> bool {
     true
 }
 
+fn extract_multiplier_token(tokens: &[String]) -> Option<String> {
+    tokens.iter().find_map(|tok| {
+        let num = tok
+            .strip_suffix('x')?
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 1)?;
+        Some(format!("{num}x"))
+    })
+}
+
+fn strip_google_ai_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = "google ai ";
+    if trimmed
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    {
+        trimmed_non_empty(Some(&trimmed[prefix.len()..])).map(str::to_string)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn extract_tier_and_account(
     user_status: &Value,
 ) -> (Option<String>, Option<String>, Option<String>, Option<i64>) {
@@ -717,25 +780,22 @@ fn extract_tier_and_account(
     let tier_text = format!("{raw_tier_id} {raw_tier_name} {raw_tier_desc}").to_ascii_lowercase();
     let tier_tokens = tokenize_alnum_lower(&tier_text);
 
-    let is_5x = contains_any_token(&tier_tokens, &["5x"])
-        || tier_text.contains("ultra-lite")
-        || tier_text.contains("ultra_lite")
-        || tier_text.contains("ultralite");
-    let is_20x = !is_5x
-        && (contains_any_token(&tier_tokens, &["20x"])
-            || tier_id_lower == "g1-ultra-tier"
+    let ultra_tier_label = extract_multiplier_token(&tier_tokens).or_else(|| {
+        if tier_text.contains("ultra-lite")
+            || tier_text.contains("ultra_lite")
+            || tier_text.contains("ultralite")
+        {
+            Some("5x".to_string())
+        } else if tier_id_lower == "g1-ultra-tier"
             || (tier_id_lower.starts_with("g1-ultra")
                 && tier_id_lower.ends_with("-tier")
-                && !tier_id_lower.contains("lite")
-                && !tier_id_lower.contains("5x")));
-
-    let ultra_tier_label = if is_5x {
-        Some("5x".to_string())
-    } else if is_20x {
-        Some("20x".to_string())
-    } else {
-        None
-    };
+                && !tier_id_lower.contains("lite"))
+        {
+            Some("20x".to_string())
+        } else {
+            None
+        }
+    });
 
     let name_tokens = tokenize_alnum_lower(raw_tier_name);
     let is_ultra = contains_any_token(&name_tokens, &["ultra"])
@@ -746,16 +806,15 @@ fn extract_tier_and_account(
         if !raw_plan_name.is_empty() && !raw_plan_name.eq_ignore_ascii_case("pro") {
             Some(raw_plan_name.to_string())
         } else {
-            Some("Ultra".to_string())
+            strip_google_ai_prefix(raw_tier_name).or_else(|| Some("Ultra".to_string()))
         }
     } else if !raw_plan_name.is_empty() {
         Some(raw_plan_name.to_string())
-    } else if tier_id_lower.contains("pro") || contains_any_token(&name_tokens, &["pro"]) {
+    } else if let Some(name) = strip_google_ai_prefix(raw_tier_name) {
+        Some(name)
+    } else if tier_id_lower.contains("pro") {
         Some("Pro".to_string())
-    } else if tier_id_lower.contains("free")
-        || tier_id_lower.contains("standard")
-        || contains_any_token(&name_tokens, &["free"])
-    {
+    } else if tier_id_lower.contains("free") || tier_id_lower.contains("standard") {
         Some("Free".to_string())
     } else {
         None
@@ -828,7 +887,7 @@ fn collect_summary_buckets(
         let bucket_name = b.get("displayName").and_then(Value::as_str).unwrap_or("");
         let slug = classify_rpc_pool_slug(group_name, group_desc, bucket_id, bucket_name);
         let window = classify_rpc_bucket_window(b, now_unix_secs);
-        insert_pool_bucket(quota, &slug, window, norm, now_unix_secs);
+        insert_pool_bucket(quota, &slug, &window, norm, now_unix_secs);
     };
 
     if let Some(groups) = raw_summary.get("groups").and_then(Value::as_array) {
@@ -852,16 +911,52 @@ fn collect_summary_buckets(
 }
 
 fn infer_window_from_reset(bucket: &QuotaBucket, now_unix_secs: u64) -> &'static str {
-    let is_long = bucket
+    let diff = bucket
         .reset_time
         .as_deref()
         .and_then(parse_rfc3339_unix_secs)
-        .is_some_and(|r| r - (now_unix_secs as i64) > SIX_HOURS_SECS);
-    if is_long {
+        .map(|r| r - (now_unix_secs as i64))
+        .or(bucket.reset_in_seconds);
+    if diff.is_some_and(|d| d > SIX_HOURS_SECS) {
         "weekly"
     } else {
         "5h"
     }
+}
+
+fn derive_fallback_model_slug(fields: [&str; 3]) -> Option<String> {
+    if fields.iter().any(|s| is_third_party_text(s)) {
+        return Some("3p".to_string());
+    }
+    if fields
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("gemini"))
+    {
+        for src in fields {
+            let qualifiers = collect_pool_qualifiers(src, &["gemini"]);
+            if !qualifiers.is_empty() {
+                return Some(format!("gemini-{}", qualifiers.join("-")));
+            }
+        }
+        return Some("gemini".to_string());
+    }
+    for src in fields {
+        let tokens = collect_pool_qualifiers(src, &[]);
+        if !tokens.is_empty() {
+            return Some(tokens.join("-"));
+        }
+    }
+    None
+}
+
+fn is_base_pool_key(key: &str, base_slug: &str) -> bool {
+    let Some(rest) = key
+        .strip_prefix(base_slug)
+        .and_then(|s| s.strip_prefix('-'))
+    else {
+        return false;
+    };
+    (!rest.contains('-') && parse_window_token(rest).is_some()) || rest == "weekly"
 }
 
 fn infer_fallback_model_pools(
@@ -877,11 +972,7 @@ fn infer_fallback_model_pools(
         return;
     };
 
-    let mut sample_std_gemini: Option<QuotaBucket> = None;
-    let mut sample_argon: Option<QuotaBucket> = None;
-    let mut sample_carbon: Option<QuotaBucket> = None;
-    let mut sample_3p: Option<QuotaBucket> = None;
-
+    let mut samples: BTreeMap<String, QuotaBucket> = BTreeMap::new();
     for cfg in configs {
         let Some(norm) = cfg
             .get("quotaInfo")
@@ -889,83 +980,53 @@ fn infer_fallback_model_pools(
         else {
             continue;
         };
-        let ident = format!(
-            "{} {} {}",
-            cfg.get("modelOrAlias")
-                .and_then(|m| m.get("model"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            cfg.get("modelId").and_then(Value::as_str).unwrap_or(""),
-            cfg.get("label").and_then(Value::as_str).unwrap_or("")
-        )
-        .to_ascii_lowercase();
-        let target = if ident.contains("carbon") {
-            &mut sample_carbon
-        } else if ident.contains("argon") {
-            &mut sample_argon
-        } else if ident.contains("gemini") {
-            &mut sample_std_gemini
-        } else if is_third_party_text(&ident) {
-            &mut sample_3p
-        } else {
-            continue;
-        };
-        target.get_or_insert(norm);
-    }
-
-    if let Some(argon) = sample_argon.as_ref() {
-        let has_argon =
-            quota.contains_key("gemini-argon-5h") || quota.contains_key("gemini-argon-weekly");
-        let baselines = [
-            sample_std_gemini.as_ref(),
-            quota.get("gemini-5h"),
-            quota.get("gemini-weekly"),
-        ];
-        if !has_argon
-            && baselines.iter().any(Option::is_some)
-            && !baselines
-                .into_iter()
-                .flatten()
-                .any(|g| quotas_match_shared_pool(argon, g))
-        {
-            quota.insert("gemini-argon-weekly".to_string(), argon.clone());
+        let model_id = cfg.get("modelId").and_then(Value::as_str).unwrap_or("");
+        let label = cfg.get("label").and_then(Value::as_str).unwrap_or("");
+        let model_alias = cfg
+            .get("modelOrAlias")
+            .and_then(|m| m.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(slug) = derive_fallback_model_slug([model_id, label, model_alias]) {
+            samples.entry(slug).or_insert(norm);
         }
     }
 
-    if let Some(carbon) = sample_carbon.as_ref() {
-        let has_carbon =
-            quota.contains_key("gemini-carbon-5h") || quota.contains_key("gemini-carbon-weekly");
-        let baselines = [
-            sample_std_gemini.as_ref(),
-            sample_argon.as_ref(),
-            quota.get("gemini-5h"),
-            quota.get("gemini-weekly"),
-            quota.get("gemini-argon-weekly"),
-        ];
-        let has_baseline = sample_std_gemini.is_some()
-            || sample_argon.is_some()
-            || quota.contains_key("gemini-5h")
-            || quota.contains_key("gemini-weekly");
-        if !has_carbon
-            && has_baseline
-            && !baselines
-                .into_iter()
-                .flatten()
-                .any(|other| quotas_match_shared_pool(carbon, other))
-        {
-            quota.insert("gemini-carbon-weekly".to_string(), carbon.clone());
-        }
-    }
-
-    for (slug, sample) in [("gemini", sample_std_gemini), ("3p", sample_3p)] {
-        if !quota.contains_key(&format!("{slug}-5h"))
-            && !quota.contains_key(&format!("{slug}-weekly"))
-        {
-            if let Some(bucket) = sample {
-                let win = infer_window_from_reset(&bucket, now_unix_secs);
-                quota.insert(format!("{slug}-{win}"), bucket);
+    for base_slug in ["gemini", "3p"] {
+        if !quota.keys().any(|k| is_base_pool_key(k, base_slug)) {
+            if let Some(sample) = samples.get(base_slug) {
+                let win = infer_window_from_reset(sample, now_unix_secs);
+                quota.insert(format!("{base_slug}-{win}"), sample.clone());
             }
         }
+    }
+
+    let has_gemini_base = quota.keys().any(|k| is_base_pool_key(k, "gemini"));
+    if !has_gemini_base {
+        return;
+    }
+    let mut distinct_pools: Vec<QuotaBucket> = quota
+        .iter()
+        .filter(|(k, _)| k.starts_with("gemini-"))
+        .map(|(_, b)| b.clone())
+        .collect();
+
+    for (slug, sample) in samples {
+        if slug == "gemini" || slug == "3p" {
+            continue;
+        }
+        if quota.keys().any(|k| k.starts_with(&format!("{slug}-"))) {
+            continue;
+        }
+        if distinct_pools
+            .iter()
+            .any(|existing| quotas_match_shared_pool(&sample, existing))
+        {
+            continue;
+        }
+        let win = infer_window_from_reset(&sample, now_unix_secs);
+        quota.insert(format!("{slug}-{win}"), sample.clone());
+        distinct_pools.push(sample);
     }
 }
 
@@ -1256,6 +1317,101 @@ mod tests {
     }
 
     #[test]
+    fn parses_dynamic_pool_codenames_windows_and_arbitrary_multipliers() {
+        let now = 1_795_000_000u64;
+        let summary = serde_json::json!({
+            "groups": [
+                {
+                    "displayName": "Gemini 4 Neon",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-neon-1h",
+                            "window": "1h",
+                            "remainingFraction": 0.72,
+                            "resetTime": "2026-11-18T13:30:00Z"
+                        }
+                    ]
+                },
+                {
+                    "displayName": "Gemini Daily",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-1d",
+                            "window": "daily",
+                            "remainingFraction": 0.85,
+                            "resetTime": "2026-11-19T12:00:00Z"
+                        }
+                    ]
+                }
+            ]
+        });
+        let status_10x = serde_json::json!({
+            "userStatus": {
+                "userTier": {
+                    "id": "g1-ultra-10x-tier",
+                    "name": "Google AI Ultra",
+                    "description": "10x quota"
+                },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Flash",
+                            "modelId": "gemini-4-flash",
+                            "quotaInfo": { "remainingFraction": 0.85, "resetTime": "2026-11-19T12:00:00Z" }
+                        },
+                        {
+                            "label": "Gemini 4 Hydrogen",
+                            "modelId": "gemini-4-hydrogen",
+                            "quotaInfo": { "remainingFraction": 0.85, "resetTime": "2026-11-19T12:00:00Z" }
+                        },
+                        {
+                            "label": "Gemini 4 Krypton",
+                            "modelId": "gemini-4-krypton",
+                            "quotaInfo": { "remainingFraction": 0.30, "resetTime": "2026-11-24T12:00:00Z" }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let snap = parse_hub_quota_responses(Some(&summary), Some(&status_10x), now);
+        assert_eq!(snap.ultra_tier_label.as_deref(), Some("10x"));
+        assert_eq!(snap.display_plan_tier().as_deref(), Some("Ultra 10x"));
+        assert_eq!(snap.quota["gemini-neon-1h"].remaining_fraction, Some(0.72));
+        assert_eq!(snap.quota["gemini-1d"].remaining_fraction, Some(0.85));
+        // Hydrogen matches base Gemini 1d quota so it deduplicates; Krypton is distinct and added.
+        assert!(!snap.quota.contains_key("gemini-hydrogen-weekly"));
+        assert_eq!(
+            snap.quota["gemini-krypton-weekly"].remaining_fraction,
+            Some(0.30)
+        );
+
+        // Qualified summary bucket alone (`gemini-neon-1h`, no base `gemini-*`) must still infer
+        // the base `gemini-*` bucket from Flash and any distinct qualified pool (`krypton`).
+        let qualified_only_summary = serde_json::json!({
+            "groups": [{
+                "displayName": "Gemini 4 Neon",
+                "buckets": [{
+                    "bucketId": "gemini-neon-1h",
+                    "window": "1h",
+                    "remainingFraction": 0.72,
+                    "resetTime": "2026-11-18T13:30:00Z"
+                }]
+            }]
+        });
+        let snap_qonly =
+            parse_hub_quota_responses(Some(&qualified_only_summary), Some(&status_10x), now);
+        assert_eq!(
+            snap_qonly.quota["gemini-weekly"].remaining_fraction,
+            Some(0.85)
+        );
+        assert_eq!(
+            snap_qonly.quota["gemini-krypton-weekly"].remaining_fraction,
+            Some(0.30)
+        );
+    }
+
+    #[test]
     fn http_response_parser_decodes_content_length_chunked_and_enforces_cap() {
         let cl_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"ok\":true}  ";
         let (status, body) = read_http_response(Cursor::new(cl_resp.as_slice()), 1024).unwrap();
@@ -1336,5 +1492,62 @@ mod tests {
         symlink(&daemon, &sym_dir).unwrap();
         let sym_eps = discover_hub_endpoints_with(&[sym_dir], |_| true);
         assert!(sym_eps.is_empty());
+    }
+
+    #[test]
+    fn fallback_model_pools_ignore_placeholder_enum_noise_extra_and_default_untouched_to_5h() {
+        let now = 1_795_000_000u64;
+        let status = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 2.5 Flash",
+                            "modelOrAlias": { "model": "MODEL_GOOGLE_GEMINI_2_5_FLASH" },
+                            "quotaInfo": { "remainingFraction": 1.0 }
+                        },
+                        {
+                            "label": "Gemini 4 Carbon (Extra High)",
+                            "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M18" },
+                            "quotaInfo": {
+                                "remainingFraction": 0.45,
+                                "resetTime": "2026-11-24T12:00:00Z"
+                            }
+                        },
+                        {
+                            "label": "Claude Opus 4.6 (Thinking)",
+                            "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M26" },
+                            "quotaInfo": { "remainingFraction": 1.0 }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let snap = parse_hub_quota_responses(None, Some(&status), now);
+        assert_eq!(snap.quota["gemini-5h"].remaining_fraction, Some(1.0));
+        assert_eq!(
+            snap.quota["gemini-carbon-weekly"].remaining_fraction,
+            Some(0.45)
+        );
+        assert_eq!(snap.quota["3p-5h"].remaining_fraction, Some(1.0));
+        assert!(!snap.quota.keys().any(|k| {
+            k.contains("placeholder")
+                || k.contains("m18")
+                || k.contains("m26")
+                || k.contains("google")
+                || k.contains("extra")
+        }));
+    }
+
+    #[test]
+    fn extract_window_slug_parses_numeric_and_spelled_pairs() {
+        assert_eq!(extract_window_slug("5-hour").as_deref(), Some("5h"));
+        assert_eq!(extract_window_slug("5 hour").as_deref(), Some("5h"));
+        assert_eq!(extract_window_slug("7-day").as_deref(), Some("weekly"));
+        assert_eq!(extract_window_slug("24-hour").as_deref(), Some("24h"));
+        assert_eq!(extract_window_slug("five hour").as_deref(), Some("5h"));
+        assert_eq!(extract_window_slug("5 hrs").as_deref(), Some("5h"));
     }
 }

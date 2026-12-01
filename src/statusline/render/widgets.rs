@@ -4,13 +4,15 @@ use std::path::Path;
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::agy::db::RetryAnomalySummary;
+use crate::agy::db::{OrchestratorPhase, RetryAnomalySummary};
+use crate::agy::model::split_parenthetical_effort;
 use crate::agy::protobuf::RetryStatusClass;
 use crate::config::layout::{GlyphMode, WidgetId};
 use crate::statusline::metrics::{classify_credit_severity, CreditSeverity, CreditView, QuotaView};
 use crate::statusline::theme::Palette;
 use crate::statusline::{
-    single_active_subagent_label, subagent_count, workspace_basename, StatuslinePayload,
+    single_active_subagent_label, subagent_count, workspace_basename, ResolvedModel,
+    StatuslinePayload,
 };
 use crate::sys::fmt::{
     format_duration_compact, format_tokens, format_tokens_string as format_tok_str,
@@ -109,36 +111,23 @@ impl Renderer<'_> {
                 Some(Segment::accent(widget, text, fg))
             }
             WidgetId::Model => {
-                let model = payload.model.as_ref()?;
-                let name = sanitize_inline_text(model.display_name.as_deref()?);
-                if name.is_empty() {
-                    return None;
+                let model = ctx.resolved_model?;
+                let texts =
+                    format_model_segment_texts(model, self.cfg.glyph_mode == GlyphMode::Ascii)?;
+                let mut seg = Segment::plain(widget, texts.full.clone(), pal.model, true);
+                if texts.abbrev != texts.full {
+                    seg.push_fallback(CompactStage::ModelAbbreviate, texts.abbrev.clone());
                 }
-                let joiner = if self.cfg.glyph_mode == GlyphMode::Ascii {
-                    " / "
-                } else {
-                    " · "
-                };
-                let full = match model
-                    .effort
-                    .as_deref()
-                    .map(sanitize_inline_text)
-                    .filter(|e| !e.is_empty())
-                {
-                    Some(effort) if !display_includes_effort(&name, &effort) => {
-                        format!("{name}{joiner}{effort}")
+                if let Some(ref no_eff) = texts.no_effort {
+                    if no_eff != &texts.abbrev {
+                        seg.push_fallback(CompactStage::ModelDropEffort, no_eff.clone());
                     }
-                    _ => name,
-                };
-                let abbrev = abbreviate_leading_word(&full);
-                let mut seg = Segment::plain(widget, full.clone(), pal.model, true);
-                if abbrev != full {
-                    seg.push_fallback(CompactStage::ModelAbbreviate, abbrev.clone());
                 }
-                if abbrev.width() > 20 {
+                let shortest = texts.no_effort.as_deref().unwrap_or(&texts.abbrev);
+                if shortest.width() > 20 {
                     seg.push_fallback(
                         CompactStage::ModelTruncate,
-                        truncate_to_width(&abbrev, 20, glyphs.ellipsis),
+                        truncate_to_width(shortest, 20, glyphs.ellipsis),
                     );
                 }
                 Some(seg)
@@ -927,56 +916,54 @@ fn ctx_display_metrics(used_pct: f64, ctx_remaining: bool) -> (&'static str, f64
     }
 }
 
-fn normalize_effort_words(raw: &str) -> Vec<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let mut out = Vec::with_capacity(tokens.len());
-    for (i, tok) in tokens.iter().enumerate() {
-        if tok == "x" && i + 1 < tokens.len() {
-            out.push("extra".to_string());
-        } else if let Some(rest) = tok.strip_prefix('x') {
-            if rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
-                out.push("extra".to_string());
-                out.push(rest.to_string());
-            } else {
-                out.push(tok.clone());
-            }
-        } else {
-            out.push(tok.clone());
-        }
-    }
-    out
+struct ModelDisplayTexts {
+    full: String,
+    abbrev: String,
+    no_effort: Option<String>,
 }
 
-fn display_includes_effort(display_name: &str, effort: &str) -> bool {
-    let eff_words = normalize_effort_words(effort);
-    if eff_words.is_empty() {
-        return false;
+fn abbreviate_effort_compact(effort: &str) -> &str {
+    match effort {
+        "medium" => "med",
+        "extra high" => "xhigh",
+        "extra low" => "xlow",
+        other => other,
     }
-    let trimmed = display_name.trim();
-    if let Some(inner_start) = trimmed.rfind(['(', '（']) {
-        let after = &trimmed[inner_start..];
-        let mut chars = after.chars();
-        if let Some(open) = chars.next() {
-            let close = if open == '(' { ')' } else { '）' };
-            if let Some(inner) = chars.as_str().strip_suffix(close) {
-                let group_words = normalize_effort_words(inner);
-                return !group_words.is_empty() && group_words == eff_words;
-            }
-        }
+}
+
+fn format_model_segment_texts(model: &ResolvedModel, ascii: bool) -> Option<ModelDisplayTexts> {
+    let name = model.display_name.as_deref().filter(|s| !s.is_empty())?;
+    let joiner = if ascii { " / " } else { " · " };
+    let prefix = match (model.phase, ascii) {
+        (Some(OrchestratorPhase::Planner), false) => Some("Orch·P"),
+        (Some(OrchestratorPhase::Planner), true) => Some("Orch-P"),
+        (Some(OrchestratorPhase::Executor), false) => Some("Orch·E"),
+        (Some(OrchestratorPhase::Executor), true) => Some("Orch-E"),
+        (None, _) => None,
+    };
+    let with_prefix = |body: &str| match prefix {
+        Some(p) => format!("{p}{joiner}{body}"),
+        None => body.to_string(),
+    };
+    let full_base = with_prefix(name);
+    let abbrev_base = with_prefix(&abbreviate_leading_word(name));
+
+    if let Some(effort) = model.effort.as_deref() {
+        return Some(ModelDisplayTexts {
+            full: format!("{full_base}{joiner}{effort}"),
+            abbrev: format!("{abbrev_base}{joiner}{}", abbreviate_effort_compact(effort)),
+            no_effort: Some(abbrev_base),
+        });
     }
-    let disp_words = normalize_effort_words(trimmed);
-    if disp_words.len() <= eff_words.len() {
-        return false;
-    }
-    let split_idx = disp_words.len() - eff_words.len();
-    if disp_words[split_idx..] != eff_words[..] {
-        return false;
-    }
-    !(eff_words.len() == 1 && disp_words[split_idx - 1] == "extra")
+
+    let (stripped_base, embedded_eff) = split_parenthetical_effort(name);
+    let no_effort = embedded_eff.map(|_| with_prefix(&abbreviate_leading_word(stripped_base)));
+
+    Some(ModelDisplayTexts {
+        full: full_base,
+        abbrev: abbrev_base,
+        no_effort,
+    })
 }
 
 fn abbreviate_leading_word(text: &str) -> String {

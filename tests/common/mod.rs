@@ -164,15 +164,55 @@ struct ProtoTimestamp {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct StepToolCall {
+    #[prost(string, optional, tag = "2")]
+    name: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StepSystemMessage {
+    #[prost(string, optional, tag = "1")]
+    text: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StepPayloadBlob {
+    #[prost(message, optional, tag = "114")]
+    system_message: Option<StepSystemMessage>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct StepMetadataBlob {
     #[prost(message, optional, tag = "1")]
     created_at: Option<ProtoTimestamp>,
+    #[prost(message, optional, tag = "4")]
+    tool_call: Option<StepToolCall>,
 }
 
 pub fn build_step_meta_blob(secs: u64) -> Vec<u8> {
     StepMetadataBlob {
         created_at: Some(ProtoTimestamp {
             seconds: secs as i64,
+        }),
+        tool_call: None,
+    }
+    .encode_to_vec()
+}
+
+pub fn build_step_tool_call_meta_blob(tool_name: &str) -> Vec<u8> {
+    StepMetadataBlob {
+        created_at: None,
+        tool_call: Some(StepToolCall {
+            name: Some(tool_name.to_string()),
+        }),
+    }
+    .encode_to_vec()
+}
+
+pub fn build_step_system_payload_blob(text: &str) -> Vec<u8> {
+    StepPayloadBlob {
+        system_message: Some(StepSystemMessage {
+            text: Some(text.to_string()),
         }),
     }
     .encode_to_vec()

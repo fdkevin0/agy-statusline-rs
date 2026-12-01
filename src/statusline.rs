@@ -13,12 +13,18 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::agy::db::{
-    open_readonly_db, query_session_metadata_from_conn, query_session_metadata_in,
-    resolve_conversation_db_path, SessionMetadata, SpeedReader,
+    open_readonly_db, query_session_metadata_in, query_session_snapshot_from_conn,
+    resolve_conversation_db_path, ActiveOrchestratorTurn, OrchestratorPhase, SessionMetadata,
+    SpeedReader,
+};
+use crate::agy::model::{
+    display_includes_effort, is_orchestrator_model_id, is_orchestrator_placeholder_label,
+    split_sanitized_model_and_effort,
 };
 use crate::agy::quota::{
     load_quota_snapshot, save_quota_snapshot, BucketHistory, QuotaSnapshot, QuotaSource,
 };
+use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings};
 use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
     estimate_conversation_cost_usd_with_parent_conn, is_pricing_fingerprint_fresh,
@@ -28,7 +34,7 @@ use crate::stats::{
 use crate::statusline::git::{GitInfo, GitProbe};
 use crate::statusline::metrics::resolve_credit_views;
 use crate::statusline::render::{write_statusline_with, RenderExtras};
-use crate::sys::fmt::{ascii_values_conflict, trimmed_non_empty};
+use crate::sys::fmt::{ascii_values_conflict, sanitize_inline_text, trimmed_non_empty};
 use crate::sys::time::parse_rfc3339_unix_secs;
 
 /// Maximum age (6 hours) for falling back to cached `quota_snapshot.json` on empty statusline ticks.
@@ -495,6 +501,151 @@ fn layout_needs_quota_or_plan(cfg: &LayoutConfig) -> bool {
     })
 }
 
+/// Normalized active model resolved once at the `statusline` boundary for rendering and quota affinity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedModel {
+    pub(crate) phase: Option<OrchestratorPhase>,
+    pub(crate) display_name: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) quota_id: Option<String>,
+}
+
+fn is_orchestrator_placeholder(model: &ModelInfo) -> bool {
+    match trimmed_non_empty(model.display_name.as_deref()) {
+        Some(d) => is_orchestrator_placeholder_label(d),
+        None => trimmed_non_empty(model.id.as_deref()).is_some_and(is_orchestrator_model_id),
+    }
+}
+
+fn sanitize_concrete_model(raw: &str, reject_spaced_orchestrator_id: bool) -> Option<String> {
+    let cleaned = sanitize_inline_text(raw);
+    if cleaned.is_empty()
+        || is_orchestrator_placeholder_label(&cleaned)
+        || ((reject_spaced_orchestrator_id || !cleaned.contains(' '))
+            && is_orchestrator_model_id(&cleaned))
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+impl ResolvedModel {
+    pub(crate) fn from_payload(model: &ModelInfo) -> Option<Self> {
+        let display_name = model
+            .display_name
+            .as_deref()
+            .map(sanitize_inline_text)
+            .filter(|s| !s.is_empty());
+        let effort = display_name.as_deref().and_then(|name| {
+            model
+                .effort
+                .as_deref()
+                .map(sanitize_inline_text)
+                .filter(|e| !e.is_empty() && !display_includes_effort(name, e))
+        });
+        // Drop wrapper Orchestrator IDs once `display_name` already resolves a concrete model so
+        // its tokens (e.g. `gemini`) cannot poison 3p quota affinity.
+        let quota_id = model.id.as_deref().map(sanitize_inline_text).filter(|id| {
+            !id.is_empty()
+                && (!is_orchestrator_model_id(id)
+                    || display_name.is_none()
+                    || is_orchestrator_placeholder(model))
+        });
+        (display_name.is_some() || quota_id.is_some()).then_some(Self {
+            phase: None,
+            display_name,
+            effort,
+            quota_id,
+        })
+    }
+}
+
+fn layout_needs_model_or_quota(cfg: &LayoutConfig) -> bool {
+    cfg.rows.iter().flatten().any(|w| {
+        matches!(
+            w,
+            WidgetId::Model | WidgetId::Quota5h | WidgetId::QuotaWeekly
+        )
+    })
+}
+
+/// Returns `true` when AGY is idle/completed (so the upcoming turn starts in Planner),
+/// unless a tool confirmation prompt is still pending mid-turn.
+fn is_payload_idle(payload: &StatuslinePayload) -> bool {
+    if payload.tool_confirmation_pending == Some(true) {
+        return false;
+    }
+    match trimmed_non_empty(payload.agent_state.as_deref()) {
+        Some(state) => {
+            let lower = state.to_ascii_lowercase();
+            lower == "idle" || lower == "completed"
+        }
+        None => true,
+    }
+}
+
+pub(crate) fn resolve_active_model(
+    payload: &StatuslinePayload,
+    settings: Option<&OrchestratorSettings>,
+    active_turn: Option<&ActiveOrchestratorTurn>,
+) -> Option<ResolvedModel> {
+    let model_info = payload.model.as_ref()?;
+    if is_orchestrator_placeholder(model_info) {
+        let resolved_orch = if is_payload_idle(payload) {
+            settings.and_then(|s| s.planner.as_deref()).map(|p| {
+                (
+                    Some(OrchestratorPhase::Planner),
+                    sanitize_inline_text(p),
+                    None,
+                )
+            })
+        } else {
+            let db_disp = active_turn
+                .and_then(|t| t.model_display_name.as_deref())
+                .and_then(|m| sanitize_concrete_model(m, false));
+            let db_resp = active_turn
+                .and_then(|t| t.response_model.as_deref())
+                .and_then(|m| sanitize_concrete_model(m, true));
+            let db_live = db_disp.or_else(|| db_resp.clone());
+            match active_turn.and_then(|t| t.phase) {
+                Some(phase) => {
+                    let cfg_role = settings.and_then(|s| match phase {
+                        OrchestratorPhase::Planner => s.planner.as_deref(),
+                        OrchestratorPhase::Executor => s.executor.as_deref(),
+                    });
+                    db_live
+                        .or_else(|| cfg_role.map(sanitize_inline_text))
+                        .map(|chosen| (Some(phase), chosen, db_resp))
+                }
+                None => match db_live {
+                    Some(live_model) => Some((None, live_model, db_resp)),
+                    None => settings.and_then(|s| s.planner.as_deref()).map(|p| {
+                        (
+                            Some(OrchestratorPhase::Planner),
+                            sanitize_inline_text(p),
+                            None,
+                        )
+                    }),
+                },
+            }
+        };
+
+        if let Some((phase, chosen_clean, db_resp)) = resolved_orch {
+            let (base, effort) = split_sanitized_model_and_effort(&chosen_clean);
+            if !base.is_empty() {
+                return Some(ResolvedModel {
+                    phase,
+                    display_name: Some(base),
+                    effort,
+                    quota_id: db_resp,
+                });
+            }
+        }
+    }
+
+    ResolvedModel::from_payload(model_info)
+}
+
 fn filter_fresh_fallback_quota(
     snap: &QuotaSnapshot,
     now_unix_secs: u64,
@@ -782,14 +933,26 @@ fn probe_git(payload: &StatuslinePayload, git_probe: &dyn GitProbe, cfg: &Layout
     }
 }
 
-fn resolve_session_metadata_and_cost(
+struct ResolvedSessionState {
+    meta: SessionMetadata,
+    unpriced_turns: u64,
+    resolved_model: Option<ResolvedModel>,
+}
+
+fn resolve_session_state(
     payload: &StatuslinePayload,
     runtime: &StatuslineRuntime<'_>,
     cfg: &LayoutConfig,
-) -> (SessionMetadata, u64) {
+) -> ResolvedSessionState {
     let conv_id = trimmed_non_empty(payload.conversation_id.as_deref());
     let cli_dir = runtime.session.local_cli_dir();
     let needs_meta = layout_needs_session_metadata(cfg);
+    let wants_orch = layout_needs_model_or_quota(cfg)
+        && payload
+            .model
+            .as_ref()
+            .is_some_and(is_orchestrator_placeholder);
+    let wants_live_orch = wants_orch && !is_payload_idle(payload);
     let needs_cost = cfg
         .rows
         .iter()
@@ -820,28 +983,39 @@ fn resolve_session_metadata_and_cost(
         None
     };
 
-    // Reuse a single read-only parent SQLite connection when both metadata and uncached SQLite
-    // cost read the same local conversation DB.
-    let shared_parent_conn = (needs_meta && needs_cost && cached_cost.is_none())
-        .then(|| {
-            cli_dir
-                .zip(conv_id)
-                .and_then(|(dir, cid)| resolve_conversation_db_path(dir, cid))
-                .and_then(|db_path| open_readonly_db(&db_path).ok())
-        })
-        .flatten();
+    // Reuse a single read-only parent SQLite connection across metadata, uncached SQLite cost,
+    // and active Orchestrator phase tracking for the same local conversation DB.
+    let shared_parent_conn = (wants_live_orch
+        || (needs_meta && needs_cost && cached_cost.is_none()))
+    .then(|| {
+        cli_dir
+            .zip(conv_id)
+            .and_then(|(dir, cid)| resolve_conversation_db_path(dir, cid))
+            .and_then(|db_path| open_readonly_db(&db_path).ok())
+    })
+    .flatten();
 
-    let mut meta = if let Some(conn) = shared_parent_conn.as_ref() {
-        query_session_metadata_from_conn(conn)
-    } else if needs_meta {
-        match (runtime.session, conv_id) {
-            (SessionSource::LocalDir(dir), Some(id)) => query_session_metadata_in(dir, id),
-            (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
-            _ => SessionMetadata::default(),
-        }
+    let (mut meta, live_turn) = if let Some(conn) = shared_parent_conn.as_ref() {
+        query_session_snapshot_from_conn(conn, needs_meta, wants_live_orch)
     } else {
-        SessionMetadata::default()
+        let meta = if needs_meta {
+            match (runtime.session, conv_id) {
+                (SessionSource::LocalDir(dir), Some(id)) => query_session_metadata_in(dir, id),
+                (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
+                _ => SessionMetadata::default(),
+            }
+        } else {
+            SessionMetadata::default()
+        };
+        (meta, ActiveOrchestratorTurn::default())
     };
+
+    let orch_settings = wants_orch
+        .then(|| cli_dir.and_then(read_orchestrator_settings))
+        .flatten();
+    let active_turn = wants_live_orch.then_some(live_turn);
+    let resolved_model =
+        resolve_active_model(payload, orch_settings.as_ref(), active_turn.as_ref());
 
     let mut unpriced_turns = 0u64;
     if needs_cost {
@@ -882,7 +1056,11 @@ fn resolve_session_metadata_and_cost(
         }
     }
 
-    (meta, unpriced_turns)
+    ResolvedSessionState {
+        meta,
+        unpriced_turns,
+        resolved_model,
+    }
 }
 
 /// Parses `input` JSON and writes the statusline according to `runtime` and `cfg`.
@@ -926,20 +1104,21 @@ pub fn process_statusline<W: Write>(
 ) -> io::Result<()> {
     let payload: StatuslinePayload = serde_json::from_str(input).unwrap_or_default();
     let git_info = probe_git(&payload, runtime.git_probe, cfg);
-    let (meta, unpriced_turns) = resolve_session_metadata_and_cost(&payload, runtime, cfg);
+    let session_state = resolve_session_state(&payload, runtime, cfg);
     let quota_state =
         resolve_statusline_quota_state(&payload, runtime.cache_dir, runtime.now_unix_secs, cfg);
     let extras = RenderExtras {
-        unpriced_turns,
+        unpriced_turns: session_state.unpriced_turns,
         quota_override: quota_state.fallback_quota.as_ref(),
         quota_history: quota_state.history.as_ref(),
         plan_tier_override: quota_state.plan_tier_override.as_deref(),
         ai_credits_fallback: quota_state.ai_credits_fallback,
+        resolved_model: session_state.resolved_model.as_ref(),
     };
 
     write_statusline_with(
         &payload,
-        &meta,
+        &session_state.meta,
         &git_info,
         &extras,
         runtime.now_unix_secs,
@@ -1540,5 +1719,142 @@ mod tests {
         process_statusline(empty_json, &rt3, &cfg, &mut out3).unwrap();
         let text3 = String::from_utf8(out3).unwrap();
         assert!(!text3.contains("5h 60%"), "stale quota leaked: {text3:?}");
+    }
+
+    #[test]
+    fn orchestrator_placeholder_and_live_role_resolution() {
+        // Concrete display_name must override wrapper ID (bug #2).
+        let concrete_with_wrapper_id = ModelInfo {
+            id: Some("gemini-pro-orchestrator-neon".to_string()),
+            display_name: Some("Claude Opus 5.5 (High)".to_string()),
+            effort: None,
+        };
+        assert!(!is_orchestrator_placeholder(&concrete_with_wrapper_id));
+
+        let placeholder = ModelInfo {
+            id: Some("gemini-pro-orchestrator-neon".to_string()),
+            display_name: Some("Orchestrator (Neon)".to_string()),
+            effort: None,
+        };
+        assert!(is_orchestrator_placeholder(&placeholder));
+
+        // Wrapper placeholder with `effort` set must still resolve orchestrator role and preserve
+        // wrapper `quota_id` when unconfigured.
+        let placeholder_with_effort = ModelInfo {
+            id: Some("gemini-pro-orchestrator-neon".to_string()),
+            display_name: Some("Orchestrator (Neon)".to_string()),
+            effort: Some("high".to_string()),
+        };
+        assert!(is_orchestrator_placeholder(&placeholder_with_effort));
+        assert_eq!(
+            ResolvedModel::from_payload(&placeholder_with_effort),
+            Some(ResolvedModel {
+                phase: None,
+                display_name: Some("Orchestrator (Neon)".to_string()),
+                effort: Some("high".to_string()),
+                quota_id: Some("gemini-pro-orchestrator-neon".to_string()),
+            })
+        );
+
+        let settings = OrchestratorSettings {
+            planner: Some("Gemini 4 Carbon (High)".to_string()),
+            executor: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+        };
+
+        // Idle -> upcoming Planner from settings.
+        let idle_payload = StatuslinePayload {
+            agent_state: Some("idle".to_string()),
+            model: Some(placeholder.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_active_model(&idle_payload, Some(&settings), None),
+            Some(ResolvedModel {
+                phase: Some(OrchestratorPhase::Planner),
+                display_name: Some("Gemini 4 Carbon".to_string()),
+                effort: Some("high".to_string()),
+                quota_id: None,
+            })
+        );
+
+        // Pending confirmation overrides idle so live Executor phase stays visible.
+        let confirm_payload = StatuslinePayload {
+            agent_state: Some("idle".to_string()),
+            tool_confirmation_pending: Some(true),
+            model: Some(placeholder.clone()),
+            ..Default::default()
+        };
+        let exec_turn = ActiveOrchestratorTurn {
+            phase: Some(OrchestratorPhase::Executor),
+            model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+            response_model: Some("claude-sonnet-5-5".to_string()),
+        };
+        assert_eq!(
+            resolve_active_model(&confirm_payload, Some(&settings), Some(&exec_turn)),
+            Some(ResolvedModel {
+                phase: Some(OrchestratorPhase::Executor),
+                display_name: Some("Claude Sonnet 5.5".to_string()),
+                effort: Some("medium".to_string()),
+                quota_id: Some("claude-sonnet-5-5".to_string()),
+            })
+        );
+
+        // Active with DB phase=Executor before first gen_metadata row -> falls back to settings.executor.
+        let thinking_payload = StatuslinePayload {
+            agent_state: Some("thinking".to_string()),
+            model: Some(placeholder),
+            ..Default::default()
+        };
+        let exec_pending_gen = ActiveOrchestratorTurn {
+            phase: Some(OrchestratorPhase::Executor),
+            model_display_name: None,
+            response_model: None,
+        };
+        assert_eq!(
+            resolve_active_model(&thinking_payload, Some(&settings), Some(&exec_pending_gen)),
+            Some(ResolvedModel {
+                phase: Some(OrchestratorPhase::Executor),
+                display_name: Some("Claude Sonnet 5.5".to_string()),
+                effort: Some("medium".to_string()),
+                quota_id: None,
+            })
+        );
+
+        // Active session with concrete payload ignores disk settings AND drops wrapper ID from quota tokens.
+        let concrete_payload = StatuslinePayload {
+            agent_state: Some("thinking".to_string()),
+            model: Some(concrete_with_wrapper_id),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_active_model(&concrete_payload, Some(&settings), Some(&exec_turn)),
+            Some(ResolvedModel {
+                phase: None,
+                display_name: Some("Claude Opus 5.5 (High)".to_string()),
+                effort: None,
+                quota_id: None,
+            })
+        );
+
+        // Unknown-phase active turn with live DB model omits fabricated Orch·P prefix, while
+        // worker display labels like "(Orchestrator)" are accepted and wrapper IDs rejected.
+        let unknown_phase_turn = ActiveOrchestratorTurn {
+            phase: None,
+            model_display_name: Some("Gemini 4 Hydrogen (Orchestrator)".to_string()),
+            response_model: Some("gemini-4-orchestrator-neon".to_string()),
+        };
+        assert_eq!(
+            resolve_active_model(
+                &thinking_payload,
+                Some(&settings),
+                Some(&unknown_phase_turn)
+            ),
+            Some(ResolvedModel {
+                phase: None,
+                display_name: Some("Gemini 4 Hydrogen (Orchestrator)".to_string()),
+                effort: None,
+                quota_id: None,
+            })
+        );
     }
 }

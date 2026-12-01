@@ -12,8 +12,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::agy::protobuf::{
-    extract_gen_metadata_summary, is_foreign_cascade_id, RetryAttemptRecord, RetryStatusClass,
-    TurnMetrics,
+    extract_gen_metadata_summary, extract_step_payload_system_text, extract_step_phase_metadata,
+    is_foreign_cascade_id, RetryAttemptRecord, RetryStatusClass, TurnMetrics,
 };
 use crate::sys::fs::{is_absent_or_real_file, is_real_dir};
 
@@ -291,15 +291,25 @@ pub(crate) fn compute_median(values: &[f64]) -> Option<f64> {
     }
 }
 
-/// Extracts speed, TTFT, context window, and retry anomaly metadata from an already-open
-/// read-only connection, inferring the expected conversation UUID from the DB filename to skip
-/// cloned fork/side-question rows.
-pub(crate) fn query_session_metadata_from_conn(conn: &Connection) -> SessionMetadata {
-    let expected_id = conn
-        .path()
-        .and_then(|p| conversation_id_from_db_path(Path::new(p)));
-    query_session_metadata_from_conn_for_id(conn, expected_id.as_deref())
+/// Live execution phase within an Orchestrator turn derived from `steps` + `gen_metadata`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrchestratorPhase {
+    Planner,
+    Executor,
 }
+
+/// Live role phase and most recent matching LLM model observed in the active Orchestrator turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ActiveOrchestratorTurn {
+    pub(crate) phase: Option<OrchestratorPhase>,
+    pub(crate) model_display_name: Option<String>,
+    pub(crate) response_model: Option<String>,
+}
+
+const MAX_ORCH_STEP_BLOB_BYTES: i64 = 262_144;
+const STEP_TYPE_USER_INPUT: i64 = 14;
+const STEP_TYPE_SYSTEM_MESSAGE: i64 = 101;
+const STEP_TYPE_TOOL_CALL: i64 = 132;
 
 fn record_retry_anomaly(summary: &mut RetryAnomalySummary, attempt: &RetryAttemptRecord) {
     if !attempt.is_anomaly() {
@@ -329,24 +339,184 @@ fn record_retry_anomaly(summary: &mut RetryAnomalySummary, attempt: &RetryAttemp
     }
 }
 
-fn query_session_metadata_from_conn_for_id(
+fn finalize_session_metadata(
+    meta: &mut SessionMetadata,
+    turns: &[TurnMetrics],
+    retry_summary: RetryAnomalySummary,
+) {
+    if retry_summary.retry_count > 0 {
+        meta.retry_anomaly = Some(retry_summary);
+    }
+    let Some(first) = turns.first() else {
+        return;
+    };
+    meta.last_turn_speed = Some((first.output_tokens as f64) / first.decode_secs);
+    meta.ttft_secs = first.ttft_secs;
+    meta.e2e_speed = first
+        .ttft_secs
+        .map(|t| (first.output_tokens as f64) / (t + first.decode_secs));
+    meta.thinking_tokens = first.thinking_tokens;
+
+    let total_tokens: u64 = turns
+        .iter()
+        .take(5)
+        .map(|t| t.output_tokens)
+        .fold(0u64, u64::saturating_add);
+    let total_secs: f64 = turns.iter().take(5).map(|t| t.decode_secs).sum();
+    if total_secs > 0.0 {
+        meta.speed = Some((total_tokens as f64) / total_secs);
+    }
+
+    let speeds: Vec<f64> = turns
+        .iter()
+        .map(|t| (t.output_tokens as f64) / t.decode_secs)
+        .collect();
+    meta.median_speed = compute_median(&speeds);
+}
+
+fn classify_step_phase_transition(
+    step_type: i64,
+    tool_name: Option<&str>,
+    payload_blob: Option<&[u8]>,
+) -> Option<OrchestratorPhase> {
+    match step_type {
+        STEP_TYPE_TOOL_CALL => match tool_name {
+            Some("exit_plan_mode") => Some(OrchestratorPhase::Executor),
+            Some("enter_plan_mode") => Some(OrchestratorPhase::Planner),
+            _ => None,
+        },
+        STEP_TYPE_SYSTEM_MESSAGE => {
+            let text = payload_blob.and_then(extract_step_payload_system_text)?;
+            let trimmed = text.trim_start();
+            if trimmed.starts_with("Plan mode is off") {
+                Some(OrchestratorPhase::Executor)
+            } else if trimmed.starts_with("Plan mode is on") || trimmed.starts_with("[plan review]")
+            {
+                Some(OrchestratorPhase::Planner)
+            } else {
+                None
+            }
+        }
+        STEP_TYPE_USER_INPUT => Some(OrchestratorPhase::Planner),
+        _ => None,
+    }
+}
+
+fn scan_boundary_rows(
+    mut step_rows: rusqlite::Rows<'_>,
+    expected_conversation_id: Option<&str>,
+) -> Option<(OrchestratorPhase, u64)> {
+    while let Ok(Some(row)) = step_rows.next() {
+        let Ok(idx) = row.get::<_, i64>(0).and_then(|v| {
+            u64::try_from(v).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(0, "idx".into(), rusqlite::types::Type::Integer)
+            })
+        }) else {
+            continue;
+        };
+        let Ok(step_type) = row.get::<_, i64>(1) else {
+            continue;
+        };
+        let meta_blob: Option<Vec<u8>> = row.get(2).ok().flatten();
+        let meta = meta_blob.as_deref().and_then(extract_step_phase_metadata);
+        if is_foreign_cascade_id(
+            meta.as_ref().and_then(|m| m.origin_cascade_id.as_deref()),
+            expected_conversation_id,
+        ) {
+            continue;
+        }
+        let payload_blob: Option<Vec<u8>> = row.get(3).ok().flatten();
+        if let Some(phase) = classify_step_phase_transition(
+            step_type,
+            meta.as_ref().and_then(|m| m.tool_name.as_deref()),
+            payload_blob.as_deref(),
+        ) {
+            return Some((phase, idx));
+        }
+    }
+    None
+}
+
+fn query_orchestrator_phase_boundary(
     conn: &Connection,
     expected_conversation_id: Option<&str>,
-) -> SessionMetadata {
+) -> Option<(OrchestratorPhase, u64)> {
+    // Stage 1: locate the newest own USER_INPUT / system handoff boundary without being
+    // diluted by hundreds of regular `step_type = 132` tool calls inside an Executor run.
+    let base_boundary = conn
+        .prepare(
+            "SELECT idx, step_type, metadata,
+                    CASE WHEN step_type = 101 AND length(step_payload) <= ?1 THEN step_payload ELSE NULL END
+             FROM steps
+             WHERE step_type IN (14, 101)
+               AND (metadata IS NULL OR length(metadata) <= ?1)
+             ORDER BY idx DESC
+             LIMIT 64",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query([MAX_ORCH_STEP_BLOB_BYTES])
+                .ok()
+                .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
+        });
+
+    // Stage 2: check only tool calls strictly newer than `base_boundary` so an in-flight
+    // `exit_plan_mode` / `enter_plan_mode` before its system message lands still takes effect.
+    let min_idx = base_boundary
+        .and_then(|(_, idx)| i64::try_from(idx).ok())
+        .unwrap_or(-1);
+    let tool_boundary = conn
+        .prepare(
+            "SELECT idx, step_type, metadata, NULL
+             FROM steps
+             WHERE step_type = 132
+               AND idx > ?2
+               AND (metadata IS NULL OR length(metadata) <= ?1)
+             ORDER BY idx DESC
+             LIMIT 256",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query([MAX_ORCH_STEP_BLOB_BYTES, min_idx])
+                .ok()
+                .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
+        });
+
+    tool_boundary.or(base_boundary)
+}
+
+fn query_session_snapshot_for_id(
+    conn: &Connection,
+    expected_conversation_id: Option<&str>,
+    needs_meta: bool,
+    needs_orchestrator_phase: bool,
+) -> (SessionMetadata, ActiveOrchestratorTurn) {
     let mut meta = SessionMetadata::default();
-    let Ok(mut stmt) = conn
+    let mut active_turn = ActiveOrchestratorTurn::default();
+    if !needs_meta && !needs_orchestrator_phase {
+        return (meta, active_turn);
+    }
+
+    let boundary = needs_orchestrator_phase
+        .then(|| query_orchestrator_phase_boundary(conn, expected_conversation_id))
+        .flatten();
+    active_turn.phase = boundary.map(|(phase, _)| phase);
+
+    let Ok(mut gen_stmt) = conn
         .prepare("SELECT data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC LIMIT 32")
     else {
-        return meta;
+        return (meta, active_turn);
     };
-    let Ok(mut rows) = stmt.query([]) else {
-        return meta;
+    let Ok(mut gen_rows) = gen_stmt.query([]) else {
+        return (meta, active_turn);
     };
 
     let mut turns: Vec<TurnMetrics> = Vec::with_capacity(9);
     let mut own_rows_seen = 0usize;
     let mut retry_summary = RetryAnomalySummary::default();
-    while let Ok(Some(row)) = rows.next() {
+    let mut phase_model_resolved = !needs_orchestrator_phase;
+
+    while let Ok(Some(row)) = gen_rows.next() {
         let Ok(blob) = row.get::<_, Vec<u8>>(0) else {
             continue;
         };
@@ -359,51 +529,71 @@ fn query_session_metadata_from_conn_for_id(
         ) {
             continue;
         }
-        own_rows_seen += 1;
-        if let Some(tm) = summary.turn {
-            turns.push(tm);
+
+        if needs_meta && own_rows_seen < 9 {
+            own_rows_seen += 1;
+            if let Some(tm) = summary.turn {
+                turns.push(tm);
+            }
+            meta.max_context_tokens = meta.max_context_tokens.or(summary.max_context_tokens);
+            meta.estimated_context_tokens = meta
+                .estimated_context_tokens
+                .or(summary.estimated_context_tokens);
+            for attempt in summary.retry_attempts.iter().rev() {
+                record_retry_anomaly(&mut retry_summary, attempt);
+            }
         }
-        meta.max_context_tokens = meta.max_context_tokens.or(summary.max_context_tokens);
-        meta.estimated_context_tokens = meta
-            .estimated_context_tokens
-            .or(summary.estimated_context_tokens);
-        for attempt in summary.retry_attempts.iter().rev() {
-            record_retry_anomaly(&mut retry_summary, attempt);
+
+        // Only bind a generation executed strictly after the boundary step so Planner's
+        // exit_plan_mode turn cannot leak into the newly started Executor phase; if no step
+        // boundary exists yet, bind the newest own gen_metadata model with `phase = None`.
+        let after_boundary = boundary.is_none_or(|(_, phase_start_idx)| {
+            summary.step_indices.iter().any(|&s| s > phase_start_idx)
+        });
+        if !phase_model_resolved
+            && after_boundary
+            && (summary.model_display_name.is_some() || summary.response_model.is_some())
+        {
+            active_turn.model_display_name = summary.model_display_name;
+            active_turn.response_model = summary.response_model;
+            phase_model_resolved = true;
         }
-        if own_rows_seen >= 9 {
+
+        let meta_done = !needs_meta || own_rows_seen >= 9;
+        if meta_done && phase_model_resolved {
             break;
         }
     }
 
-    if retry_summary.retry_count > 0 {
-        meta.retry_anomaly = Some(retry_summary);
+    if needs_meta {
+        finalize_session_metadata(&mut meta, &turns, retry_summary);
     }
+    (meta, active_turn)
+}
 
-    if let Some(first) = turns.first() {
-        meta.last_turn_speed = Some((first.output_tokens as f64) / first.decode_secs);
-        meta.ttft_secs = first.ttft_secs;
-        meta.e2e_speed = first
-            .ttft_secs
-            .map(|t| (first.output_tokens as f64) / (t + first.decode_secs));
-        meta.thinking_tokens = first.thinking_tokens;
+/// Extracts requested session metadata and/or active Orchestrator turn in a single `gen_metadata` pass.
+pub(crate) fn query_session_snapshot_from_conn(
+    conn: &Connection,
+    needs_meta: bool,
+    needs_orchestrator_phase: bool,
+) -> (SessionMetadata, ActiveOrchestratorTurn) {
+    let expected_id = conn
+        .path()
+        .and_then(|p| conversation_id_from_db_path(Path::new(p)));
+    query_session_snapshot_for_id(
+        conn,
+        expected_id.as_deref(),
+        needs_meta,
+        needs_orchestrator_phase,
+    )
+}
 
-        let total_tokens: u64 = turns
-            .iter()
-            .take(5)
-            .map(|t| t.output_tokens)
-            .fold(0u64, u64::saturating_add);
-        let total_secs: f64 = turns.iter().take(5).map(|t| t.decode_secs).sum();
-        if total_secs > 0.0 {
-            meta.speed = Some((total_tokens as f64) / total_secs);
-        }
-
-        let speeds: Vec<f64> = turns
-            .iter()
-            .map(|t| (t.output_tokens as f64) / t.decode_secs)
-            .collect();
-        meta.median_speed = compute_median(&speeds);
-    }
-    meta
+#[cfg(test)]
+pub(crate) fn query_active_orchestrator_turn_from_conn(
+    conn: &Connection,
+    expected_conversation_id: Option<&str>,
+) -> ActiveOrchestratorTurn {
+    query_session_snapshot_for_id(conn, expected_conversation_id, false, true).1
 }
 
 /// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata.
@@ -414,7 +604,7 @@ pub(crate) fn query_session_metadata_in(cli_dir: &Path, conversation_id: &str) -
     let Ok(conn) = open_readonly_db(&db_path) else {
         return SessionMetadata::default();
     };
-    query_session_metadata_from_conn_for_id(&conn, Some(conversation_id))
+    query_session_snapshot_for_id(&conn, Some(conversation_id), true, false).0
 }
 
 #[cfg(test)]
@@ -813,5 +1003,286 @@ mod tests {
         assert!((anomaly.total_retry_delay_secs - 3.5).abs() < 1e-6);
         assert_eq!(anomaly.latest_class, RetryStatusClass::Capacity503);
         assert_eq!(anomaly.latest_status_code, Some(503));
+    }
+
+    #[test]
+    fn query_active_orchestrator_turn_tracks_planner_executor_transitions_and_ignores_tool_arg_mentions(
+    ) {
+        use crate::agy::protobuf::{encode_step_system_payload, encode_step_tool_call_meta};
+
+        let (_dir, conn, uuid) = create_temp_conv_db();
+        let parent_uuid = "11111111-1111-4111-8111-111111111111";
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+
+        // Missing boundary yields empty turn.
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn::default()
+        );
+
+        // User input starts Planner; Planner generation covers step 1.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (0, 14, ?1, NULL)",
+            [encode_step_tool_call_meta(None, Some(uuid))],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            [encode_gen_blob(GenBlobSpec {
+                origin_cascade_id: Some(uuid),
+                step_indices: vec![1],
+                disp_name: Some("Gemini 4 Carbon (High)"),
+                resp_model: Some("gemini-4-carbon"),
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Planner),
+                model_display_name: Some("Gemini 4 Carbon (High)".to_string()),
+                response_model: Some("gemini-4-carbon".to_string()),
+            }
+        );
+
+        // Transition to Executor via exit_plan_mode at step 2 + system_message at step 3,
+        // before Executor has written its first gen_metadata row: must NOT inherit Planner model.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (2, 132, ?1, NULL)",
+            [encode_step_tool_call_meta(
+                Some("exit_plan_mode"),
+                Some(uuid),
+            )],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (3, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("Plan mode is off. Execute."),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Executor),
+                model_display_name: None,
+                response_model: None,
+            }
+        );
+
+        // Foreign [plan review] step must be ignored; Executor gen at step 4 resolves Executor model.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (4, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(parent_uuid)),
+                encode_step_system_payload("[plan review] Plan mode is on"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            [encode_gen_blob(GenBlobSpec {
+                origin_cascade_id: Some(uuid),
+                step_indices: vec![4],
+                disp_name: Some("Claude Sonnet 5.5 (Medium)"),
+                resp_model: Some("claude-sonnet-5-5"),
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Executor),
+                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+                response_model: Some("claude-sonnet-5-5".to_string()),
+            }
+        );
+
+        // Regular step 132 run_command whose step_payload mentions enter_plan_mode, "[plan review due]"
+        // sent to Executor before enter_plan_mode, and a model-less gen row must keep Executor + its model.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (5, 132, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(Some("run_command"), Some(uuid)),
+                encode_step_system_payload("[plan review] enter_plan_mode"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (6, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("[plan review due] 30 invocations..."),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
+            [encode_gen_blob(GenBlobSpec {
+                origin_cascade_id: Some(uuid),
+                step_indices: vec![6],
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Executor),
+                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+                response_model: Some("claude-sonnet-5-5".to_string()),
+            }
+        );
+
+        // Actual step 101 "[plan review]" returns phase to Planner without leaking stale Executor gen.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (7, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("[plan review] Plan mode is on"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Planner),
+                model_display_name: None,
+                response_model: None,
+            }
+        );
+
+        // Single-pass snapshot returns BOTH session metadata and active turn cleanly.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (8, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("Plan mode is off. Resume executor."),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (3, ?1)",
+            [encode_gen_blob(GenBlobSpec {
+                origin_cascade_id: Some(uuid),
+                step_indices: vec![9],
+                disp_name: Some("Claude Sonnet 5.5 (Medium)"),
+                resp_model: Some("claude-sonnet-5-5"),
+                output_tok: 120,
+                dur_secs: 2,
+                max_context_tokens: 200_000,
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+        let (snap_meta, snap_turn) = query_session_snapshot_from_conn(&conn, true, true);
+        assert_eq!(snap_meta.speed, Some(60.0));
+        assert_eq!(snap_meta.max_context_tokens, Some(200_000));
+        assert_eq!(
+            snap_turn,
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Executor),
+                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+                response_model: Some("claude-sonnet-5-5".to_string()),
+            }
+        );
+
+        // Executor phase stays intact even after >600 regular tool calls following step 8.
+        conn.execute(
+            "WITH RECURSIVE cnt(x) AS (VALUES(10) UNION ALL SELECT x + 1 FROM cnt WHERE x < 620)
+             INSERT INTO steps (idx, step_type, metadata, step_payload)
+             SELECT x, 132, ?1, NULL FROM cnt",
+            [encode_step_tool_call_meta(Some("run_command"), Some(uuid))],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Executor),
+                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+                response_model: Some("claude-sonnet-5-5".to_string()),
+            }
+        );
+
+        // Without step boundaries, gen_metadata-only DB surfaces the live executed model with `phase = None`.
+        conn.execute("DELETE FROM steps", []).unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: None,
+                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+                response_model: Some("claude-sonnet-5-5".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn large_gen_metadata_and_plan_mode_on_step_resolve_active_model() {
+        use crate::agy::protobuf::{encode_step_system_payload, encode_step_tool_call_meta};
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        let uuid = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (1, 132, ?1, NULL)",
+            [encode_step_tool_call_meta(
+                Some("exit_plan_mode"),
+                Some(uuid),
+            )],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (2, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("Plan mode is on. Revise plan."),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE cnt(x) AS (VALUES(3) UNION ALL SELECT x + 1 FROM cnt WHERE x < 270)
+             INSERT INTO steps (idx, step_type, metadata, step_payload)
+             SELECT x, 132, ?1, NULL FROM cnt",
+            [encode_step_tool_call_meta(Some("run_command"), Some(uuid))],
+        )
+        .unwrap();
+
+        let padding = "x".repeat(300_000);
+        let large_blob = encode_gen_blob(GenBlobSpec {
+            origin_cascade_id: Some(uuid),
+            step_indices: vec![271],
+            disp_name: Some("Gemini 4 Carbon (High)"),
+            resp_model: Some("gemini-4-carbon"),
+            id_7: Some(&padding),
+            ..Default::default()
+        });
+        assert!(large_blob.len() > MAX_ORCH_STEP_BLOB_BYTES as usize);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            [large_blob],
+        )
+        .unwrap();
+
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Planner),
+                model_display_name: Some("Gemini 4 Carbon (High)".to_string()),
+                response_model: Some("gemini-4-carbon".to_string()),
+            }
+        );
     }
 }

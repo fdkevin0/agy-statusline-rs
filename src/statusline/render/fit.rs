@@ -15,6 +15,7 @@ const COMPACT_STAGES: &[CompactStage] = &[
     CompactStage::CtxDropLimit,
     CompactStage::CtxCollapseBar,
     CompactStage::ModelAbbreviate,
+    CompactStage::ModelDropEffort,
     CompactStage::ModelTruncate,
     CompactStage::AccountDropDomain,
     CompactStage::TitleTruncate,

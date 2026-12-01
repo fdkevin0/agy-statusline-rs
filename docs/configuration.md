@@ -66,7 +66,7 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | ID | Prio | Description | Source & Behavior |
 | :--- | :---: | :--- | :--- |
 | `state` | 5 | Agent state | `tool_confirmation_pending` -> `CONFIRM`; else `agent_state` (`READY`, `THINKING`, `WORKING`, `TOOL`, `REVIEW`, `AUTH`, `INIT`, `DONE`, `ERROR`, or uppercased fallback) |
-| `model` | 4 | Model + effort | `model.display_name` + `model.effort` (dedupes trailing effort suffixes and `x`/`extra` equivalence) |
+| `model` | 4 | Model + effort | `model.display_name` + `model.effort` (dedupes trailing `(<effort>)` / `(<effort> thinking)` suffixes and `x`/`extra` equivalence); for AGY `>= 1.5.14` custom Orchestrator placeholders, tracks live active Planner (`Orch·P`) vs Executor (`Orch·E`) from `<agy_cli_dir>/conversations/<id>.db` with `<agy_cli_dir>/settings.json` global fallback (or upcoming `Planner` when idle/completed) |
 | `directory` | 2 | Workspace dir | Basename of `workspace.project_dir` -> `workspace.current_dir` -> `cwd` |
 | `vcs` | 3 | VCS branch + diff | `vcs.branch` -> `vcs.client` -> `.git/HEAD`; dirty `*`; optional cached `+ins -del` when `show_git_diff` is on |
 | `worktree` | 2 | Git worktree | `.git` `gitdir:` pointer -> `wt:<name>` (`wt:main` when `smart_hide: false`) |
@@ -80,8 +80,8 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | `thinking` | 1 | Thinking tokens | Latest turn thinking tokens from SQLite `gen_metadata`; hidden when absent/zero if `smart_hide` |
 | `cost` | 3 | Session cost | Payload `cost.total_usd`, else native/catalog estimate across active DB + descendant subagents; appends `(sub $...)` and `(N unpriced)` |
 | `mode` | 3 | Cycle mode | Uppercased `cycle_mode` (`PLAN`/`AUTO`/`EDIT`), plus `>200K` badge when `exceeds_200k_tokens` |
-| `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from payload or `<=6h` `quota_snapshot.json`; model token-affinity matching, Proto3 `0%` recovery, burn-rate ETA (`!<eta>`/`!`), low/critical AI credits (`<=50` warn, `<=0` critical) |
-| `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching, burn-rate ETA, and credit fallback |
+| `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from payload or `<=6h` `quota_snapshot.json`; model token-affinity matching (dynamically tracking active Orchestrator `Planner`/`Executor` role when configured/observed rather than wrapper slug), Proto3 `0%` recovery, burn-rate ETA (`!<eta>`/`!`), low/critical AI credits (`<=50` warn, `<=0` critical) |
+| `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching (tracking active Orchestrator role), burn-rate ETA, and credit fallback |
 | `artifacts` | 1 | Artifact count | `art <n>`; hidden at `0` if `smart_hide` |
 | `subagents` | 1 | Active subagents | Non-completed `subagents` count (`sub <n>`, plus single active `(<label>)` up to 20 cols); hidden at `0` if `smart_hide` |
 | `tasks` | 1 | Task count | `tasks <n>`; hidden at `0` if `smart_hide` |
@@ -105,7 +105,7 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 - **Themes**: `Default`, `Nord`, `Catppuccin`, `Tokyo Night`, `Gruvbox`, `Light`, `Mono`.
 - **Glyph Modes**: `Unicode`, `Nerd Font`, `ASCII`.
 - **Responsive Compaction Order** (applied before dropping lowest-priority widgets):
-  1. `vcs` diff strip -> 2. `vcs` 20-col cap -> 3. `subagents` label strip -> 4. `cost` suffix strip -> 5. `speed` retry strip -> 6. `quota_*` reset/ETA/credit suffix strip -> 7. `ctx_*` limit strip -> 8. `ctx_bar` collapse to `%` -> 9. `model` leading-word abbreviation -> 10. `model` 20-col cap -> 11. `account` `@domain` strip -> 12. `title` 16-col cap.
+  1. `vcs` diff strip -> 2. `vcs` 20-col cap -> 3. `subagents` label strip -> 4. `cost` suffix strip -> 5. `speed` retry strip -> 6. `quota_*` reset/ETA/credit suffix strip -> 7. `ctx_*` limit strip -> 8. `ctx_bar` collapse to `%` -> 9. `model` leading-word abbreviation -> 10. `model` effort strip -> 11. `model` 20-col cap -> 12. `account` `@domain` strip -> 13. `title` 16-col cap.
 
 ## Interactive TUI Controls
 

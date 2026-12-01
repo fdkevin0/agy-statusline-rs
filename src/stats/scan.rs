@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::pricing::{is_effort_token, normalize_model_key, round_usd_6, PricingCatalog};
+use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
 use super::SqliteStats;
 use crate::agy::db::{
     compute_median, conversation_id_from_db_path, is_safe_sqlite_file, is_valid_uuid,
@@ -238,37 +238,19 @@ pub(super) fn db_file_fingerprint(db_path: &Path) -> Option<DbFileFingerprint> {
     })
 }
 
-fn is_effort_qualifier(tag: &str) -> bool {
-    let norm: String = tag
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_'))
-        .collect();
-    is_effort_token(&norm)
-}
-
 /// Derives a clean display model group name strictly from AGY metadata without hardcoded models.
 ///
-/// Strips trailing parenthetical effort tiers (e.g. `(Low)`, `(Medium)`, `(High)`) while
-/// preserving non-effort qualifiers (e.g. `(Orchestrator)` or tier/backend labels).
+/// Strips trailing parenthetical effort tiers (e.g. `(Low)`, `(Medium)`, `(High)`, `(High Thinking)`)
+/// while preserving non-effort qualifiers (e.g. `(Thinking)`, `(Orchestrator)`, or tier/backend labels).
 fn derive_model_name(
     model_display_name: Option<&str>,
     response_model: Option<&str>,
     model_enum: u64,
 ) -> String {
     if let Some(disp) = trimmed_non_empty(model_display_name) {
-        if let Some(open_idx) = disp.rfind(" (") {
-            if let Some(inner) = disp[open_idx + 2..].strip_suffix(')') {
-                if is_effort_qualifier(inner) {
-                    let base = disp[..open_idx].trim();
-                    if !base.is_empty() {
-                        return base.to_string();
-                    }
-                }
-            }
-        }
-        return disp.to_string();
+        return crate::agy::model::split_parenthetical_effort(disp)
+            .0
+            .to_string();
     }
     if let Some(resp) = trimmed_non_empty(response_model) {
         return resp.to_string();
@@ -1643,8 +1625,8 @@ mod tests {
             ),
             "Gemini 3.5 Flash"
         );
-        assert!(is_effort_token("extralow"));
-        assert!(is_effort_token("xlow"));
+        assert!(crate::agy::model::is_effort_modifier_token("extralow"));
+        assert!(crate::agy::model::is_effort_modifier_token("xlow"));
         assert_eq!(
             derive_model_name(Some("Orchestrator (TierA)"), Some("pro-orchestrator"), 1667),
             "Orchestrator (TierA)"
@@ -1671,6 +1653,18 @@ mod tests {
         );
         assert_eq!(derive_model_name(None, None, 1999), "model#1999");
         assert_eq!(derive_model_name(None, None, 0), "unknown");
+        assert_eq!(
+            derive_model_name(Some("Claude Opus 4.6 (High Thinking)"), None, 1),
+            "Claude Opus 4.6"
+        );
+        assert_eq!(
+            derive_model_name(Some("Claude Sonnet 4.6 (Thinking)"), None, 1),
+            "Claude Sonnet 4.6 (Thinking)"
+        );
+        assert_eq!(
+            derive_model_name(Some("Gemini 4 Carbon (XHigh)"), None, 1),
+            "Gemini 4 Carbon"
+        );
     }
 
     #[test]
