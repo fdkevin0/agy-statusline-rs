@@ -11,9 +11,8 @@ use super::{
     valid_decode_speed, valid_ttft_secs, DbFileFingerprint, RawTurn, TurnPricer,
 };
 use crate::agy::db::{
-    compute_median, is_safe_sqlite_file, is_sqlite_db_ready_for_read, is_valid_uuid,
-    open_conversation_db_for_read, read_db_with_seqlock, resolve_conversation_db_path,
-    safe_sqlite_metadata,
+    compute_median, is_safe_sqlite_file, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
+    resolve_conversation_db_path, safe_sqlite_metadata,
 };
 use crate::stats::metric::{cache_hit_pct, StatsMetric};
 use crate::stats::pricing::{round_usd_6, PricingCatalog};
@@ -270,7 +269,7 @@ fn load_conversation_summaries(
     if !is_safe_sqlite_file(&summaries_path) {
         return out;
     }
-    let Ok(conn) = open_conversation_db_for_read(&summaries_path) else {
+    let Ok(conn) = open_readonly_db(&summaries_path) else {
         return out;
     };
 
@@ -469,29 +468,23 @@ fn load_conversation_turn_slots(
     let mut db_files: u64 = 1;
     let mut diagnostics = ConversationDiagnostics::default();
 
-    if is_sqlite_db_ready_for_read(&target.db_path) {
-        let parent_conn = open_conversation_db_for_read(&target.db_path).map_err(|err| {
-            io::Error::other(format!(
-                "failed to open conversation '{}': {err}",
-                target.conversation_id
-            ))
-        })?;
-        if let Some(data) = extract_sqlite_db_data(
-            &parent_conn,
+    if let Some((data, _)) = read_db_with_seqlock(&target.db_path, |parent_conn| {
+        extract_sqlite_db_data(
+            parent_conn,
             target.db_mtime_secs,
             Some(&target.conversation_id),
-        ) {
-            diagnostics.main.merge(&data.diagnostics);
-            diagnostics.total.merge(&data.diagnostics);
-            for turn in data.turns {
-                let order = tagged_turns.len();
-                tagged_turns.push(ConversationTurnSlot {
-                    conversation_id: target.conversation_id.clone(),
-                    is_subagent: false,
-                    order,
-                    turn,
-                });
-            }
+        )
+    }) {
+        diagnostics.main.merge(&data.diagnostics);
+        diagnostics.total.merge(&data.diagnostics);
+        for turn in data.turns {
+            let order = tagged_turns.len();
+            tagged_turns.push(ConversationTurnSlot {
+                conversation_id: target.conversation_id.clone(),
+                is_subagent: false,
+                order,
+                turn,
+            });
         }
     }
 

@@ -13,8 +13,8 @@ pub(in crate::stats) use conversation::{
 };
 pub use cost_cache::ScanBudget;
 pub(crate) use cost_cache::{
-    estimate_conversation_cost_usd_with_parent_conn, lookup_cached_conversation_cost,
-    CostCacheLookup,
+    estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
+    read_parent_session_snapshot_and_turns, CostCacheLookup,
 };
 pub(crate) use global_cache::STATS_SCAN_CACHE_FILE;
 
@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
 use super::SqliteStats;
 use crate::agy::db::{
-    compute_median, db_file_fingerprint, is_safe_sqlite_file, is_valid_uuid,
-    open_conversation_db_for_read, read_db_with_seqlock, safe_sqlite_metadata, DbFileFingerprint,
+    compute_median, db_file_fingerprint, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
+    safe_sqlite_metadata, DbFileFingerprint,
 };
 use crate::agy::protobuf::{
     extract_gen_metadata_record, extract_step_metadata_record, extract_trajectory_created_at_secs,
@@ -1287,33 +1287,13 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
         }
     }
 
-    /// Returns all matched catalog entries referenced by this pricer for compact shard memoization.
-    fn collect_matched_rates(
-        &self,
-    ) -> std::collections::BTreeMap<String, super::pricing::ModelPricingRate> {
-        let mut out = std::collections::BTreeMap::new();
-        for (_, entry_idx, _) in self.resolution_cache.values() {
-            if let Some((key, rate)) =
-                entry_idx.and_then(|idx| self.pricing.entry_key_and_rate(idx))
-            {
-                out.entry(key.to_string()).or_insert_with(|| rate.clone());
-            }
-        }
-        for idx_opt in self.inferred_response_models.values() {
-            if let Some((key, rate)) = idx_opt.and_then(|idx| self.pricing.entry_key_and_rate(idx))
-            {
-                out.entry(key.to_string()).or_insert_with(|| rate.clone());
-            }
-        }
-        out
-    }
-
-    fn resolve_entry_idx_for_tuple(
+    /// Resolves the catalog [`ModelPricingRate`] for a single `(response_model, display_name, enum)` tuple.
+    fn resolve_rate_for_tuple(
         &self,
         response_model: Option<&str>,
         model_display_name: Option<&str>,
         model_enum: u64,
-    ) -> Option<usize> {
+    ) -> Option<super::pricing::ModelPricingRate> {
         let raw_resp = trimmed_non_empty(response_model);
         let raw_disp = trimmed_non_empty(model_display_name);
         let (eff_resp, eff_disp) = if raw_resp.is_none() && raw_disp.is_none() && model_enum > 0 {
@@ -1336,7 +1316,7 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
             }
         };
 
-        direct_entry_idx.or_else(|| {
+        let entry_idx = direct_entry_idx.or_else(|| {
             (!has_specific_qualifier)
                 .then(|| {
                     eff_resp
@@ -1344,7 +1324,8 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
                         .flatten()
                 })
                 .flatten()
-        })
+        })?;
+        self.pricing.entry_rate(entry_idx).cloned()
     }
 
     fn price_turn(&self, turn: &RawTurn) -> ResolvedTurnPricing {
@@ -1564,38 +1545,76 @@ pub(super) fn bfs_descendant_ids<'a>(
     out
 }
 
-fn resolve_descendant_conversation_ids(cli_dir: &Path, root_id: &str) -> Vec<String> {
+fn has_clean_missing_summaries_sidecars(summaries_path: &Path) -> bool {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut os = summaries_path.as_os_str().to_os_string();
+        os.push(suffix);
+        match fs::symlink_metadata(PathBuf::from(os)) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Resolves all descendant conversation UUIDs rooted at `root_id` from `conversation_summaries.db`.
+///
+/// Returns `Some(Vec::new())` only when `conversation_summaries.db` is genuinely absent (with clean
+/// sidecars), when the `conversation_summaries` table is absent, or when the scan reaches `Ok(None)`
+/// EOF without error. Returns `None` on symlinks, unready DBs, `SQLITE_BUSY`, or mid-scan errors so
+/// callers never wipe cached descendants on transient failures.
+fn resolve_descendant_conversation_ids(cli_dir: &Path, root_id: &str) -> Option<Vec<String>> {
     if !is_valid_uuid(root_id) {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let summaries_path = cli_dir.join("conversation_summaries.db");
-    if !is_safe_sqlite_file(&summaries_path) {
-        return Vec::new();
+    match fs::symlink_metadata(&summaries_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return has_clean_missing_summaries_sidecars(&summaries_path).then(Vec::new);
+        }
+        Err(_) => return None,
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_file() {
+                return None;
+            }
+        }
     }
-    let Ok(conn) = open_conversation_db_for_read(&summaries_path) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
+    let conn = open_readonly_db(&summaries_path).ok()?;
+    let mut stmt = match conn.prepare(
         "SELECT conversation_id, parent_conversation_id
          FROM conversation_summaries
          WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
-    ) else {
-        return Vec::new();
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            let msg = err.to_string();
+            return msg.contains("no such table").then(Vec::new);
+        }
     };
-    let Ok(mut rows) = stmt.query([]) else {
-        return Vec::new();
-    };
+    let mut rows = stmt.query([]).ok()?;
 
     let mut edges: Vec<(String, String)> = Vec::new();
-    while let Ok(Some(row)) = rows.next() {
-        let (Ok(child), Ok(parent)) = (row.get::<_, String>(0), row.get::<_, String>(1)) else {
-            continue;
-        };
-        if is_valid_uuid(&child) && is_valid_uuid(&parent) {
-            edges.push((child.to_ascii_lowercase(), parent.to_ascii_lowercase()));
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let (Ok(child), Ok(parent)) = (row.get::<_, String>(0), row.get::<_, String>(1))
+                else {
+                    continue;
+                };
+                if is_valid_uuid(&child) && is_valid_uuid(&parent) {
+                    edges.push((child.to_ascii_lowercase(), parent.to_ascii_lowercase()));
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return None,
         }
     }
-    bfs_descendant_ids(edges.iter().map(|(c, p)| (c.as_str(), p.as_str())), root_id)
+    Some(bfs_descendant_ids(
+        edges.iter().map(|(c, p)| (c.as_str(), p.as_str())),
+        root_id,
+    ))
 }
 
 /// Deduplicates tagged turns across parent + descendant DBs via Union-Find, preferring

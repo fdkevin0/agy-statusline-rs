@@ -209,7 +209,8 @@ pub fn is_valid_uuid(id: &str) -> bool {
 }
 
 /// Extracts the canonical lowercase UUID from a `<uuid>.db` file path when its stem is a valid UUID.
-pub(crate) fn conversation_id_from_db_path(db_path: &Path) -> Option<String> {
+#[cfg(test)]
+fn conversation_id_from_db_path(db_path: &Path) -> Option<String> {
     let stem = db_path.file_stem()?.to_str()?.trim();
     is_valid_uuid(stem).then(|| stem.to_ascii_lowercase())
 }
@@ -260,9 +261,9 @@ impl DbFileFingerprint {
 pub(crate) struct ReadySqliteDb {
     pub(crate) path: PathBuf,
     pub(crate) fingerprint: DbFileFingerprint,
-    /// `true` when `<db>-wal` is absent (`NotFound`) or `0` bytes (contains zero WAL frames),
+    /// `true` strictly when BOTH `<db>-wal` and `<db>-shm` are absent (`NotFound`),
     /// enabling zero-mutation `immutable=1` opens guarded by post-read seqlock verification.
-    pub(crate) wal_empty: bool,
+    pub(crate) quiescent: bool,
 }
 
 #[cfg(unix)]
@@ -341,11 +342,19 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
     if db_ft.is_symlink() || !db_ft.is_file() || db_meta.len() < SQLITE_HEADER_BYTES as u64 {
         return None;
     }
-    if !is_absent_or_real_file(&sidecar_path(db_path, "-shm")) {
-        return None;
-    }
+    let shm_absent = match fs::symlink_metadata(sidecar_path(db_path, "-shm")) {
+        Ok(shm_meta) => {
+            let shm_ft = shm_meta.file_type();
+            if shm_ft.is_symlink() || !shm_ft.is_file() {
+                return None;
+            }
+            false
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => return None,
+    };
 
-    let (wal_empty, wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
+    let (wal_absent, wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
         match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
             Ok(wal_meta) => {
                 let wal_ft = wal_meta.file_type();
@@ -364,7 +373,7 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
                         wal_meta.len(),
                     )
                 } else {
-                    (true, 0, 0, 0, 0, 0)
+                    (false, 0, 0, 0, 0, 0)
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => (true, 0, 0, 0, 0, 0),
@@ -413,7 +422,7 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
             wal_ctime_nanos,
             wal_size,
         },
-        wal_empty,
+        quiescent: wal_absent && shm_absent,
     })
 }
 
@@ -458,15 +467,23 @@ pub(crate) fn open_readonly_db_from_ready(ready: &ReadySqliteDb) -> rusqlite::Re
     Ok(conn)
 }
 
-/// Opens a quiescent SQLite DB (`-wal` absent or 0 bytes) via `file:<uri>?mode=ro&immutable=1` to avoid
-/// creating `.db-wal`/`.db-shm` sidecars or issuing `ftruncate`/`pwrite64` journal writes;
-/// falls back to [`open_readonly_db_from_ready`] when `-wal` is present or URI open fails.
+/// Opens a verified SQLite database using standard read-only flags (never `immutable=1`),
+/// safe for live handles such as `conversation_summaries.db`.
+pub(crate) fn open_readonly_db(path: &Path) -> rusqlite::Result<Connection> {
+    let ready =
+        inspect_ready_sqlite_db(path).ok_or_else(|| rusqlite::Error::InvalidPath(path.into()))?;
+    open_readonly_db_from_ready(&ready)
+}
+
+/// Opens a quiescent SQLite DB (both `-wal` and `-shm` absent) via `file:<uri>?mode=ro&immutable=1`
+/// to avoid creating `.db-wal`/`.db-shm` sidecars or issuing `ftruncate`/`pwrite64` journal writes;
+/// falls back to [`open_readonly_db_from_ready`] when either sidecar is present or URI open fails.
 ///
 /// Returns `(connection, used_immutable)`.
 pub(crate) fn open_quiescent_or_readonly_db(
     ready: &ReadySqliteDb,
 ) -> rusqlite::Result<(Connection, bool)> {
-    if ready.wal_empty {
+    if ready.quiescent {
         if let Some(uri) = sqlite_immutable_uri(&ready.path) {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
@@ -758,7 +775,7 @@ fn query_orchestrator_phase_boundary(
     tool_boundary.or(base_boundary)
 }
 
-fn query_session_snapshot_for_id(
+pub(crate) fn query_session_snapshot_for_id(
     conn: &Connection,
     expected_conversation_id: Option<&str>,
     needs_meta: bool,
@@ -845,7 +862,8 @@ fn query_session_snapshot_for_id(
 }
 
 /// Extracts requested session metadata and/or active Orchestrator turn in a single `gen_metadata` pass.
-pub(crate) fn query_session_snapshot_from_conn(
+#[cfg(test)]
+fn query_session_snapshot_from_conn(
     conn: &Connection,
     needs_meta: bool,
     needs_orchestrator_phase: bool,
@@ -869,23 +887,36 @@ pub(crate) fn query_active_orchestrator_turn_from_conn(
     query_session_snapshot_for_id(conn, expected_conversation_id, false, true).1
 }
 
-/// Opens a conversation DB via `immutable=1` when quiescent (`-wal` absent) or standard
-/// read-only mode when `-wal` is present.
-pub(crate) fn open_conversation_db_for_read(path: &Path) -> rusqlite::Result<Connection> {
-    let ready =
-        inspect_ready_sqlite_db(path).ok_or_else(|| rusqlite::Error::InvalidPath(path.into()))?;
-    open_quiescent_or_readonly_db(&ready).map(|(conn, _)| conn)
+/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata
+/// and/or active Orchestrator turn under seqlock verification.
+pub(crate) fn query_session_snapshot_in(
+    cli_dir: &Path,
+    conversation_id: &str,
+    needs_meta: bool,
+    needs_orchestrator_phase: bool,
+) -> (SessionMetadata, ActiveOrchestratorTurn) {
+    let Some(db_path) = resolve_conversation_db_path(cli_dir, conversation_id) else {
+        return (
+            SessionMetadata::default(),
+            ActiveOrchestratorTurn::default(),
+        );
+    };
+    read_db_with_seqlock(&db_path, |conn| {
+        Some(query_session_snapshot_for_id(
+            conn,
+            Some(conversation_id),
+            needs_meta,
+            needs_orchestrator_phase,
+        ))
+    })
+    .map(|(snap, _)| snap)
+    .unwrap_or_default()
 }
 
-/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata.
+/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata
+/// under seqlock verification.
 pub(crate) fn query_session_metadata_in(cli_dir: &Path, conversation_id: &str) -> SessionMetadata {
-    let Some(db_path) = resolve_conversation_db_path(cli_dir, conversation_id) else {
-        return SessionMetadata::default();
-    };
-    let Ok(conn) = open_conversation_db_for_read(&db_path) else {
-        return SessionMetadata::default();
-    };
-    query_session_snapshot_for_id(&conn, Some(conversation_id), true, false).0
+    query_session_snapshot_in(cli_dir, conversation_id, true, false).0
 }
 
 #[cfg(test)]
@@ -1597,7 +1628,7 @@ mod tests {
         assert!(!sidecar_path(&db_path, "-shm").exists());
 
         let ready = inspect_ready_sqlite_db(&db_path).unwrap();
-        assert!(ready.wal_empty);
+        assert!(ready.quiescent);
         assert!(ready.fingerprint.change_counter.is_some());
 
         let (ro_conn, used_immutable) = open_quiescent_or_readonly_db(&ready).unwrap();
@@ -1610,6 +1641,14 @@ mod tests {
 
         assert!(!sidecar_path(&db_path, "-wal").exists());
         assert!(!sidecar_path(&db_path, "-shm").exists());
+
+        // Even a 0-byte -wal sidecar (live open connection after TRUNCATE checkpoint) must NOT use immutable=1.
+        fs::write(sidecar_path(&db_path, "-wal"), []).unwrap();
+        let live_ready = inspect_ready_sqlite_db(&db_path).unwrap();
+        assert!(!live_ready.quiescent);
+        let (live_conn, live_used_immutable) = open_quiescent_or_readonly_db(&live_ready).unwrap();
+        assert!(!live_used_immutable);
+        drop(live_conn);
     }
 
     #[test]

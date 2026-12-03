@@ -39,14 +39,6 @@ fn extract_orchestrator_value(val: &Value) -> Option<OrchestratorSettings> {
     (planner.is_some() || executor.is_some()).then_some(OrchestratorSettings { planner, executor })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn extract_orchestrator_settings(
-    root: &Map<String, Value>,
-) -> Option<OrchestratorSettings> {
-    root.get("orchestrator")
-        .and_then(extract_orchestrator_value)
-}
-
 pub(crate) fn read_orchestrator_settings(cli_dir: &Path) -> Option<OrchestratorSettings> {
     let content =
         read_bounded_file_to_string(&cli_dir.join("settings.json"), MAX_SETTINGS_FILE_BYTES)
@@ -248,37 +240,28 @@ mod tests {
         )
         .unwrap();
 
-        let root = read_settings_object(&settings, false).unwrap();
         assert_eq!(
-            extract_orchestrator_settings(&root),
+            read_orchestrator_settings(dir.path()),
             Some(OrchestratorSettings {
                 planner: Some("Gemini 4 Carbon (High)".to_string()),
                 executor: None,
             })
         );
 
-        let mut ansi_sanitized = Map::new();
-        ansi_sanitized.insert(
-            "orchestrator".to_string(),
-            serde_json::json!({
-                "planner": "\x1b[31m  \x1b[0m",
-                "executor": "\x1b[32mClaude Sonnet 5.5\t(Medium)\x1b[0m"
-            }),
-        );
+        let ansi_sanitized = serde_json::json!({
+            "planner": "\x1b[31m  \x1b[0m",
+            "executor": "\x1b[32mClaude Sonnet 5.5\t(Medium)\x1b[0m"
+        });
         assert_eq!(
-            extract_orchestrator_settings(&ansi_sanitized),
+            extract_orchestrator_value(&ansi_sanitized),
             Some(OrchestratorSettings {
                 planner: None,
                 executor: Some("Claude Sonnet 5.5 (Medium)".to_string()),
             })
         );
 
-        let mut empty = Map::new();
-        empty.insert(
-            "orchestrator".to_string(),
-            serde_json::json!({"planner": " \x1b[31m\x1b[0m ", "executor": ""}),
-        );
-        assert_eq!(extract_orchestrator_settings(&empty), None);
+        let empty = serde_json::json!({"planner": " \x1b[31m\x1b[0m ", "executor": ""});
+        assert_eq!(extract_orchestrator_value(&empty), None);
 
         apply_statusline_config(&settings, Path::new("/bin/agy-statusline"), false).unwrap();
         let updated = read_settings_object(&settings, false).unwrap();

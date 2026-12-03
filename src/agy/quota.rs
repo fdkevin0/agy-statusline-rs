@@ -279,6 +279,7 @@ impl QuotaSnapshot {
     /// semantics, clearing state on account change and advancing per-bucket ring buffers.
     pub fn merge_observation(&mut self, incoming: QuotaSnapshot, now_unix_secs: u64) {
         let prev_updated_at = self.updated_at;
+        let incoming_empty = incoming.quota.is_empty();
         if ascii_values_conflict(self.email.as_deref(), incoming.email.as_deref()) {
             self.history.clear();
             self.quota.clear();
@@ -287,7 +288,6 @@ impl QuotaSnapshot {
             self.ai_credits = None;
         }
 
-        self.updated_at = now_unix_secs;
         self.source = incoming.source;
         if incoming.email.is_some() {
             self.email = incoming.email;
@@ -303,11 +303,13 @@ impl QuotaSnapshot {
         }
 
         self.normalize_and_prune_quota(now_unix_secs);
+        let mut saw_non_expired_incoming = false;
         for (key, mut inc_bucket) in incoming.quota {
             normalize_bucket_reset_time(&mut inc_bucket);
             if is_bucket_reset_expired(&inc_bucket, now_unix_secs) {
                 continue;
             }
+            saw_non_expired_incoming = true;
             if let Some(prev_bucket) = self.quota.get(&key) {
                 let prev_reset = resolve_bucket_reset_unix(prev_bucket, prev_updated_at);
                 let inc_reset = resolve_bucket_reset_unix(&inc_bucket, now_unix_secs);
@@ -330,7 +332,12 @@ impl QuotaSnapshot {
             }
             self.quota.insert(key, inc_bucket);
         }
-        self.record_bucket_samples(now_unix_secs);
+        let should_advance_ts =
+            incoming.source != QuotaSource::Stdin || incoming_empty || saw_non_expired_incoming;
+        if should_advance_ts {
+            self.updated_at = now_unix_secs;
+            self.record_bucket_samples(now_unix_secs);
+        }
     }
 
     /// Returns `true` when persisting `self` to `quota_snapshot.json` is warranted relative to `prev`
@@ -339,7 +346,7 @@ impl QuotaSnapshot {
         let Some(p) = prev else {
             return true;
         };
-        if now_unix_secs.saturating_sub(p.updated_at) >= MIN_SAMPLE_SPACING_SECS {
+        if self.updated_at.saturating_sub(p.updated_at) >= MIN_SAMPLE_SPACING_SECS {
             return true;
         }
         if self.email != p.email
@@ -803,5 +810,25 @@ mod tests {
         assert_eq!(snap.history["gemini-5h"].samples.len(), 3);
         assert!((snap.history["gemini-5h"].samples[0].remaining_fraction - 0.80).abs() < 1e-9);
         assert!((snap.history["gemini-5h"].samples[2].remaining_fraction - 0.50).abs() < 1e-9);
+
+        // An idle sibling with 100%-expired buckets must not refresh updated_at or trigger persistence.
+        let before_all_expired = snap.clone();
+        let all_expired_sibling = QuotaSnapshot {
+            updated_at: now + 300,
+            source: QuotaSource::Stdin,
+            email: Some("dev@example.com".to_string()),
+            quota: BTreeMap::from([(
+                "gemini-weekly".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.95),
+                    reset_time: Some(expired_reset.to_string()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        snap.merge_observation(all_expired_sibling, now + 300);
+        assert_eq!(snap.updated_at, now);
+        assert!(!snap.needs_persist(Some(&before_all_expired), now + 300));
     }
 }

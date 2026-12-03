@@ -27,8 +27,8 @@ pub(crate) use pricing::{
 };
 pub use pricing::{run_pricing_command, PricingCatalog, SyncMode};
 pub(crate) use scan::{
-    estimate_conversation_cost_usd_with_parent_conn, lookup_cached_conversation_cost,
-    CostCacheLookup,
+    estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
+    read_parent_session_snapshot_and_turns, CostCacheLookup,
 };
 pub use scan::{ScanBudget, ScanDiagnostics};
 pub use tui::{run_conversation_stats_tui, run_conversations_tui, run_stats_tui};

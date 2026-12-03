@@ -164,6 +164,44 @@ struct PricingCacheStatus {
     ttl_secs: u64,
 }
 
+impl ModelPricingRate {
+    pub(in crate::stats) fn estimate_cost_usd(
+        &self,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+    ) -> Option<f64> {
+        let prompt_context_tokens = input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        let active_tier = self
+            .context_tiers
+            .iter()
+            .rfind(|tier| prompt_context_tokens > tier.min_context_tokens);
+        let (input_rate, cache_read_rate, cache_write_rate, output_rate) = match active_tier {
+            Some(tier) => (
+                tier.input_per_mtok,
+                tier.cache_read_per_mtok,
+                tier.cache_write_per_mtok,
+                tier.output_per_mtok,
+            ),
+            None => (
+                self.input_per_mtok,
+                self.cache_read_per_mtok,
+                self.cache_write_per_mtok,
+                self.output_per_mtok,
+            ),
+        };
+        let cost = ((input_tokens as f64) * input_rate
+            + (cache_read_tokens as f64) * cache_read_rate
+            + (cache_write_tokens as f64) * cache_write_rate
+            + (output_tokens as f64) * output_rate)
+            / 1_000_000.0;
+        cost.is_finite().then(|| round_usd_6(cost))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct IndexedEntry {
     key: String,
@@ -182,7 +220,7 @@ pub struct PricingCatalog {
 
 impl PricingCatalog {
     /// Builds a pre-indexed [`PricingCatalog`] from a map of model patterns to rates.
-    pub(in crate::stats) fn from_models(models: BTreeMap<String, ModelPricingRate>) -> Self {
+    fn from_models(models: BTreeMap<String, ModelPricingRate>) -> Self {
         let mut entries = Vec::with_capacity(models.len());
         let mut exact_raw: HashMap<String, usize> = HashMap::with_capacity(models.len());
         let mut exact_norm: HashMap<String, usize> = HashMap::with_capacity(models.len());
@@ -219,12 +257,9 @@ impl PricingCatalog {
         }
     }
 
-    /// Returns the catalog key and pricing rate for a resolved `entry_idx`.
-    pub(in crate::stats) fn entry_key_and_rate(
-        &self,
-        idx: usize,
-    ) -> Option<(&str, &ModelPricingRate)> {
-        self.entries.get(idx).map(|e| (e.key.as_str(), &e.rate))
+    /// Returns the pricing rate for a resolved `entry_idx`.
+    pub(in crate::stats) fn entry_rate(&self, idx: usize) -> Option<&ModelPricingRate> {
+        self.entries.get(idx).map(|e| &e.rate)
     }
 
     /// Loads rates from an explicit `cache_dir` using `mode` (returns empty catalog when `None`).
@@ -380,45 +415,6 @@ impl PricingCatalog {
     }
 
     /// Computes USD cost for a pre-resolved catalog entry index.
-    pub(super) fn estimate_cost_usd_for_entry(
-        &self,
-        entry_idx: usize,
-        input_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
-        output_tokens: u64,
-    ) -> Option<f64> {
-        let entry = self.entries.get(entry_idx)?;
-        let prompt_context_tokens = input_tokens
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens);
-        let active_tier = entry
-            .rate
-            .context_tiers
-            .iter()
-            .rfind(|tier| prompt_context_tokens > tier.min_context_tokens);
-        let (input_rate, cache_read_rate, cache_write_rate, output_rate) = match active_tier {
-            Some(tier) => (
-                tier.input_per_mtok,
-                tier.cache_read_per_mtok,
-                tier.cache_write_per_mtok,
-                tier.output_per_mtok,
-            ),
-            None => (
-                entry.rate.input_per_mtok,
-                entry.rate.cache_read_per_mtok,
-                entry.rate.cache_write_per_mtok,
-                entry.rate.output_per_mtok,
-            ),
-        };
-        let cost = ((input_tokens as f64) * input_rate
-            + (cache_read_tokens as f64) * cache_read_rate
-            + (cache_write_tokens as f64) * cache_write_rate
-            + (output_tokens as f64) * output_rate)
-            / 1_000_000.0;
-        cost.is_finite().then(|| round_usd_6(cost))
-    }
-
     pub(super) fn estimate_cost_for_entry(
         &self,
         entry_idx: usize,
@@ -427,15 +423,14 @@ impl PricingCatalog {
         cache_write_tokens: u64,
         output_tokens: u64,
     ) -> Option<(String, f64)> {
-        let cost = self.estimate_cost_usd_for_entry(
-            entry_idx,
+        let entry = self.entries.get(entry_idx)?;
+        let cost = entry.rate.estimate_cost_usd(
             input_tokens,
             cache_read_tokens,
             cache_write_tokens,
             output_tokens,
         )?;
-        let key = self.entries.get(entry_idx)?.key.clone();
-        Some((key, cost))
+        Some((entry.key.clone(), cost))
     }
 
     /// Returns `true` when `response_model` carries an explicit orchestrator codename or

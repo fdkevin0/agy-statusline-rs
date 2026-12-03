@@ -1018,7 +1018,7 @@ fn tier2_full_swarm_orchestrator_quota_and_closed_wal_descendants_leave_zero_sid
         !conv_dir.join(format!("{worker_id}.db-shm")).exists(),
         "immutable=1 open must not create worker -shm sidecar"
     );
-    assert!(cache_dir.join(format!("cost_{parent_id}.json")).is_file());
+    assert!(cache_dir.join(format!("cost_{parent_id}.pb")).is_file());
     assert!(!cache_dir.join("conv_cost_cache.json").exists());
     assert!(!cache_has_tmp_files(&cache_dir));
 }

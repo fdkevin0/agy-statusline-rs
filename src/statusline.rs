@@ -14,8 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::agy::db::{
-    open_conversation_db_for_read, query_session_metadata_in, query_session_snapshot_from_conn,
-    resolve_conversation_db_path, ActiveOrchestratorTurn, OrchestratorPhase, SessionMetadata,
+    query_session_snapshot_in, ActiveOrchestratorTurn, OrchestratorPhase, SessionMetadata,
     SpeedReader,
 };
 use crate::agy::model::{
@@ -29,9 +28,9 @@ use crate::agy::quota::{
 use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings};
 use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
-    estimate_conversation_cost_usd_with_parent_conn, is_pricing_fingerprint_fresh,
+    estimate_conversation_cost_usd_with_pre_scanned_parent, is_pricing_fingerprint_fresh,
     lookup_cached_conversation_cost, maybe_spawn_pricing_sync_if_stale, pricing_cache_fingerprint,
-    CostCacheLookup, PricingCatalog, ScanBudget, SyncMode,
+    read_parent_session_snapshot_and_turns, CostCacheLookup, PricingCatalog, ScanBudget, SyncMode,
 };
 use crate::statusline::git::{GitInfo, GitProbe};
 use crate::statusline::metrics::resolve_credit_views;
@@ -460,7 +459,7 @@ pub struct StatuslineRuntime<'a> {
     pub session: SessionSource<'a>,
     /// Git branch/worktree/diff probe.
     pub git_probe: &'a dyn GitProbe,
-    /// Optional statusline cache directory (`models_dev_pricing.json`, `cost_<uuid>.json`).
+    /// Optional statusline cache directory (`models_dev_pricing.json`, `cost_<uuid>.pb`).
     pub cache_dir: Option<&'a Path>,
     /// Pricing source for fallback cost estimation when `cost.total_usd` is absent.
     pub pricing: PricingSource<'a>,
@@ -973,7 +972,7 @@ fn resolve_session_state(
 
     let payload_total_subagents = payload.subagents.as_ref().map_or(0, Vec::len);
 
-    // Fast path: check sharded conversation cost cache (`cost_<uuid>.json`) via lstat before
+    // Fast path: check sharded conversation cost cache (`cost_<uuid>.pb`) via lstat before
     // parsing pricing JSON or opening any SQLite DB for cost scanning.
     let (cost_cache_hit, cached_cost, existing_cost_shard) = if needs_cost {
         match (runtime.pricing, runtime.cache_dir, cli_dir, conv_id) {
@@ -1011,31 +1010,54 @@ fn resolve_session_state(
         (false, None, None)
     };
 
-    // Reuse a single read-only parent SQLite connection across metadata, uncached SQLite cost,
-    // and active Orchestrator phase tracking for the same local conversation DB.
-    let shared_parent_conn = (wants_live_orch || (needs_meta && needs_cost && !cost_cache_hit))
-        .then(|| {
-            cli_dir
-                .zip(conv_id)
-                .and_then(|(dir, cid)| resolve_conversation_db_path(dir, cid))
-                .and_then(|db_path| open_conversation_db_for_read(&db_path).ok())
-        })
-        .flatten();
+    // Combine parent metadata, active Orchestrator phase, and uncached parent turn extraction into
+    // a single seqlock-verified SQLite pass whenever the parent DB itself needs cost scanning.
+    let needs_parent_cost_scan = needs_cost
+        && !cost_cache_hit
+        && !matches!(runtime.pricing, PricingSource::Disabled)
+        && !existing_cost_shard
+            .as_ref()
+            .is_some_and(|m| m.parent_verified_fresh)
+        && runtime.cost_scan_budget.allows(0);
 
-    let (mut meta, live_turn) = if let Some(conn) = shared_parent_conn.as_ref() {
-        query_session_snapshot_from_conn(conn, needs_meta, wants_live_orch)
-    } else {
-        let meta = if needs_meta {
-            match (runtime.session, conv_id) {
-                (SessionSource::LocalDir(dir), Some(id)) => query_session_metadata_in(dir, id),
-                (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
-                _ => SessionMetadata::default(),
+    let (mut meta, live_turn, pre_scanned_parent) =
+        if (needs_meta || wants_live_orch) && needs_parent_cost_scan {
+            match (cli_dir, conv_id) {
+                (Some(dir), Some(cid)) => {
+                    read_parent_session_snapshot_and_turns(dir, cid, needs_meta, wants_live_orch)
+                }
+                _ => (
+                    SessionMetadata::default(),
+                    ActiveOrchestratorTurn::default(),
+                    None,
+                ),
+            }
+        } else if wants_live_orch {
+            match (cli_dir, conv_id) {
+                (Some(dir), Some(cid)) => {
+                    let (m, lt) = query_session_snapshot_in(dir, cid, needs_meta, wants_live_orch);
+                    (m, lt, None)
+                }
+                _ => (
+                    SessionMetadata::default(),
+                    ActiveOrchestratorTurn::default(),
+                    None,
+                ),
             }
         } else {
-            SessionMetadata::default()
+            let meta = if needs_meta {
+                match (runtime.session, conv_id) {
+                    (SessionSource::LocalDir(dir), Some(id)) => {
+                        query_session_snapshot_in(dir, id, true, false).0
+                    }
+                    (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
+                    _ => SessionMetadata::default(),
+                }
+            } else {
+                SessionMetadata::default()
+            };
+            (meta, ActiveOrchestratorTurn::default(), None)
         };
-        (meta, ActiveOrchestratorTurn::default())
-    };
 
     let orch_settings = wants_orch
         .then(|| cli_dir.and_then(read_orchestrator_settings))
@@ -1054,11 +1076,11 @@ fn resolve_session_state(
                 .and_then(|(dir, cid)| match runtime.pricing {
                     PricingSource::Disabled => None,
                     PricingSource::Catalog(pricing) => {
-                        estimate_conversation_cost_usd_with_parent_conn(
+                        estimate_conversation_cost_usd_with_pre_scanned_parent(
                             dir,
                             cid,
                             || Cow::Borrowed(pricing),
-                            shared_parent_conn.as_ref(),
+                            pre_scanned_parent,
                             None,
                             None,
                             runtime.now_unix_secs,
@@ -1070,7 +1092,7 @@ fn resolve_session_state(
                         let cache_target = runtime
                             .cache_dir
                             .map(|cdir| (cdir, pricing_cache_fingerprint(Some(cdir))));
-                        estimate_conversation_cost_usd_with_parent_conn(
+                        estimate_conversation_cost_usd_with_pre_scanned_parent(
                             dir,
                             cid,
                             || {
@@ -1080,7 +1102,7 @@ fn resolve_session_state(
                                     runtime.now_unix_secs,
                                 ))
                             },
-                            shared_parent_conn.as_ref(),
+                            pre_scanned_parent,
                             cache_target,
                             existing_cost_shard,
                             runtime.now_unix_secs,
@@ -1541,13 +1563,13 @@ mod tests {
         cfg.rows = vec![vec![WidgetId::Speed, WidgetId::Cost]];
         let json = format!(r#"{{"conversation_id":"{parent}"}}"#);
 
-        // Run 1: cache miss populates cost_<uuid>.json ($2 parent + $2 child = $4, sub $2).
+        // Run 1: cache miss populates cost_<uuid>.pb ($2 parent + $2 child = $4, sub $2).
         let mut out = Vec::new();
         process_statusline(&json, &runtime, &cfg, &mut out).unwrap();
         let text1 = String::from_utf8(out).unwrap();
         assert!(text1.contains("50 tok/s"), "run 1: {text1:?}");
         assert!(text1.contains("~$4.00 (sub $2.00)"), "run 1: {text1:?}");
-        assert!(cache_dir.join(format!("cost_{parent}.json")).exists());
+        assert!(cache_dir.join(format!("cost_{parent}.pb")).exists());
 
         // Cache hit skips parsing models_dev_pricing.json: corrupt bytes with identical length and
         // preserved mtime still serve the cached cost without parsing JSON.
