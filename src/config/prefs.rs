@@ -28,9 +28,11 @@ impl StatsMetric {
     ];
 
     /// Cycles forward (`dir = 1`) or backward (`dir = -1`) across [`Self::PRESETS`].
+    #[must_use]
     pub fn step(self, dir: isize) -> Self {
         let idx = Self::PRESETS.iter().position(|&m| m == self).unwrap_or(0) as isize;
-        let next = (idx + dir).rem_euclid(Self::PRESETS.len() as isize) as usize;
+        let len = Self::PRESETS.len() as isize;
+        let next = (idx + dir.rem_euclid(len)).rem_euclid(len) as usize;
         Self::PRESETS[next]
     }
 
@@ -110,6 +112,7 @@ pub enum SortDir {
 }
 
 impl SortDir {
+    #[must_use]
     pub const fn toggle(self) -> Self {
         match self {
             Self::Asc => Self::Desc,
@@ -266,6 +269,7 @@ macro_rules! impl_table_sort {
 
         impl $name {
             /// Selects `field` with its natural direction, or toggles direction if already active.
+            #[must_use]
             pub const fn click(self, field: $field_ty) -> Self {
                 if self.field as u8 == field as u8 {
                     Self {
@@ -280,6 +284,7 @@ macro_rules! impl_table_sort {
                 }
             }
 
+            #[must_use]
             pub const fn toggle_dir(self) -> Self {
                 Self {
                     field: self.field,

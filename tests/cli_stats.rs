@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Tier 2 CLI binary tests for `agy-statusline stats`.
 
 mod common;

@@ -76,7 +76,7 @@ fn render_buffer_text(width: u16, height: u16, metric: StatsMetric, ascii: bool)
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect()
 }
 
@@ -575,7 +575,7 @@ fn dashboard_renders_quota_strip_diagnostics_and_preserves_mouse_hit_alignment()
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(
         wide.contains("Quota (Ultra 20x · AI credits 1250 · live)"),
@@ -613,7 +613,7 @@ fn dashboard_renders_quota_strip_diagnostics_and_preserves_mouse_hit_alignment()
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(
         compact.contains("Quota Ultra 20x cr:1250 [live]"),

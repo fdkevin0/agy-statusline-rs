@@ -981,7 +981,7 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
     assert!(visible_line_width(&out) <= 90);
 
     // Remaining mode collapses to "rem 50.0%".
-    let mut rem_cfg = cfg.clone();
+    let mut rem_cfg = cfg;
     rem_cfg.ctx_remaining = true;
     let out_rem = render_mono(&base_compaction_payload(90), &meta, &git, &rem_cfg);
     assert!(out_rem.contains("rem 50.0%"));

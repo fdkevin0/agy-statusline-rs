@@ -110,10 +110,10 @@ const TOPOLOGY_RECHECK_INTERVAL_SECS: u64 = 5;
 const MAX_UNCOMPACTED_STRINGS: usize = 64;
 
 fn fnv1a_64_nonzero(s: &str) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in s.as_bytes() {
         hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash.max(1)
 }
@@ -127,7 +127,7 @@ impl Hasher for PreHashedIdHasher {
     }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
     }
     fn write_u64(&mut self, i: u64) {
@@ -683,8 +683,7 @@ impl ConvCostShard {
             topology_checked_at: pb.topology_checked_at,
             pricing_fp: pb
                 .pricing_fp
-                .map(PbPricingFingerprint::into_domain)
-                .unwrap_or_default(),
+                .map_or_default(PbPricingFingerprint::into_domain),
             cost: pb.cost.map(Into::into),
             strings: pb.strings,
             tuple_rates,
@@ -715,7 +714,6 @@ pub(crate) enum CostCacheLookup {
 }
 
 /// Diagnostics reported by [`estimate_conversation_cost_detailed`] for verification.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CostScanStats {
     pub(crate) parent_opened: bool,
@@ -729,10 +727,9 @@ fn shard_filename(conv_id_lower: &str) -> String {
 }
 
 fn is_cost_shard_filename(name: &str) -> bool {
-    name.len() == 44
-        && name.starts_with("cost_")
-        && name.ends_with(".pb")
-        && is_valid_uuid(&name[5..41])
+    name.strip_prefix("cost_")
+        .and_then(|rest| rest.strip_suffix(".pb"))
+        .is_some_and(is_valid_uuid)
 }
 
 fn cli_dir_key(cli_dir: &Path) -> String {
@@ -793,7 +790,7 @@ fn is_canonical_descendant_uuid(id: &str, conv_id_lower: &str) -> bool {
     is_valid_uuid(id) && !id.bytes().any(|b| b.is_ascii_uppercase()) && id != conv_id_lower
 }
 
-fn is_valid_cached_db_state(state: &Option<CachedDbState>) -> bool {
+fn is_valid_cached_db_state(state: Option<&CachedDbState>) -> bool {
     match state {
         Some(CachedDbState::Verified { turns_pb, .. }) => {
             PbDbTurns::decode(turns_pb.as_slice()).is_ok()
@@ -815,8 +812,11 @@ fn decode_validated_shard(
             .descendants
             .keys()
             .all(|id| is_canonical_descendant_uuid(id, conv_id_lower))
-        || !is_valid_cached_db_state(&parsed.parent)
-        || !parsed.descendants.values().all(is_valid_cached_db_state)
+        || !is_valid_cached_db_state(parsed.parent.as_ref())
+        || !parsed
+            .descendants
+            .values()
+            .all(|state| is_valid_cached_db_state(state.as_ref()))
     {
         return None;
     }
@@ -970,8 +970,7 @@ pub(crate) fn lookup_cached_conversation_cost(
 
     let cached_pricing_fp = header
         .pricing_fp
-        .map(PbPricingFingerprint::into_domain)
-        .unwrap_or_default();
+        .map_or_default(PbPricingFingerprint::into_domain);
     let cached_cost = header.cost.map(ConversationCost::from);
 
     let conv_dir = cli_dir.join("conversations");
@@ -1080,7 +1079,7 @@ fn deduplicate_tagged_turns(
             if hash == 0 {
                 continue;
             }
-            let tagged_key = hash.wrapping_mul(0x9e3779b97f4a7c15) ^ tag;
+            let tagged_key = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tag;
             if let Some(&prev) = key_owner.get(&tagged_key) {
                 uf.get_or_insert_with(|| UnionFind::new(tagged.len()))
                     .union(prev, idx);
@@ -1098,7 +1097,10 @@ fn deduplicate_tagged_turns(
             for (idx, (is_sub, turn)) in tagged.into_iter().enumerate() {
                 let root = uf.find(idx);
                 let slot = root_to_slot[root];
-                if slot != usize::MAX {
+                if slot == usize::MAX {
+                    root_to_slot[root] = out.len();
+                    out.push((is_sub, turn));
+                } else {
                     let (existing_sub, existing_turn) = &mut out[slot];
                     if *existing_sub && !is_sub {
                         let prev = std::mem::replace(existing_turn, turn);
@@ -1107,9 +1109,6 @@ fn deduplicate_tagged_turns(
                     } else {
                         merge_cost_turn(existing_turn, turn, strings);
                     }
-                } else {
-                    root_to_slot[root] = out.len();
-                    out.push((is_sub, turn));
                 }
             }
             out
@@ -1234,7 +1233,10 @@ fn tuple_rates_match_exact(
             .all(|((cached_tuple, _), cur_tuple)| cached_tuple == cur_tuple)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit dependency injection for incremental cost cache scan"
+)]
 pub(crate) fn estimate_conversation_cost_detailed<'a>(
     cli_dir: &Path,
     conversation_id: &str,
@@ -1309,9 +1311,7 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                 parent_cache = Some(CachedDbState::Absent);
             }
             Some(db_path) => {
-                if !budget.allows(dbs_scanned) {
-                    budget_exhausted = true;
-                } else {
+                if budget.allows(dbs_scanned) {
                     stats.parent_opened = true;
                     dbs_scanned += 1;
                     let scanned = match pre_scanned_parent {
@@ -1342,6 +1342,8 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                         }
                         None => return (None, stats),
                     }
+                } else {
+                    budget_exhausted = true;
                 }
             }
         }
@@ -1349,19 +1351,16 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
 
     // Step 2: Topology discovery (decoupled from unrelated conversation_summaries.db FTS5 churn).
     let summaries_stat_fp = summaries_db_fingerprint(cli_dir);
-    let reuse_topology = prev_meta.is_some_and(|(prev_dir_mtime, prev_sum_fp, prev_checked)| {
-        if prev_sum_fp.is_some() != summaries_stat_fp.is_some() || conv_dir_mtime != prev_dir_mtime
-        {
-            return false;
-        }
-        fp_opt_matches_stat(prev_sum_fp, summaries_stat_fp)
-            || now_unix_secs.saturating_sub(prev_checked) < TOPOLOGY_RECHECK_INTERVAL_SECS
-            || descendants.len() >= payload_total_subagents
+    let reusable_topology = prev_meta.filter(|&(prev_dir_mtime, prev_sum_fp, prev_checked)| {
+        prev_sum_fp.is_some() == summaries_stat_fp.is_some()
+            && conv_dir_mtime == prev_dir_mtime
+            && (fp_opt_matches_stat(prev_sum_fp, summaries_stat_fp)
+                || now_unix_secs.saturating_sub(prev_checked) < TOPOLOGY_RECHECK_INTERVAL_SECS
+                || descendants.len() >= payload_total_subagents)
     });
 
     let (topology_verified, eff_conv_dir_mtime, eff_summaries_fp, eff_topology_checked_at) =
-        if reuse_topology {
-            let (prev_dir_mtime, prev_sum_fp, prev_checked) = prev_meta.unwrap();
+        if let Some((prev_dir_mtime, prev_sum_fp, prev_checked)) = reusable_topology {
             (true, prev_dir_mtime, prev_sum_fp, prev_checked)
         } else {
             stats.summaries_opened = true;
@@ -1387,7 +1386,7 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
     // Step 3: Incrementally scan only uncached or fingerprint-changed descendants under budget.
     if !budget_exhausted {
         let candidates: Vec<(String, Option<DbFileFingerprint>)> =
-            if reuse_topology && descendants_verified {
+            if reusable_topology.is_some() && descendants_verified {
                 dirty_descendants
             } else {
                 descendants
@@ -1506,18 +1505,15 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
     let deduped = deduplicate_tagged_turns(tagged, &interner.strings);
     let post_dedup_tuples = collect_distinct_model_tuples(&deduped);
 
-    let can_reuse_tuple_rates = cache_target.is_some_and(|(_, cur_fp)| {
-        prev_pricing_state
-            .as_ref()
-            .is_some_and(|(prev_fp, prev_rates)| {
+    let tuple_rates = if let Some((_, prev_rates)) =
+        prev_pricing_state.filter(|(prev_fp, prev_rates)| {
+            cache_target.is_some_and(|(_, cur_fp)| {
                 *prev_fp == cur_fp
                     && !prev_rates.is_empty()
                     && tuple_rates_match_exact(prev_rates, &post_dedup_tuples)
             })
-    });
-
-    let tuple_rates = if can_reuse_tuple_rates {
-        prev_pricing_state.unwrap().1
+        }) {
+        prev_rates
     } else {
         let pricing = resolve_pricing();
         resolve_tuple_rates(&post_dedup_tuples, &interner.strings, pricing.as_ref())
@@ -1549,7 +1545,10 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
 /// Estimates the subtotal for priced usage in a SQLite conversation and any descendant subagents,
 /// incrementally reusing cached per-DB turns under `budget` and persisting progress to
 /// `cost_<uuid>.pb`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards explicit incremental cost cache parameters"
+)]
 pub(crate) fn estimate_conversation_cost_usd_with_pre_scanned_parent<'a>(
     cli_dir: &Path,
     conversation_id: &str,

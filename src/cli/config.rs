@@ -70,7 +70,7 @@ pub fn run_tui_config(config_path: &Path) -> io::Result<()> {
     let initial = load_layout_config(config_path);
     let mut state = TuiEditorState::new(initial);
 
-    let (_guard, mut terminal) = enter_tui()?;
+    let (guard, mut terminal) = enter_tui()?;
     let mut outcome = ExitOutcome::Continue;
     let mut hit_map = UiHitMap::default();
 
@@ -87,7 +87,7 @@ pub fn run_tui_config(config_path: &Path) -> io::Result<()> {
     }
 
     drop(terminal);
-    drop(_guard);
+    drop(guard);
 
     match outcome {
         ExitOutcome::SaveOnly => {
@@ -367,10 +367,10 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
     let mut lines = Vec::new();
     let mut row_ys = Vec::new();
     let mut pills = Vec::new();
-    let inner_x = area.x + 1;
-    let max_x = area.x + area.width.saturating_sub(1);
-    let max_y = area.y + area.height.saturating_sub(1);
-    let mut cur_y = area.y + 1;
+    let inner_x = area.x.saturating_add(1);
+    let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+    let max_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let mut cur_y = area.y.saturating_add(1);
 
     for r in 0..MAX_ROWS {
         if cur_y < max_y {
@@ -385,7 +385,7 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
             Style::default().fg(Color::DarkGray)
         };
         let mut spans = vec![Span::styled(format!("Line {}  ", r + 1), label_style)];
-        let mut cur_x = inner_x + 8;
+        let mut cur_x = inner_x.saturating_add(8);
         let items = &state.config.rows[r];
         if items.is_empty() {
             spans.push(Span::styled(
@@ -395,7 +395,7 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
                     .add_modifier(Modifier::ITALIC),
             ));
             lines.push(Line::from(spans));
-            cur_y += 1;
+            cur_y = cur_y.saturating_add(1);
         } else {
             let mut line_has_pill = false;
             for (c, w) in items.iter().enumerate() {
@@ -422,15 +422,15 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
                         Style::default().bg(Color::DarkGray).fg(Color::White),
                     )
                 };
-                let pw = text.width() as u16;
-                if line_has_pill && cur_x + pw > max_x {
+                let pw = u16::try_from(text.width()).unwrap_or(u16::MAX);
+                if line_has_pill && cur_x.saturating_add(pw) > max_x {
                     lines.push(Line::from(spans));
-                    cur_y += 1;
+                    cur_y = cur_y.saturating_add(1);
                     if cur_y < max_y {
                         row_ys.push((cur_y, r));
                     }
                     spans = vec![Span::raw("        ")];
-                    cur_x = inner_x + 8;
+                    cur_x = inner_x.saturating_add(8);
                 }
                 if cur_y < max_y {
                     pills.push(PillHit {
@@ -438,19 +438,19 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
                         col: c,
                         y: cur_y,
                         x0: cur_x,
-                        x1: cur_x + pw,
+                        x1: cur_x.saturating_add(pw),
                     });
                 }
-                cur_x += pw + 1;
+                cur_x = cur_x.saturating_add(pw).saturating_add(1);
                 spans.push(Span::styled(text, style));
                 spans.push(Span::raw(" "));
                 line_has_pill = true;
             }
             lines.push(Line::from(spans));
-            cur_y += 1;
+            cur_y = cur_y.saturating_add(1);
         }
         lines.push(Line::raw(""));
-        cur_y += 1;
+        cur_y = cur_y.saturating_add(1);
     }
 
     CanvasLayout {
@@ -949,7 +949,7 @@ mod tests {
             .buffer()
             .content()
             .iter()
-            .map(|c| c.symbol())
+            .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(buffer_text.contains("Median"));
     }

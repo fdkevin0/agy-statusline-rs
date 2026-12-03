@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! CLI entrypoint for `agy-statusline`.
 
 use std::env;
@@ -25,7 +24,8 @@ use agy_statusline::config::layout::{
 use agy_statusline::stats::{
     run_conversation_stats_command, run_conversation_stats_tui, run_conversations_command,
     run_conversations_tui, run_pricing_command, run_stats_command, run_stats_tui,
-    ConversationsViewOptions, ScanBudget, StatsMetric, StatsOptions, StatsTuiPrefs, SyncMode,
+    ConversationsViewOptions, PricingAction, ScanBudget, StatsMetric, StatsOptions, StatsTuiPrefs,
+    SyncMode,
 };
 use agy_statusline::statusline::git::SystemGitProbe;
 use agy_statusline::statusline::{
@@ -143,6 +143,10 @@ enum Command {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat clap CLI flag struct for mutually exclusive output modes and ASCII toggle"
+)]
 struct OutputModeArgs {
     /// Force interactive TUI (requires a TTY)
     #[arg(long, conflicts_with_all = ["plain", "json"])]
@@ -193,8 +197,7 @@ fn resolve_stats_context(metric_override: Option<StatsMetric>) -> io::Result<Sta
     let config_path = xdg_config_dir().ok().map(|d| d.join("config.json"));
     let mut prefs = config_path
         .as_deref()
-        .map(load_saved_stats_tui_prefs)
-        .unwrap_or_default();
+        .map_or_default(load_saved_stats_tui_prefs);
     if let Some(m) = metric_override {
         prefs.metric = m;
     }
@@ -273,8 +276,7 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             };
             let stack_with_default = stack_override.unwrap_or_else(|| {
                 xdg_config_dir()
-                    .map(|d| load_layout_config(&d.join("config.json")).stack_with_default)
-                    .unwrap_or(false)
+                    .is_ok_and(|d| load_layout_config(&d.join("config.json")).stack_with_default)
             });
             let command_path = resolve_invoked_binary_path()?;
             let mut stdin = io::stdin().lock();
@@ -401,17 +403,17 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             let config_path = xdg_config_dir()?.join("config.json");
             if args.show {
                 let cfg = load_layout_config(&config_path);
-                let json = serde_json::to_string_pretty(&cfg)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let json = serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?;
                 println!("{json}");
                 return Ok(());
             }
             if args.reset {
-                if config_path.exists() {
-                    fs::remove_file(&config_path)?;
-                    println!("Removed {}", config_path.display());
-                } else {
-                    println!("No config file at {}", config_path.display());
+                match fs::remove_file(&config_path) {
+                    Ok(()) => println!("Removed {}", config_path.display()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        println!("No config file at {}", config_path.display());
+                    }
+                    Err(e) => return Err(e),
                 }
                 return Ok(());
             }
@@ -434,12 +436,13 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                     "unable to resolve pricing cache directory",
                 )
             })?;
-            let (sync, if_stale) = match action {
-                None | Some(PricingCommand::Status) => (false, false),
-                Some(PricingCommand::Sync { if_stale }) => (true, if_stale),
+            let pricing_action = match action {
+                None | Some(PricingCommand::Status) => PricingAction::Status,
+                Some(PricingCommand::Sync { if_stale: true }) => PricingAction::SyncIfStale,
+                Some(PricingCommand::Sync { if_stale: false }) => PricingAction::Sync,
             };
             let mut stdout = io::stdout().lock();
-            run_pricing_command(&cache_dir, sync, if_stale, &mut stdout)
+            run_pricing_command(&cache_dir, pricing_action, &mut stdout)
         }
         Command::Version => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -488,9 +491,7 @@ fn main() -> ExitCode {
 
     let mut cfg = match preset_override {
         Some(c) => c,
-        None => xdg_config_dir()
-            .map(|d| load_layout_config(&d.join("config.json")))
-            .unwrap_or_default(),
+        None => xdg_config_dir().map_or_default(|d| load_layout_config(&d.join("config.json"))),
     };
     cfg.no_color = no_color;
 
@@ -749,14 +750,14 @@ mod tests {
             _dir: &std::path::Path,
             _include_diff: bool,
         ) -> agy_statusline::statusline::git::GitInfo {
-            Default::default()
+            agy_statusline::statusline::git::GitInfo::default()
         }
     }
 
     struct NoopSpeed;
     impl agy_statusline::agy::db::SpeedReader for NoopSpeed {
         fn session_metadata(&self, _id: &str) -> agy_statusline::agy::db::SessionMetadata {
-            Default::default()
+            agy_statusline::agy::db::SessionMetadata::default()
         }
     }
 

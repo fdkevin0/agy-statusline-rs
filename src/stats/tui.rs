@@ -568,6 +568,10 @@ impl TableHit {
 
 /// Structural chrome flags for [`render_table_with_scrollbar`].
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat rendering chrome option flags for render_table_with_scrollbar"
+)]
 pub(super) struct TableChrome {
     pub(super) highlight: bool,
     pub(super) header: bool,
@@ -740,13 +744,8 @@ const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn is_relevant_conv_fs_event(event: &notify::Event) -> bool {
     event.paths.iter().any(|p| {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            return false;
-        };
-        name == "conversation_summaries.db"
-            || name == "conversation_summaries.db-wal"
-            || name.ends_with(".db")
-            || name.ends_with(".db-wal")
+        p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db") || ext.eq_ignore_ascii_case("db-wal"))
     })
 }
 
@@ -891,6 +890,22 @@ struct StatsApp {
     picker_watcher: Option<PickerWatcher>,
 }
 
+fn ensure_pricing_in<'a>(
+    slot: &'a mut Option<PricingCatalog>,
+    cache_dir: Option<&Path>,
+) -> &'a PricingCatalog {
+    let now = crate::sys::time::unix_now_secs();
+    slot.get_or_insert_with(|| {
+        PricingCatalog::load_effective_with(
+            cache_dir,
+            SyncMode::BlockingIfStale,
+            now,
+            DEFAULT_PRICING_TTL_SECS,
+            fetch_models_dev_via_curl,
+        )
+    })
+}
+
 impl StatsApp {
     fn new<F>(
         roots: Vec<(&'static str, PathBuf)>,
@@ -903,7 +918,7 @@ impl StatsApp {
     where
         F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
     {
-        let timezone = tz.format_offset_at(opts.now_unix_secs as i64);
+        let timezone = tz.format_offset_at(i64::try_from(opts.now_unix_secs).unwrap_or(i64::MAX));
         Self {
             roots,
             daemon_dirs: opts.daemon_dirs.to_vec(),
@@ -945,7 +960,10 @@ impl StatsApp {
         app
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding TUI screen state"
+    )]
     fn for_detail<F>(
         roots: Vec<(&'static str, PathBuf)>,
         opts: &super::StatsOptions<'_>,
@@ -966,7 +984,10 @@ impl StatsApp {
         app
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding TUI screen state"
+    )]
     fn for_conversations<F>(
         roots: Vec<(&'static str, PathBuf)>,
         opts: &super::StatsOptions<'_>,
@@ -1112,9 +1133,10 @@ impl StatsApp {
 
     fn back_screen(&self) -> Option<Screen> {
         match (self.origin, self.screen) {
-            (Screen::Dashboard, Screen::Detail) => Some(Screen::Conversations),
+            (Screen::Dashboard | Screen::Conversations, Screen::Detail) => {
+                Some(Screen::Conversations)
+            }
             (Screen::Dashboard, Screen::Conversations) => Some(Screen::Dashboard),
-            (Screen::Conversations, Screen::Detail) => Some(Screen::Conversations),
             (Screen::Detail, Screen::Detail) if self.opened_from_picker => {
                 Some(Screen::Conversations)
             }
@@ -1126,22 +1148,11 @@ impl StatsApp {
     }
 
     fn ensure_pricing(&mut self) -> &PricingCatalog {
-        let now = crate::sys::time::unix_now_secs();
-        let cache = self.cache_dir.as_deref();
-        self.pricing.get_or_insert_with(|| {
-            PricingCatalog::load_effective_with(
-                cache,
-                SyncMode::BlockingIfStale,
-                now,
-                DEFAULT_PRICING_TTL_SECS,
-                fetch_models_dev_via_curl,
-            )
-        })
+        ensure_pricing_in(&mut self.pricing, self.cache_dir.as_deref())
     }
 
     fn list_conversations_now(&mut self) -> Vec<ConversationListItem> {
-        let _ = self.ensure_pricing();
-        let pricing = self.pricing.as_ref().expect("pricing initialized");
+        let pricing = ensure_pricing_in(&mut self.pricing, self.cache_dir.as_deref());
         list_conversations(&self.roots, &self.tz, self.cache_dir.as_deref(), pricing)
     }
 
@@ -1152,8 +1163,7 @@ impl StatsApp {
         let start = Instant::now();
         let now = crate::sys::time::unix_now_secs();
         let metric = self.active_metric();
-        let _ = self.ensure_pricing();
-        let pricing = self.pricing.as_ref().expect("pricing initialized");
+        let pricing = ensure_pricing_in(&mut self.pricing, self.cache_dir.as_deref());
         let report = collect_conversation_stats_report(
             &self.roots,
             conv_id,
@@ -1171,20 +1181,19 @@ impl StatsApp {
             .as_ref()
             .map(|d| d.conversation_id().to_string());
         let items = self.list_conversations_now();
-        match self.picker.as_mut() {
-            Some(p) => p.replace_items(items, active_id.as_deref()),
-            None => {
-                let view = ConversationsViewOptions {
-                    current_dir: self.current_dir.as_deref(),
-                    ..Default::default()
-                };
-                self.picker = Some(PickerScreen::new(
-                    items,
-                    active_id.as_deref(),
-                    &view,
-                    self.prefs.conv_sort,
-                ))
-            }
+        if let Some(p) = self.picker.as_mut() {
+            p.replace_items(items, active_id.as_deref());
+        } else {
+            let view = ConversationsViewOptions {
+                current_dir: self.current_dir.as_deref(),
+                ..Default::default()
+            };
+            self.picker = Some(PickerScreen::new(
+                items,
+                active_id.as_deref(),
+                &view,
+                self.prefs.conv_sort,
+            ));
         }
         self.ensure_picker_watcher();
         self.last_watch_check = Instant::now();
@@ -1194,9 +1203,9 @@ impl StatsApp {
     fn open_conversation(&mut self, conv_id: &str) {
         match self.load_conversation_report(conv_id) {
             Ok((report, elapsed)) => {
+                let short_id: String = report.conversation_id.chars().take(8).collect();
                 let msg = format!(
-                    "Loaded {} ({} turns) in {:.0}ms",
-                    &report.conversation_id[..report.conversation_id.len().min(8)],
+                    "Loaded {short_id} ({} turns) in {:.0}ms",
                     report.turns.len(),
                     elapsed.as_secs_f64() * 1_000.0
                 );
@@ -1240,10 +1249,10 @@ impl StatsApp {
         false
     }
 
-    fn handle_event(&mut self, evt: Event, term_h: u16, has_back: bool) -> bool {
+    fn handle_event(&mut self, evt: &Event, term_h: u16, has_back: bool) -> bool {
         match self.screen {
             Screen::Dashboard => {
-                let action = match evt {
+                let action = match *evt {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         self.dashboard.as_mut().map_or(StatsAction::Quit, |d| {
                             d.handle_key(key.code, key.modifiers, term_h)
@@ -1272,7 +1281,7 @@ impl StatsApp {
                 }
             }
             Screen::Conversations => {
-                let action = match evt {
+                let action = match *evt {
                     Event::Key(key) if key.kind == KeyEventKind::Press => self
                         .picker
                         .as_mut()
@@ -1316,7 +1325,7 @@ impl StatsApp {
                 }
             }
             Screen::Detail => {
-                let action = match evt {
+                let action = match *evt {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         self.detail.as_mut().map_or(DetailAction::Quit, |d| {
                             d.handle_key(key.code, key.modifiers, has_back)
@@ -1378,7 +1387,7 @@ impl StatsApp {
     }
 
     fn run(mut self, pal: &Palette) -> io::Result<StatsTuiPrefs> {
-        let (_guard, mut terminal) = enter_tui()?;
+        let (guard, mut terminal) = enter_tui()?;
         if self.screen == Screen::Conversations {
             self.ensure_picker_watcher();
         }
@@ -1457,7 +1466,7 @@ impl StatsApp {
                     );
                     let term_h = terminal.size().map_or(30, |s| s.height);
                     let cur_has_back = self.back_screen().is_some();
-                    if self.handle_event(evt, term_h, cur_has_back) {
+                    if self.handle_event(&evt, term_h, cur_has_back) {
                         break 'main;
                     }
                     dirty = true;
@@ -1473,7 +1482,7 @@ impl StatsApp {
         }
 
         drop(terminal);
-        drop(_guard);
+        drop(guard);
         self.prefs.metric = self.active_metric();
         Ok(self.prefs)
     }
@@ -1739,7 +1748,7 @@ mod tests {
         let saved_cb = Rc::clone(&saved);
 
         let mut app = test_app(Screen::Conversations);
-        app.roots = vec![("cli", root.clone())];
+        app.roots = vec![("cli", root)];
         app.pricing = Some(PricingCatalog::load_effective_with(
             None,
             SyncMode::Offline,
@@ -1796,7 +1805,9 @@ mod tests {
                 )],
             )
             .unwrap();
-        app.last_watch_check = Instant::now() - LIVE_WATCH_INTERVAL - Duration::from_millis(10);
+        app.last_watch_check = Instant::now()
+            .checked_sub(LIVE_WATCH_INTERVAL + Duration::from_millis(10))
+            .expect("monotonic clock elapsed past LIVE_WATCH_INTERVAL");
         app.poll_live_watch();
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
@@ -1809,7 +1820,7 @@ mod tests {
                         no_color: true,
                         ascii: false,
                     },
-                )
+                );
             })
             .unwrap();
         let detail_buf: String = terminal
@@ -1817,7 +1828,7 @@ mod tests {
             .buffer()
             .content()
             .iter()
-            .map(|c| c.symbol())
+            .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(detail_buf.contains("1. Turns (2 · # ↓)"), "{detail_buf}");
 
@@ -1832,7 +1843,9 @@ mod tests {
             )
             .unwrap();
         drop(conn_b);
-        app.last_watch_check = Instant::now() - LIVE_WATCH_INTERVAL - Duration::from_millis(10);
+        app.last_watch_check = Instant::now()
+            .checked_sub(LIVE_WATCH_INTERVAL + Duration::from_millis(10))
+            .expect("monotonic clock elapsed past LIVE_WATCH_INTERVAL");
         app.poll_live_watch();
 
         // Opening conversation B inherits the remembered `turn_sort` (`# ↓`).

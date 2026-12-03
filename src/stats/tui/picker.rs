@@ -137,6 +137,10 @@ fn cmp_conversations(
         .then_with(|| a.conversation_id.cmp(&b.conversation_id))
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "TUI screen state with independent filter toggles and column-presence flags"
+)]
 pub(super) struct PickerScreen {
     items: Vec<ConversationListItem>,
     filtered: Vec<usize>,
@@ -399,9 +403,7 @@ impl PickerScreen {
     }
 
     fn cycle_sort_field(&mut self) {
-        let fields: Vec<ConversationSortField> = if !self.header_hits.cols.is_empty() {
-            self.header_hits.cols.iter().filter_map(|c| c.col).collect()
-        } else {
+        let fields: Vec<ConversationSortField> = if self.header_hits.cols.is_empty() {
             let mut all = vec![
                 ConversationSortField::Modified,
                 ConversationSortField::Id,
@@ -419,6 +421,8 @@ impl PickerScreen {
                 all.push(ConversationSortField::Source);
             }
             all
+        } else {
+            self.header_hits.cols.iter().filter_map(|c| c.col).collect()
         };
         let next_field = fields
             .iter()
@@ -779,7 +783,13 @@ impl PickerScreen {
         } else {
             None
         };
-        if !query_val.is_empty() {
+        if query_val.is_empty() {
+            let _ = bar.push_click(
+                " Press / to fuzzy-search by title, model, workspace, or ID",
+                pal.dim(),
+                PickerClick::StartSearch,
+            );
+        } else {
             let ellipsis = pal.ellipsis();
             let clear_label = "(Esc clear)";
             let reserved = 3
@@ -801,12 +811,6 @@ impl PickerScreen {
             );
             let _ = bar.push("  ", Style::default());
             let _ = bar.push_click(clear_label, pal.dim(), PickerClick::ClearQuery);
-        } else {
-            let _ = bar.push_click(
-                " Press / to fuzzy-search by title, model, workspace, or ID",
-                pal.dim(),
-                PickerClick::StartSearch,
-            );
         }
         if let Some(badge) = cwd_badge {
             let _ = bar.push("  ", Style::default());
@@ -1041,11 +1045,10 @@ impl PickerScreen {
                         Cell::from(format_conversation_display_title(it)).style(title_style),
                     ];
                     if show_model {
-                        let model = it
-                            .model
-                            .as_deref()
-                            .map(|m| truncate_to_width(m, 14, ellipsis))
-                            .unwrap_or_else(|| "-".to_string());
+                        let model = it.model.as_deref().map_or_else(
+                            || "-".to_string(),
+                            |m| truncate_to_width(m, 14, ellipsis),
+                        );
                         let style = if it.model.is_some() {
                             pal.fg(Color::Cyan)
                         } else {
@@ -1054,11 +1057,10 @@ impl PickerScreen {
                         cells.push(Cell::from(model).style(style));
                     }
                     if show_ws {
-                        let ws = it
-                            .workspace
-                            .as_deref()
-                            .map(|w| truncate_to_width(w, 14, ellipsis))
-                            .unwrap_or_else(|| "-".to_string());
+                        let ws = it.workspace.as_deref().map_or_else(
+                            || "-".to_string(),
+                            |w| truncate_to_width(w, 14, ellipsis),
+                        );
                         cells.push(Cell::from(ws).style(pal.fg(Color::Blue)));
                     }
                     if show_turns {
@@ -1105,8 +1107,7 @@ impl PickerScreen {
                         let dur_str = it
                             .duration_secs
                             .filter(|&s| s > 0)
-                            .map(format_duration_compact)
-                            .unwrap_or_else(|| "-".to_string());
+                            .map_or_else(|| "-".to_string(), format_duration_compact);
                         cells.push(right_cell(dur_str, pal.dim()));
                     }
                     if show_sub_col {
@@ -1128,8 +1129,10 @@ impl PickerScreen {
                     }
                     if show_diag {
                         let diag = format_diagnostics_compact(&it.diagnostics, pal.ascii)
-                            .map(|d| truncate_to_width(&d, 10, ellipsis))
-                            .unwrap_or_else(|| "-".to_string());
+                            .map_or_else(
+                                || "-".to_string(),
+                                |d| truncate_to_width(&d, 10, ellipsis),
+                            );
                         let diag_style = if it.diagnostics.is_empty() {
                             pal.dim()
                         } else {
@@ -1257,7 +1260,7 @@ mod tests {
             source: src.to_string(),
             title: Some(title.to_string()),
             workspace: ws.map(str::to_string),
-            workspace_paths: ws.map(|w| vec![format!("/work/{w}")]).unwrap_or_default(),
+            workspace_paths: ws.map_or_else(Vec::new, |w| vec![format!("/work/{w}")]),
             agent_name: agent.map(str::to_string),
             parent_conversation_id: parent.map(str::to_string),
             subagent_count: usize::from(parent.is_none() && id.starts_with("8d03")),
@@ -1352,7 +1355,7 @@ mod tests {
         assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Continue);
         assert!(!p.searching);
         assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Continue);
-        assert!(p.input.value().is_empty());
+        assert_eq!(p.input.value(), "");
         assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Back);
 
         // Render and verify mouse wheel + click-to-select + click-selected-to-open.
@@ -1369,7 +1372,7 @@ mod tests {
             .buffer()
             .content()
             .iter()
-            .map(|c| c.symbol())
+            .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(
             rendered.contains(

@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Tier 2: live loopback Hub RPC boundary tests (`127.0.0.1:0`), snapshot caching, `doctor`, and exit-0 guard.
 
 mod common;

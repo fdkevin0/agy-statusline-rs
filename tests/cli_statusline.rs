@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Tier 2 CLI binary boundary tests for statusline rendering across SQLite,
 //! XDG config/pricing cache, wall-clock quota reset, and live Git CLI boundaries.
 
@@ -304,7 +303,7 @@ fn cli_handles_agy_1510_negative_reset_disabled_credits_completed_subagents_and_
             },
             "3p-weekly": {
                 "remaining_fraction": 0.72,
-                "reset_in_seconds": 172800
+                "reset_in_seconds": 172_800
             }
         }
     })

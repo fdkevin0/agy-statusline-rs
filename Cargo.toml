@@ -8,7 +8,7 @@ repository = "https://github.com/fdkevin0/agy-statusline-rs"
 readme = "README.md"
 keywords = ["cli", "statusline", "sqlite", "antigravity"]
 categories = ["command-line-utilities"]
-include = ["src/**/*", "tests/**/*", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**/*", "tests/**/*", "Cargo.toml", "clippy.toml", "README.md", "LICENSE"]
 
 [features]
 default = ["bundled"]
@@ -40,3 +40,51 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Panics: return errors, and give every intentional panic a reason.
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_assert_message = "warn"
+
+# Suppressions must explain themselves and expire when no longer needed.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# API shape & clones.
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+
+# Idioms.
+string_add = "warn"
+
+# Output and debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+
+# Casts: relaxed for TUI u16/usize/f64 layout math and SQLite i64 conversions.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+
+# Pedantic overrides: application crate (not a published library) and BeautifulRust defaults.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+too_many_lines = "allow"
+similar_names = "allow"

@@ -191,29 +191,31 @@ fn resolve_conversation_target(
         })
         .collect();
 
-    match matches.len() {
-        0 => Err(io::Error::new(
+    let Some(first) = matches.pop() else {
+        return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("conversation '{trimmed}' not found"),
-        )),
-        1 => Ok(matches.pop().unwrap()),
-        count => {
-            matches.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
-            let preview: Vec<&str> = matches
-                .iter()
-                .take(5)
-                .map(|m| m.conversation_id.as_str())
-                .collect();
-            let suffix = if count > preview.len() { ", ..." } else { "" };
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "ambiguous conversation prefix '{trimmed}' matches {count} conversations: {}{suffix}",
-                    preview.join(", ")
-                ),
-            ))
-        }
+        ));
+    };
+    if matches.is_empty() {
+        return Ok(first);
     }
+    matches.push(first);
+    let count = matches.len();
+    matches.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
+    let preview: Vec<&str> = matches
+        .iter()
+        .take(5)
+        .map(|m| m.conversation_id.as_str())
+        .collect();
+    let suffix = if count > preview.len() { ", ..." } else { "" };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "ambiguous conversation prefix '{trimmed}' matches {count} conversations: {}{suffix}",
+            preview.join(", ")
+        ),
+    ))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -278,14 +280,12 @@ fn extract_workspace_info(raw_uris: Option<String>) -> (Option<String>, Vec<Stri
 }
 
 fn normalize_conversation_status(
-    raw_status: Option<String>,
+    raw_status: Option<&str>,
     not_fully_idle: bool,
     killed: bool,
 ) -> Option<ConversationStatus> {
     let is_running = not_fully_idle
-        || raw_status
-            .as_deref()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("CASCADE_RUN_STATUS_RUNNING"));
+        || raw_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("CASCADE_RUN_STATUS_RUNNING"));
     if is_running {
         Some(ConversationStatus::Running)
     } else if killed {
@@ -364,7 +364,7 @@ fn load_conversation_summaries(
         let not_fully_idle = row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0) != 0;
         let killed = row.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0) != 0;
         let status = normalize_conversation_status(
-            row.get::<_, Option<String>>(8).ok().flatten(),
+            row.get::<_, Option<String>>(8).ok().flatten().as_deref(),
             not_fully_idle,
             killed,
         );
@@ -421,8 +421,7 @@ fn rollup_conversation_usage(
 ) -> RolledUpConversationUsage {
     let mut diagnostics = scanned_slots[main_idx]
         .as_ref()
-        .map(|d| d.diagnostics)
-        .unwrap_or_default();
+        .map_or_default(|d| d.diagnostics);
 
     let owned_deduped: Vec<RawTurn>;
     let turns_slice: &[RawTurn] = if descendant_indices.is_empty() {
@@ -515,7 +514,7 @@ fn rollup_conversation_usage(
     let models: Vec<String> = ranked_models.into_iter().map(|(name, _, _)| name).collect();
     let model = models.first().cloned();
     let duration_secs = match (first_ts, last_ts) {
-        (Some(a), Some(b)) if b >= a => Some((b - a) as u64),
+        (Some(a), Some(b)) if b >= a => Some(b.abs_diff(a)),
         _ => None,
     };
 
@@ -699,12 +698,12 @@ struct SubagentAccumulator {
 fn load_conversation_turn_slots(
     target: &ResolvedConversationTarget,
     desc_ids: &[String],
-) -> io::Result<(
+) -> (
     Vec<ConversationTurnSlot>,
     Vec<String>,
     u64,
     ConversationDiagnostics,
-)> {
+) {
     let mut tagged_turns: Vec<ConversationTurnSlot> = Vec::new();
     let mut db_files: u64 = 1;
     let mut diagnostics = ConversationDiagnostics::default();
@@ -758,7 +757,7 @@ fn load_conversation_turn_slots(
         }
     }
 
-    Ok((tagged_turns, active_subagent_ids, db_files, diagnostics))
+    (tagged_turns, active_subagent_ids, db_files, diagnostics)
 }
 
 /// Scans a single conversation (and any descendant subagent conversations) and produces
@@ -772,13 +771,13 @@ pub(crate) fn collect_conversation_stats_with_diagnostics(
     sort_metric: StatsMetric,
 ) -> io::Result<(ConversationStatsReport, ConversationDiagnostics)> {
     let target = resolve_conversation_target(roots, conversation_query)?;
-    let timezone = tz.format_offset_at(now_unix_secs as i64);
+    let timezone = tz.format_offset_at(i64::try_from(now_unix_secs).unwrap_or(i64::MAX));
 
     // Open `conversation_summaries.db` once to resolve both descendants and display metadata.
     let summary_meta = load_conversation_summaries(&target.root, None);
     let desc_ids = descendant_ids_from_summaries(&summary_meta, &target.conversation_id);
     let (tagged_turns, active_subagent_ids, db_files, diagnostics) =
-        load_conversation_turn_slots(&target, &desc_ids)?;
+        load_conversation_turn_slots(&target, &desc_ids);
 
     let mut deduped = deduplicate_parent_priority_turns(
         tagged_turns,
@@ -943,7 +942,7 @@ pub(crate) fn collect_conversation_stats_with_diagnostics(
     sqlite.median_ttft_secs = compute_median(&ttft_samples);
 
     let duration_secs = match (first_ts, last_ts) {
-        (Some(a), Some(b)) if b >= a => Some((b - a) as u64),
+        (Some(a), Some(b)) if b >= a => Some(b.abs_diff(a)),
         _ => None,
     };
 
@@ -1235,7 +1234,7 @@ mod tests {
             Some(parent_id)
         );
         assert_eq!(child_report.agent_name.as_deref(), Some("explorer"));
-        assert!(child_report.subagents.is_empty());
+        assert_eq!(child_report.subagents, []);
 
         // Ambiguous prefix, short prefix, invalid chars, and missing ID fail cleanly.
         let ambig_err = resolve_conversation_target(&roots, "aaaa").unwrap_err();

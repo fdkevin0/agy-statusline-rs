@@ -175,12 +175,12 @@ impl StatsTuiState {
     }
 
     /// Resolves whether the 20-week activity heatmap should be displayed at `terminal_height`.
-    pub fn heatmap_visible(&self, terminal_height: u16) -> bool {
+    pub(super) fn heatmap_visible(&self, terminal_height: u16) -> bool {
         self.show_heatmap.unwrap_or(terminal_height >= 32)
     }
 
     /// Returns the currently displayed models slice for the active [`ModelScope`].
-    pub fn active_models<'a>(&self, view: &'a StatsView) -> &'a [ModelStats] {
+    pub(super) fn active_models<'a>(&self, view: &'a StatsView) -> &'a [ModelStats] {
         match self.query.model_scope {
             ModelScope::SelectedDay => view
                 .selected_day
@@ -191,7 +191,7 @@ impl StatsTuiState {
     }
 
     /// Reconciles cursor indices and `selected_date` against a newly computed [`StatsView`].
-    pub fn sync_with_view(&mut self, view: &StatsView) {
+    pub(super) fn sync_with_view(&mut self, view: &StatsView) {
         if let Some(day) = view.selected_day.as_ref() {
             self.daily_idx = view
                 .daily_rows
@@ -213,7 +213,7 @@ impl StatsTuiState {
         self.view_dirty = false;
     }
 
-    pub fn select_metric(&mut self, metric: StatsMetric) {
+    pub(super) fn select_metric(&mut self, metric: StatsMetric) {
         if self.query.metric != metric {
             self.query.metric = metric;
             self.view_dirty = true;
@@ -221,7 +221,7 @@ impl StatsTuiState {
         }
     }
 
-    pub fn select_range(&mut self, range: RangePreset) {
+    pub(super) fn select_range(&mut self, range: RangePreset) {
         if self.query.range != range {
             self.query.range = range;
             self.daily_idx = 0;
@@ -230,7 +230,7 @@ impl StatsTuiState {
         }
     }
 
-    pub fn cycle_range(&mut self, dir: isize) {
+    pub(super) fn cycle_range(&mut self, dir: isize) {
         if self.range_options.is_empty() {
             return;
         }
@@ -243,36 +243,36 @@ impl StatsTuiState {
         self.select_range(self.range_options[next]);
     }
 
-    pub fn cycle_sort(&mut self) {
+    pub(super) fn cycle_sort(&mut self) {
         self.query.sort = self.query.sort.next();
         self.view_dirty = true;
         self.status_msg = None;
     }
 
-    pub fn cycle_source(&mut self) {
+    pub(super) fn cycle_source(&mut self) {
         self.query.source_filter = self.query.source_filter.next();
         self.view_dirty = true;
         self.status_msg = None;
     }
 
-    pub fn toggle_model_scope(&mut self) {
+    pub(super) fn toggle_model_scope(&mut self) {
         self.query.model_scope = self.query.model_scope.toggle();
         self.model_idx = 0;
         self.status_msg = None;
     }
 
-    pub fn toggle_fill_empty_days(&mut self) {
+    pub(super) fn toggle_fill_empty_days(&mut self) {
         self.query.fill_empty_days = !self.query.fill_empty_days;
         self.view_dirty = true;
         self.status_msg = None;
     }
 
-    pub fn toggle_heatmap(&mut self, terminal_height: u16) {
+    pub(super) fn toggle_heatmap(&mut self, terminal_height: u16) {
         let currently_shown = self.heatmap_visible(terminal_height);
         self.show_heatmap = Some(!currently_shown);
     }
 
-    pub fn clear_model_filter(&mut self) {
+    pub(super) fn clear_model_filter(&mut self) {
         if self.query.model_filter.take().is_some() {
             self.view_dirty = true;
             self.status_msg = None;
@@ -280,7 +280,7 @@ impl StatsTuiState {
     }
 
     /// Selects daily row `idx` and updates `selected_date` so Day Detail refreshes.
-    pub fn select_daily_row(&mut self, idx: usize, view: &StatsView) {
+    pub(super) fn select_daily_row(&mut self, idx: usize, view: &StatsView) {
         if view.daily_rows.is_empty() {
             return;
         }
@@ -296,7 +296,7 @@ impl StatsTuiState {
         }
     }
 
-    pub fn move_daily(&mut self, delta: isize, view: &StatsView) {
+    pub(super) fn move_daily(&mut self, delta: isize, view: &StatsView) {
         if view.daily_rows.is_empty() {
             return;
         }
@@ -305,7 +305,7 @@ impl StatsTuiState {
         self.select_daily_row(next, view);
     }
 
-    pub fn move_model(&mut self, delta: isize, view: &StatsView) {
+    pub(super) fn move_model(&mut self, delta: isize, view: &StatsView) {
         let len = self.active_models(view).len();
         if len == 0 {
             return;
@@ -316,7 +316,7 @@ impl StatsTuiState {
     }
 
     /// Toggles cross-filtering on the model at `idx`.
-    pub fn toggle_model_filter(&mut self, idx: usize, view: &StatsView) {
+    pub(super) fn toggle_model_filter(&mut self, idx: usize, view: &StatsView) {
         if let Some(m) = self.active_models(view).get(idx) {
             self.active_pane = StatsPane::Models;
             self.model_idx = idx;
@@ -332,7 +332,7 @@ impl StatsTuiState {
     }
 
     /// Dispatches a key press and returns the resulting [`StatsAction`].
-    pub fn handle_key(
+    pub(super) fn handle_key(
         &mut self,
         code: KeyCode,
         mods: KeyModifiers,
@@ -421,8 +421,10 @@ impl StatsTuiState {
             KeyCode::End => {
                 if let Some(v) = view {
                     match self.active_pane {
-                        StatsPane::Daily if !v.daily_rows.is_empty() => {
-                            self.select_daily_row(v.daily_rows.len() - 1, v);
+                        StatsPane::Daily => {
+                            if !v.daily_rows.is_empty() {
+                                self.select_daily_row(v.daily_rows.len() - 1, v);
+                            }
                         }
                         StatsPane::Models => {
                             let len = self.active_models(v).len();
@@ -430,7 +432,6 @@ impl StatsTuiState {
                                 self.model_idx = len - 1;
                             }
                         }
-                        _ => {}
                     }
                 }
             }

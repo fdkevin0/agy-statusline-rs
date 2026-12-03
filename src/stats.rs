@@ -25,7 +25,7 @@ pub(crate) use pricing::{
     inspect_pricing_cache, is_pricing_fingerprint_fresh, maybe_spawn_pricing_sync_if_stale,
     pricing_cache_fingerprint, DEFAULT_PRICING_TTL_SECS, MODELS_DEV_CACHE_FILE,
 };
-pub use pricing::{run_pricing_command, PricingCatalog, SyncMode};
+pub use pricing::{run_pricing_command, PricingAction, PricingCatalog, SyncMode};
 pub use scan::ScanBudget;
 pub(crate) use scan::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
@@ -44,7 +44,7 @@ use scan::{collect_conversation_stats_report, list_conversations, UsageEvent};
 
 /// Formats a Unix epoch timestamp (seconds) as a UTC `YYYY-MM-DD` date string.
 pub fn unix_secs_to_utc_date(unix_secs: u64) -> String {
-    crate::sys::time::unix_secs_to_utc_date(unix_secs as i64)
+    crate::sys::time::unix_secs_to_utc_date(i64::try_from(unix_secs).unwrap_or(i64::MAX))
 }
 
 const DAYS_PER_WEEK: i64 = 7;
@@ -341,7 +341,7 @@ pub fn run_conversations_command<W: Write>(
         pricing::fetch_models_dev_via_curl,
     );
     let tz = TimeZoneSpec::local();
-    let timezone = tz.format_offset_at(opts.now_unix_secs as i64);
+    let timezone = tz.format_offset_at(i64::try_from(opts.now_unix_secs).unwrap_or(i64::MAX));
     let all_items = list_conversations(roots, &tz, opts.cache_dir, &pricing);
     let indices = filter_and_rank_conversations(
         &all_items,
@@ -371,7 +371,10 @@ pub fn run_conversations_command<W: Write>(
 pub(super) mod test_helpers {
     use crate::agy::protobuf::{encode_gen_blob, GenBlobSpec};
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors GenBlobSpec fields"
+    )]
     pub(super) fn build_gen_blob(
         step_idx: Option<u64>,
         model_enum: u64,
@@ -690,8 +693,8 @@ mod tests {
 
         let report = collect_stats_with_tz(home, Some(7), now_secs, &TimeZoneSpec::utc());
         assert_eq!(report.filter_days, Some(7));
-        assert!(report.daily.is_empty());
-        assert!(report.models.is_empty());
+        assert_eq!(report.daily, []);
+        assert_eq!(report.models, []);
         assert_eq!(report.weekly.len(), 20);
         assert_eq!(report.weekly[17].week_start, "2026-11-02");
         assert_eq!(report.weekly[17].week_end, "2026-11-08");

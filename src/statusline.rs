@@ -63,7 +63,7 @@ pub struct VcsInfo {
     pub vcs_type: Option<String>,
     /// Active branch name.
     pub branch: Option<String>,
-    /// VCS client / workspace name (used by non-Git VCS such as CitC or Perforce).
+    /// VCS client / workspace name (used by non-Git VCS such as `CitC` or Perforce).
     pub client: Option<String>,
     /// Whether the working tree has uncommitted changes.
     pub dirty: Option<bool>,
@@ -425,6 +425,16 @@ pub enum SessionSource<'a> {
     Reader(&'a dyn SpeedReader),
 }
 
+impl std::fmt::Debug for SessionSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::LocalDir(dir) => f.debug_tuple("LocalDir").field(dir).finish(),
+            Self::Reader(_) => f.write_str("Reader(<dyn SpeedReader>)"),
+        }
+    }
+}
+
 impl<'a> SessionSource<'a> {
     fn local_cli_dir(self) -> Option<&'a Path> {
         match self {
@@ -448,6 +458,19 @@ pub struct StatuslineRuntime<'a> {
     pub now_unix_secs: u64,
     /// Execution budget for incremental SQLite conversation cost scanning.
     pub cost_scan_budget: ScanBudget,
+}
+
+impl std::fmt::Debug for StatuslineRuntime<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatuslineRuntime")
+            .field("session", &self.session)
+            .field("git_probe", &"<dyn GitProbe>")
+            .field("cache_dir", &self.cache_dir)
+            .field("pricing", &self.pricing)
+            .field("now_unix_secs", &self.now_unix_secs)
+            .field("cost_scan_budget", &self.cost_scan_budget)
+            .finish()
+    }
 }
 
 impl<'a> StatuslineRuntime<'a> {
@@ -643,7 +666,7 @@ fn filter_fresh_fallback_quota(
             continue;
         }
         if let Some(reset_unix) = parsed_reset_time_unix(bucket) {
-            if reset_unix <= now_unix_secs as i64 {
+            if reset_unix <= i64::try_from(now_unix_secs).unwrap_or(i64::MAX) {
                 continue;
             }
             let mut adjusted = bucket.clone();
@@ -744,19 +767,16 @@ fn record_stdin_quota_observation(
         quota: quota_map.clone(),
         history: BTreeMap::new(),
     };
-    let (merged, should_save, retained_fresher) = match prev {
-        Some(existing) => {
-            let mut updated = existing.clone();
-            let retained = updated.merge_observation(incoming, now_unix_secs);
-            let dirty = updated.needs_persist(Some(&existing), now_unix_secs);
-            (updated, dirty, retained)
-        }
-        None => {
-            let mut fresh = incoming;
-            fresh.normalize_and_prune_quota(now_unix_secs);
-            fresh.record_bucket_samples(now_unix_secs);
-            (fresh, true, false)
-        }
+    let (merged, should_save, retained_fresher) = if let Some(existing) = prev {
+        let mut updated = existing.clone();
+        let retained = updated.merge_observation(incoming, now_unix_secs);
+        let dirty = updated.needs_persist(Some(&existing), now_unix_secs);
+        (updated, dirty, retained)
+    } else {
+        let mut fresh = incoming;
+        fresh.normalize_and_prune_quota(now_unix_secs);
+        fresh.record_bucket_samples(now_unix_secs);
+        (fresh, true, false)
     };
     if should_save {
         let _ = save_quota_snapshot(dir, &merged);
@@ -918,12 +938,10 @@ fn probe_git(payload: &StatuslinePayload, git_probe: &dyn GitProbe, cfg: &Layout
     let needs_git = !explicit_non_git_vcs
         && (has_wt || (has_vcs && (cfg.show_git_diff || !payload_has_vcs_ref)));
     if needs_git {
-        workspace_path(payload)
-            .map(|dir| {
-                let want_diff = cfg.show_git_diff && has_vcs;
-                git_probe.probe(Path::new(dir), want_diff)
-            })
-            .unwrap_or_default()
+        workspace_path(payload).map_or_default(|dir| {
+            let want_diff = cfg.show_git_diff && has_vcs;
+            git_probe.probe(Path::new(dir), want_diff)
+        })
     } else {
         GitInfo::default()
     }
@@ -971,7 +989,9 @@ fn resolve_session_state(
                 let pricing_fp = pricing_cache_fingerprint(Some(cache_dir));
                 let blocking_refresh = mode == SyncMode::BlockingIfStale
                     && !is_pricing_fingerprint_fresh(pricing_fp, runtime.now_unix_secs);
-                if !blocking_refresh {
+                if blocking_refresh {
+                    (false, None, None, true)
+                } else {
                     match lookup_cached_conversation_cost(
                         cache_dir,
                         cli_dir,
@@ -983,8 +1003,6 @@ fn resolve_session_state(
                         CostCacheLookup::Hit(hit) => (true, hit, None, false),
                         CostCacheLookup::Miss(miss) => (false, None, miss, false),
                     }
-                } else {
-                    (false, None, None, true)
                 }
             }
             _ => (false, None, None, false),
@@ -1139,16 +1157,19 @@ fn resolve_session_state(
 ///     fn probe(&self, _dir: &Path, _include_diff: bool) -> GitInfo { GitInfo::default() }
 /// }
 ///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let json = r#"{"agent_state":"idle","conversation_id":"8d0371e1-5a05-423b-a8bc-ed75995f9a8b","context_window":{"current_usage":{"input_tokens":200,"cache_read_input_tokens":800,"cache_creation_input_tokens":0}}}"#;
 /// let reader = FixedSpeed(Some(60.0));
 /// let git = NoopGit;
 /// let runtime = StatuslineRuntime::minimal(&reader, &git);
 /// let mut out = Vec::new();
-/// process_statusline(json, &runtime, &LayoutConfig::default(), &mut out).unwrap();
-/// let text = String::from_utf8(out).unwrap();
+/// process_statusline(json, &runtime, &LayoutConfig::default(), &mut out)?;
+/// let text = String::from_utf8(out)?;
 /// assert!(text.contains("READY"));
 /// assert!(text.contains("80.0%"));
 /// assert!(text.contains("60 tok/s"));
+/// # Ok(())
+/// # }
 /// ```
 pub fn process_statusline<W: Write>(
     input: &str,

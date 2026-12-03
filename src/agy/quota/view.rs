@@ -318,9 +318,7 @@ fn build_quota_view(
                 (time_left_pct - remaining_pct) > PACE_BEHIND_DELTA_PCT
             });
     let projection = if has_frac {
-        bucket_history
-            .map(|h| h.project_depletion(remaining_pct, remaining_secs))
-            .unwrap_or_default()
+        bucket_history.map_or_default(|h| h.project_depletion(remaining_pct, remaining_secs))
     } else {
         BurnProjection::default()
     };
@@ -442,8 +440,7 @@ fn score_bucket(
                 .is_some_and(|p| providers.contains(p));
             if provider_matched && unmatched_q == 0 && matched_q > 0 {
                 BucketMatchTier::ExactQualifiedMatch
-            } else if (provider_matched && unmatched_q == 0) || (matched_q > 0 && unmatched_q == 0)
-            {
+            } else if unmatched_q == 0 && (provider_matched || matched_q > 0) {
                 BucketMatchTier::ProviderOrThirdPartyExact
             } else if provider_matched {
                 BucketMatchTier::ProviderPartialQualifier
@@ -729,33 +726,33 @@ mod tests {
         assert_eq!(d_hyphen.window_secs, 5 * SECS_PER_HOUR);
         assert_eq!(d_hyphen.win_short, "5h");
         assert_eq!(d_hyphen.provider.as_deref(), Some("gemini"));
-        assert!(d_hyphen.qualifiers.is_empty());
+        assert_eq!(d_hyphen.qualifiers, Vec::<String>::new());
 
         let d_space = parse_bucket_descriptor("gemini 5 hour").unwrap();
         assert_eq!(d_space.window_secs, 5 * SECS_PER_HOUR);
         assert_eq!(d_space.win_short, "5h");
-        assert!(d_space.qualifiers.is_empty());
+        assert_eq!(d_space.qualifiers, Vec::<String>::new());
 
         let d_7day = parse_bucket_descriptor("gemini-7-day").unwrap();
         assert_eq!(d_7day.window_secs, 7 * SECS_PER_DAY);
         assert_eq!(d_7day.win_short, "7d");
-        assert!(d_7day.qualifiers.is_empty());
+        assert_eq!(d_7day.qualifiers, Vec::<String>::new());
 
         let d_24h = parse_bucket_descriptor("gemini-24-hour").unwrap();
         assert_eq!(d_24h.window_secs, 24 * SECS_PER_HOUR);
         assert_eq!(d_24h.win_short, "24h");
-        assert!(d_24h.qualifiers.is_empty());
+        assert_eq!(d_24h.qualifiers, Vec::<String>::new());
 
         let d_five = parse_bucket_descriptor("gemini-five-hour").unwrap();
         assert_eq!(d_five.window_secs, 5 * SECS_PER_HOUR);
         assert_eq!(d_five.win_short, "5h");
-        assert!(d_five.qualifiers.is_empty());
+        assert_eq!(d_five.qualifiers, Vec::<String>::new());
 
         let d_five_space = parse_bucket_descriptor("3p five hour").unwrap();
         assert_eq!(d_five_space.window_secs, 5 * SECS_PER_HOUR);
         assert_eq!(d_five_space.win_short, "5h");
         assert!(d_five_space.is_3p);
-        assert!(d_five_space.qualifiers.is_empty());
+        assert_eq!(d_five_space.qualifiers, Vec::<String>::new());
     }
 
     #[test]

@@ -5,7 +5,10 @@ use super::*;
 use crate::stats::metric::cache_hit_pct;
 use crate::stats::{ModelStats, SqliteStats, SubagentConversationStats};
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder for ConversationTurnStats"
+)]
 fn make_turn(
     index: usize,
     conv_id: &str,
@@ -190,7 +193,7 @@ fn detail_screen_handles_sort_filters_render_and_mouse() {
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(wide.contains("Conversation 8d0371e1"), "{wide}");
     assert!(wide.contains("● Live"), "{wide}");
@@ -678,7 +681,7 @@ fn detail_screen_aligns_miss_filter_with_mid_session_misses_and_renders_diagnost
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(rendered.contains("1 miss (~$0.40)"), "{rendered}");
     assert!(rendered.contains("2 compact"), "{rendered}");

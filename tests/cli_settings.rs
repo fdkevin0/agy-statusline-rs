@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Tier 2: settings updates and diagnostics through the installed CLI entry point.
 
 mod common;
@@ -14,7 +13,7 @@ use common::{isolated_agy_cmd, run_statusline_stdin};
 use common::{isolated_cmd, BIN};
 
 fn stdout(output: Output) -> String {
-    assert!(output.status.success(), "{:?}", output);
+    assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
 }
 

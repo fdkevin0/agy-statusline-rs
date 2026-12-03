@@ -139,16 +139,16 @@ impl Renderer<'_> {
             [left, right] => {
                 let gap = self.two_group_gap(left, right, term_width);
                 self.write_slice(left, out)?;
-                write!(out, "{}", " ".repeat(gap))?;
+                write!(out, "{:gap$}", "")?;
                 self.write_slice(right, out)?;
                 writeln!(out)
             }
             [left, center, right, ..] => {
                 let (gap1, gap2) = self.three_group_gaps(left, center, right, term_width);
                 self.write_slice(left, out)?;
-                write!(out, "{}", " ".repeat(gap1))?;
+                write!(out, "{:gap1$}", "")?;
                 self.write_slice(center, out)?;
-                write!(out, "{}", " ".repeat(gap2))?;
+                write!(out, "{:gap2$}", "")?;
                 self.write_slice(right, out)?;
                 writeln!(out)
             }
@@ -237,15 +237,15 @@ impl Renderer<'_> {
             [left, right] => {
                 let gap = self.two_group_gap(left, right, term_width);
                 self.push_slice_spans(left, &mut spans);
-                spans.push(Span::raw(" ".repeat(gap)));
+                push_spaces(&mut spans, gap);
                 self.push_slice_spans(right, &mut spans);
             }
             [left, center, right, ..] => {
                 let (gap1, gap2) = self.three_group_gaps(left, center, right, term_width);
                 self.push_slice_spans(left, &mut spans);
-                spans.push(Span::raw(" ".repeat(gap1)));
+                push_spaces(&mut spans, gap1);
                 self.push_slice_spans(center, &mut spans);
-                spans.push(Span::raw(" ".repeat(gap2)));
+                push_spaces(&mut spans, gap2);
                 self.push_slice_spans(right, &mut spans);
             }
         }
@@ -336,5 +336,14 @@ impl Renderer<'_> {
                 }
             }
         }
+    }
+}
+
+fn push_spaces(spans: &mut Vec<Span<'static>>, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        spans.push(Span::raw(&SPACES[..chunk]));
+        count -= chunk;
     }
 }

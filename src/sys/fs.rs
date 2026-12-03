@@ -155,10 +155,18 @@ pub(crate) fn read_bounded_file_to_string(path: &Path, max_bytes: u64) -> io::Re
 pub(crate) fn modified_timestamp(meta: &fs::Metadata) -> (i64, u32) {
     match meta.modified() {
         Ok(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Ok(d) => (
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                d.subsec_nanos(),
+            ),
             Err(e) => {
                 let d = e.duration();
-                (-(d.as_secs() as i64), d.subsec_nanos())
+                let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+                if d.subsec_nanos() == 0 {
+                    (-secs, 0)
+                } else {
+                    (-secs.saturating_add(1), 1_000_000_000 - d.subsec_nanos())
+                }
             }
         },
         Err(_) => (0, 0),
@@ -232,7 +240,7 @@ pub(crate) fn atomic_write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn atomic_write_cache_preserving_mode(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let permissions = match safe_regular_metadata(path) {
         Ok(meta) => Some(meta.permissions()),
-        Err(BoundedReadError::Missing) => None,
+        Err(BoundedReadError::Missing | BoundedReadError::Oversized(_)) => None,
         Err(BoundedReadError::Symlink | BoundedReadError::NotAFile) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -243,7 +251,6 @@ pub(crate) fn atomic_write_cache_preserving_mode(path: &Path, bytes: &[u8]) -> i
             ));
         }
         Err(BoundedReadError::Io(err)) => return Err(err),
-        Err(BoundedReadError::Oversized(_)) => None,
     };
     atomic_write_impl(path, bytes, permissions, false)
 }

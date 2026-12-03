@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Property-based (`proptest`) invariant tests for `agy-statusline`.
 
 mod common;

@@ -449,7 +449,8 @@ pub(crate) fn parsed_reset_time_unix(bucket: &QuotaBucket) -> Option<i64> {
 /// Returns `true` when `bucket` carries a positive `reset_time` that has already elapsed
 /// (`0 < reset_unix <= now_unix_secs`).
 pub(crate) fn is_bucket_reset_expired(bucket: &QuotaBucket, now_unix_secs: u64) -> bool {
-    parsed_reset_time_unix(bucket).is_some_and(|r| r <= now_unix_secs as i64)
+    let now = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
+    parsed_reset_time_unix(bucket).is_some_and(|r| r <= now)
 }
 
 fn normalize_bucket_reset_time(bucket: &mut QuotaBucket) {
@@ -477,7 +478,8 @@ pub(crate) fn effective_bucket_fraction(
         return Some((frac.clamp(0.0, 1.0), reset_unix));
     }
     if bucket.remaining_amount.is_none() {
-        let has_future_reset = reset_unix.is_some_and(|r| r > now_unix_secs as i64);
+        let now = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
+        let has_future_reset = reset_unix.is_some_and(|r| r > now);
         if has_future_reset {
             return Some((0.0, reset_unix));
         }
@@ -489,10 +491,11 @@ fn resolve_bucket_reset_unix(bucket: &QuotaBucket, now_unix_secs: u64) -> Option
     if let Some(ts) = parsed_reset_time_unix(bucket) {
         return Some(ts);
     }
+    let now = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
     bucket
         .reset_in_seconds
         .filter(|&s| s > 0)
-        .and_then(|s| (now_unix_secs as i64).checked_add(s))
+        .and_then(|s| now.checked_add(s))
 }
 
 /// Diagnostic inspection result for `quota_snapshot.json` on disk.
@@ -537,23 +540,33 @@ pub fn inspect_quota_snapshot_file(cache_dir: &Path) -> SnapshotFileState {
 /// Loads `quota_snapshot.json` from `cache_dir`, returning `Ok(None)` if absent and rejecting
 /// symlinks, non-regular files, and files exceeding `64 KiB`.
 pub fn load_quota_snapshot(cache_dir: &Path) -> io::Result<Option<QuotaSnapshot>> {
-    match inspect_quota_snapshot_file(cache_dir) {
-        SnapshotFileState::Missing => Ok(None),
-        SnapshotFileState::Loaded(snap) => Ok(Some(snap)),
-        SnapshotFileState::Symlink => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to read symlinked quota_snapshot.json",
-        )),
-        SnapshotFileState::NotAFile => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "quota_snapshot.json is not a regular file",
-        )),
-        SnapshotFileState::Oversized(size) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("quota_snapshot.json exceeds {MAX_QUOTA_SNAPSHOT_BYTES} bytes ({size})"),
-        )),
-        SnapshotFileState::Invalid(msg) => Err(io::Error::new(io::ErrorKind::InvalidData, msg)),
-    }
+    let path = quota_snapshot_path(cache_dir);
+    let (bytes, _) = match read_bounded_regular_file(&path, MAX_QUOTA_SNAPSHOT_BYTES) {
+        Ok(read) => read,
+        Err(BoundedReadError::Missing) => return Ok(None),
+        Err(BoundedReadError::Symlink) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to read symlinked quota_snapshot.json",
+            ));
+        }
+        Err(BoundedReadError::NotAFile) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "quota_snapshot.json is not a regular file",
+            ));
+        }
+        Err(BoundedReadError::Oversized(size)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("quota_snapshot.json exceeds {MAX_QUOTA_SNAPSHOT_BYTES} bytes ({size})"),
+            ));
+        }
+        Err(BoundedReadError::Io(e)) => return Err(e),
+    };
+    serde_json::from_slice::<QuotaSnapshot>(&bytes)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Atomically persists `snapshot` to `<cache_dir>/quota_snapshot.json` via
@@ -567,13 +580,13 @@ pub fn save_quota_snapshot(cache_dir: &Path, snapshot: &QuotaSnapshot) -> io::Re
         ));
     }
 
-    let mut bytes = serde_json::to_vec(snapshot)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut bytes =
+        serde_json::to_vec(snapshot).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if bytes.len() as u64 > MAX_QUOTA_SNAPSHOT_BYTES {
         let mut trimmed = snapshot.clone();
         trimmed.history.clear();
         bytes = serde_json::to_vec(&trimmed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if bytes.len() as u64 > MAX_QUOTA_SNAPSHOT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

@@ -37,16 +37,17 @@ pub(crate) fn civil_date_from_unix_day(day_idx: i64) -> Date {
     day_idx
         .checked_mul(SECS_PER_DAY)
         .and_then(|secs| Timestamp::from_second(secs).ok())
-        .map(|ts| Offset::UTC.to_datetime(ts).date())
-        .unwrap_or_else(|| civil::date(1970, 1, 1))
+        .map_or_else(
+            || civil::date(1970, 1, 1),
+            |ts| Offset::UTC.to_datetime(ts).date(),
+        )
 }
 
 /// Converts a proleptic Gregorian [`jiff::civil::Date`] into days since `1970-01-01`.
 pub(crate) fn unix_day_from_civil_date(date: Date) -> i64 {
     Offset::UTC
         .to_timestamp(date.at(0, 0, 0, 0))
-        .map(|ts| ts.as_second().div_euclid(SECS_PER_DAY))
-        .unwrap_or(0)
+        .map_or(0, |ts| ts.as_second().div_euclid(SECS_PER_DAY))
 }
 
 /// Timezone specification used to map UTC timestamps to local calendar days and datetimes.
@@ -86,9 +87,8 @@ impl TimeZoneSpec {
 
     /// Formats the timezone offset at `unix_secs` as `UTC`, `UTC+HH:MM`, or `UTC-HH:MM`.
     pub(crate) fn format_offset_at(&self, unix_secs: i64) -> String {
-        let secs = Timestamp::from_second(unix_secs)
-            .map(|ts| self.inner.to_offset(ts).seconds())
-            .unwrap_or(0);
+        let secs =
+            Timestamp::from_second(unix_secs).map_or(0, |ts| self.inner.to_offset(ts).seconds());
         if secs == 0 {
             return "UTC".to_string();
         }
@@ -104,16 +104,23 @@ impl TimeZoneSpec {
 
     /// Maps a UTC Unix timestamp (seconds) into a local day index since `1970-01-01`.
     pub(crate) fn local_day(&self, unix_secs: i64) -> i64 {
-        let date = Timestamp::from_second(unix_secs)
-            .map(|ts| self.inner.to_datetime(ts).date())
-            .unwrap_or_else(|_| civil_date_from_unix_day(unix_secs.div_euclid(SECS_PER_DAY)));
+        let date = Timestamp::from_second(unix_secs).map_or_else(
+            |_| civil_date_from_unix_day(unix_secs.div_euclid(SECS_PER_DAY)),
+            |ts| self.inner.to_datetime(ts).date(),
+        );
         unix_day_from_civil_date(date)
     }
 
     /// Formats a UTC Unix timestamp (seconds) as a local `YYYY-MM-DD HH:MM:SS` timestamp.
     pub(crate) fn local_datetime_string(&self, unix_secs: i64) -> String {
-        Timestamp::from_second(unix_secs)
-            .map(|ts| {
+        Timestamp::from_second(unix_secs).map_or_else(
+            |_| {
+                format!(
+                    "{} 00:00:00",
+                    format_day(unix_secs.div_euclid(SECS_PER_DAY))
+                )
+            },
+            |ts| {
                 let dt = self.inner.to_datetime(ts);
                 format!(
                     "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -124,13 +131,8 @@ impl TimeZoneSpec {
                     dt.minute(),
                     dt.second()
                 )
-            })
-            .unwrap_or_else(|_| {
-                format!(
-                    "{} 00:00:00",
-                    format_day(unix_secs.div_euclid(SECS_PER_DAY))
-                )
-            })
+            },
+        )
     }
 }
 

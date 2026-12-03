@@ -20,8 +20,8 @@ pub fn run_apply_command<R: BufRead, W: Write>(
     if !assume_yes {
         let mut preview_map = Map::new();
         set_statusline_fields(&mut preview_map, command_path, stack_with_default);
-        let preview = serde_json::to_string_pretty(&Value::Object(preview_map))
-            .map_err(|e| io::Error::other(format!("failed to format preview: {e}")))?;
+        let preview =
+            serde_json::to_string_pretty(&Value::Object(preview_map)).map_err(io::Error::other)?;
         writeln!(out, "Target: {}", settings_path.display())?;
         writeln!(out, "\"statusLine\": {preview}")?;
         write!(out, "Apply this configuration? [y/N] ")?;

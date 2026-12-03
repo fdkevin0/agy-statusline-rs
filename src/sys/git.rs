@@ -166,10 +166,10 @@ fn read_head_branch(gitdir: &Path) -> Option<String> {
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
 }
@@ -183,10 +183,9 @@ fn index_mtime_nanos(gitdir: &Path) -> u128 {
 }
 
 fn is_diff_cache_filename(name: &str) -> bool {
-    name.len() == 25
-        && name.starts_with("diff_")
-        && name.ends_with(".txt")
-        && name[5..21].bytes().all(|b| b.is_ascii_hexdigit())
+    name.strip_prefix("diff_")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Opportunistically removes stale or excess `diff_*.txt` cache files and aged `.tmp*`

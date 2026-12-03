@@ -107,8 +107,11 @@ pub fn is_pid_alive(pid: u32) -> bool {
 }
 
 fn is_hub_discovery_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("hub_") && lower.ends_with(".json")
+    name.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hub_"))
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
 fn is_safe_header_token(token: &str) -> bool {
@@ -228,12 +231,8 @@ struct ResponseHeaders {
 }
 
 fn parse_response_headers(raw_headers: &[u8]) -> io::Result<ResponseHeaders> {
-    let header_str = std::str::from_utf8(raw_headers).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "non-UTF-8 HTTP response headers",
-        )
-    })?;
+    let header_str = std::str::from_utf8(raw_headers)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut lines = header_str.split("\r\n");
     let status_line = lines
         .next()
@@ -253,8 +252,11 @@ fn parse_response_headers(raw_headers: &[u8]) -> io::Result<ResponseHeaders> {
         let name_lower = name.trim().to_ascii_lowercase();
         let val = value.trim();
         if name_lower == "content-length" {
-            let parsed = val.parse::<usize>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+            let parsed = val.parse::<usize>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Content-Length header '{val}': {e}"),
+                )
             })?;
             if let Some(prev) = content_length {
                 if prev != parsed {
@@ -313,8 +315,8 @@ fn read_crlf_line_bounded<R: BufRead>(reader: &mut R, max_len: usize) -> io::Res
         buf.extend_from_slice(available);
         reader.consume(avail_len);
     }
-    let line = std::str::from_utf8(&buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk size line"))?;
+    let line =
+        std::str::from_utf8(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -324,10 +326,10 @@ fn read_chunked_body<R: Read>(reader: R, max_bytes: usize) -> io::Result<Vec<u8>
     loop {
         let size_line = read_crlf_line_bounded(&mut buffered, MAX_CHUNK_LINE_BYTES)?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| {
+        let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("invalid hex chunk size: {hex_part}"),
+                format!("invalid hex chunk size '{hex_part}': {e}"),
             )
         })?;
         if chunk_size == 0 {
@@ -627,7 +629,7 @@ fn classify_rpc_bucket_window(bucket: &Value, now_unix_secs: u64) -> String {
         .get("resetTime")
         .and_then(Value::as_str)
         .and_then(parse_rfc3339_unix_secs)
-        .map(|r| r - (now_unix_secs as i64))
+        .map(|r| r - i64::try_from(now_unix_secs).unwrap_or(i64::MAX))
         .or_else(|| bucket.get("resetInSeconds").and_then(parse_i64_flexible));
     if diff.is_some_and(|d| d > 0 && d <= SIX_HOURS_SECS) {
         "5h".to_string()
@@ -678,7 +680,7 @@ fn normalize_rpc_quota_bucket(raw: &Value, now_unix_secs: u64) -> Option<QuotaBu
             let has_future_reset = reset_time
                 .as_deref()
                 .and_then(parse_rfc3339_unix_secs)
-                .is_some_and(|r| r > now_unix_secs as i64)
+                .is_some_and(|r| r > i64::try_from(now_unix_secs).unwrap_or(i64::MAX))
                 || reset_in_seconds.is_some_and(|s| s > 0);
             has_future_reset.then_some(0.0)
         }
@@ -757,25 +759,21 @@ fn extract_tier_and_account(
     let raw_tier_id = user_tier
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let raw_tier_name = user_tier
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let raw_tier_desc = user_tier
         .and_then(|t| t.get("description"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let raw_plan_name = user_status
         .get("planStatus")
         .and_then(|ps| ps.get("planInfo"))
         .and_then(|pi| pi.get("planName"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
 
     let tier_id_lower = raw_tier_id.to_ascii_lowercase();
     let tier_text = format!("{raw_tier_id} {raw_tier_name} {raw_tier_desc}").to_ascii_lowercase();
@@ -860,7 +858,9 @@ fn insert_pool_bucket(
                     .as_deref()
                     .and_then(parse_rfc3339_unix_secs)
                     .unwrap_or(i64::MAX);
-                if next_reset < prev_reset && next_reset > now_unix_secs as i64 {
+                if next_reset < prev_reset
+                    && next_reset > i64::try_from(now_unix_secs).unwrap_or(i64::MAX)
+                {
                     let moved = existing.clone();
                     quota.insert(key, bucket);
                     quota.insert(weekly_key, moved);
@@ -916,7 +916,7 @@ fn infer_window_from_reset(bucket: &QuotaBucket, now_unix_secs: u64) -> &'static
         .reset_time
         .as_deref()
         .and_then(parse_rfc3339_unix_secs)
-        .map(|r| r - (now_unix_secs as i64))
+        .map(|r| r - i64::try_from(now_unix_secs).unwrap_or(i64::MAX))
         .or(bucket.reset_in_seconds);
     if diff.is_some_and(|d| d > SIX_HOURS_SECS) {
         "weekly"
@@ -1045,9 +1045,8 @@ pub fn parse_hub_quota_responses(
     let user_status = user_status_resp
         .map(unwrap_rpc_response)
         .and_then(|v| v.get("userStatus").or(Some(v)));
-    let (email, plan_tier, ultra_tier_label, ai_credits) = user_status
-        .map(extract_tier_and_account)
-        .unwrap_or((None, None, None, None));
+    let (email, plan_tier, ultra_tier_label, ai_credits) =
+        user_status.map_or((None, None, None, None), extract_tier_and_account);
 
     // Fallback inference from `clientModelConfigs.quotaInfo` for Pro Argon/Carbon pools
     // or when `RetrieveUserQuotaSummary` returned no buckets for a family.
@@ -1114,19 +1113,18 @@ pub fn fetch_or_load_quota_snapshot(
     force_refresh: bool,
 ) -> Option<HubQuotaResult> {
     let cached = cache_dir.and_then(|dir| load_quota_snapshot(dir).ok().flatten());
-    if !force_refresh {
-        if let Some(ref snap) = cached {
-            if snap.source == QuotaSource::HubRpc
+    if !force_refresh
+        && cached.as_ref().is_some_and(|snap| {
+            snap.source == QuotaSource::HubRpc
                 && now_unix_secs.saturating_sub(snap.updated_at) < HUB_RPC_FRESH_TTL_SECS
-            {
-                return Some(HubQuotaResult {
-                    snapshot: snap.clone(),
-                    from_cache: true,
-                    live_probe_attempted: false,
-                    probe_error: None,
-                });
-            }
-        }
+        })
+    {
+        return cached.map(|snapshot| HubQuotaResult {
+            snapshot,
+            from_cache: true,
+            live_probe_attempted: false,
+            probe_error: None,
+        });
     }
 
     let endpoints = discover_hub_endpoints(daemon_dirs);
@@ -1482,7 +1480,7 @@ mod tests {
         symlink(&external, daemon.join("hub_sym.json")).unwrap();
 
         let eps = discover_hub_endpoints_with(std::slice::from_ref(&daemon), |_| true);
-        assert!(eps.is_empty());
+        assert_eq!(eps, Vec::new());
 
         let sym_dir = dir.path().join("sym_daemon");
         fs::write(
@@ -1492,7 +1490,7 @@ mod tests {
         .unwrap();
         symlink(&daemon, &sym_dir).unwrap();
         let sym_eps = discover_hub_endpoints_with(&[sym_dir], |_| true);
-        assert!(sym_eps.is_empty());
+        assert_eq!(sym_eps, Vec::new());
     }
 
     #[test]

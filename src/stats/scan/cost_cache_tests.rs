@@ -11,7 +11,7 @@ use crate::stats::scan::tests::test_pricing_catalog;
 use crate::stats::test_helpers::build_gen_blob;
 use crate::sys::time::TimeZoneSpec;
 
-fn seed_cost_db(cli_dir: &Path, uuid: &str, idx: i64, blob: Vec<u8>) {
+fn seed_cost_db(cli_dir: &Path, uuid: &str, idx: i64, blob: impl AsRef<[u8]>) {
     let db_path = cli_dir.join("conversations").join(format!("{uuid}.db"));
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     let conn = Connection::open(&db_path).unwrap();
@@ -22,14 +22,14 @@ fn seed_cost_db(cli_dir: &Path, uuid: &str, idx: i64, blob: Vec<u8>) {
     .unwrap();
     conn.execute(
         "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
-        rusqlite::params![idx, blob],
+        rusqlite::params![idx, blob.as_ref()],
     )
     .unwrap();
 }
 
-fn lookup_hit_cost(lookup: CostCacheLookup) -> Option<ConversationCost> {
+fn lookup_hit_cost(lookup: &CostCacheLookup) -> Option<ConversationCost> {
     match lookup {
-        CostCacheLookup::Hit(cost) => cost,
+        CostCacheLookup::Hit(cost) => *cost,
         CostCacheLookup::Miss(_) => None,
     }
 }
@@ -424,25 +424,25 @@ fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan(
         &cli_dir,
         d2,
         1,
-        build_gen_blob(None, 10, "m-d2", "", 100, 0, 50, 0, 1, 100, Some(0.111111)),
+        build_gen_blob(None, 10, "m-d2", "", 100, 0, 50, 0, 1, 100, Some(0.111_111)),
     );
     seed_cost_db(
         &cli_dir,
         d3,
         1,
-        build_gen_blob(None, 10, "m-d3", "", 100, 0, 50, 0, 1, 100, Some(0.222222)),
+        build_gen_blob(None, 10, "m-d3", "", 100, 0, 50, 0, 1, 100, Some(0.222_222)),
     );
     seed_cost_db(
         &cli_dir,
         d4,
         1,
-        build_gen_blob(None, 10, "m-d4", "", 100, 0, 50, 0, 1, 100, Some(0.333333)),
+        build_gen_blob(None, 10, "m-d4", "", 100, 0, 50, 0, 1, 100, Some(0.333_333)),
     );
     seed_cost_db(
         &cli_dir,
         d5,
         1,
-        build_gen_blob(None, 10, "m-d5", "", 100, 0, 50, 0, 1, 100, Some(0.444444)),
+        build_gen_blob(None, 10, "m-d5", "", 100, 0, 50, 0, 1, 100, Some(0.444_444)),
     );
 
     let summaries_path = cli_dir.join("conversation_summaries.db");
@@ -571,7 +571,7 @@ fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan(
     set_file_mtime(&summaries_path, now + 100);
     let lookup_after_sum_churn =
         lookup_cached_conversation_cost(&cache_dir, &cli_dir, parent, pricing_fp, now + 100, 5);
-    assert_eq!(lookup_hit_cost(lookup_after_sum_churn), Some(converged));
+    assert_eq!(lookup_hit_cost(&lookup_after_sum_churn), Some(converged));
 
     // Mutating 1 descendant DB in WAL mode (without changing conversations/ dir mtime)
     // re-opens ONLY that 1 DB (0 opens on parent, summaries, and other 4 descendants).
@@ -676,7 +676,7 @@ fn uppercase_symlinked_db_or_wal_never_falls_back_to_lowercase_in_cost_cache() {
     let upper_db = conv_dir.join(format!("{upper}.db"));
     symlink(dir.path().join("nonexistent.db"), &upper_db).unwrap();
     assert_eq!(
-        lookup_hit_cost(lookup_cached_conversation_cost(
+        lookup_hit_cost(&lookup_cached_conversation_cost(
             &cache_dir, &cli_dir, upper, pricing_fp, 1_001, 0,
         )),
         None
@@ -697,7 +697,7 @@ fn uppercase_symlinked_db_or_wal_never_falls_back_to_lowercase_in_cost_cache() {
     let upper_wal = conv_dir.join(format!("{upper}.db-wal"));
     symlink(dir.path().join("evil-wal"), &upper_wal).unwrap();
     assert_eq!(
-        lookup_hit_cost(lookup_cached_conversation_cost(
+        lookup_hit_cost(&lookup_cached_conversation_cost(
             &cache_dir, &cli_dir, upper, pricing_fp, 1_002, 0,
         )),
         None
@@ -897,7 +897,7 @@ fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_
     // If the DB is deleted next, lookup must miss (never serve phantom turns via Absent match).
     fs::remove_file(cli_dir.join("conversations").join(format!("{parent}.db"))).unwrap();
     assert_eq!(
-        lookup_hit_cost(lookup_cached_conversation_cost(
+        lookup_hit_cost(&lookup_cached_conversation_cost(
             &cache_dir, &cli_dir, parent, pricing_fp, 1_001, 0,
         )),
         None

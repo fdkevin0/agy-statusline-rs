@@ -302,7 +302,10 @@ impl StatsDataset {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test constructor mirrors StatsDataset fields"
+    )]
     pub(in crate::stats) fn for_tests(
         today_day_idx: i64,
         today_local: impl Into<String>,
@@ -600,38 +603,35 @@ fn finish_day_row(
 ) -> DailyRow {
     let wd = weekday_name(day_idx);
     let date = format_day(day_idx);
-    match acc {
-        Some(mut acc) => {
-            acc.summary.priced_usd = round_usd_6(acc.summary.priced_usd);
-            let val = metric.extract(&acc.summary);
-            if val.is_positive()
-                && peak_day
-                    .as_ref()
-                    .is_none_or(|(_, _, prev)| val.magnitude() > prev.magnitude())
-            {
-                *peak_day = Some((date.clone(), wd, val));
-            }
-            DailyRow {
-                day_idx,
-                date,
-                weekday: wd,
-                summary: acc.summary,
-                metric_value: val,
-                median_tok_per_sec: compute_median(&acc.speeds),
-                median_ttft_secs: compute_median(&acc.ttfts),
-            }
+    if let Some(mut acc) = acc {
+        acc.summary.priced_usd = round_usd_6(acc.summary.priced_usd);
+        let val = metric.extract(&acc.summary);
+        if val.is_positive()
+            && peak_day
+                .as_ref()
+                .is_none_or(|(_, _, prev)| val.magnitude() > prev.magnitude())
+        {
+            *peak_day = Some((date.clone(), wd, val));
         }
-        None => {
-            let zero = PeriodSummary::default();
-            DailyRow {
-                day_idx,
-                date,
-                weekday: wd,
-                metric_value: metric.extract(&zero),
-                summary: zero,
-                median_tok_per_sec: None,
-                median_ttft_secs: None,
-            }
+        DailyRow {
+            day_idx,
+            date,
+            weekday: wd,
+            summary: acc.summary,
+            metric_value: val,
+            median_tok_per_sec: compute_median(&acc.speeds),
+            median_ttft_secs: compute_median(&acc.ttfts),
+        }
+    } else {
+        let zero = PeriodSummary::default();
+        DailyRow {
+            day_idx,
+            date,
+            weekday: wd,
+            metric_value: metric.extract(&zero),
+            summary: zero,
+            median_tok_per_sec: None,
+            median_ttft_secs: None,
         }
     }
 }
@@ -693,7 +693,7 @@ impl StatsDataset {
         pricing: &PricingCatalog,
         scan_cache_path: Option<&Path>,
     ) -> Self {
-        let now_i64 = now_unix_secs as i64;
+        let now_i64 = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
         let today_day_idx = tz.local_day(now_i64);
         let today_local = format_day(today_day_idx);
         let timezone = tz.format_offset_at(now_i64);
@@ -933,18 +933,22 @@ impl StatsDataset {
         let active_days = day_map.len();
         let span_days = match query.range {
             RangePreset::Days(n) => n as usize,
-            RangePreset::All => day_map
-                .keys()
-                .next()
-                .map(|&first| (self.today_day_idx - first + 1).max(1) as usize)
-                .unwrap_or(0),
+            RangePreset::All => day_map.keys().next().map_or(0, |&first| {
+                usize::try_from(
+                    self.today_day_idx
+                        .saturating_sub(first)
+                        .saturating_add(1)
+                        .max(1),
+                )
+                .unwrap_or(usize::MAX)
+            }),
         };
 
         let mut peak_day: Option<(String, &'static str, MetricValue)> = None;
         let mut daily_rows: Vec<DailyRow> = if query.fill_empty_days {
             cutoff
                 .or_else(|| day_map.keys().next().copied())
-                .map(|raw_start| {
+                .map_or_default(|raw_start| {
                     let end = self.today_day_idx.max(
                         day_map
                             .keys()
@@ -957,7 +961,6 @@ impl StatsDataset {
                         .map(|d| finish_day_row(d, day_map.remove(&d), query.metric, &mut peak_day))
                         .collect()
                 })
-                .unwrap_or_default()
         } else {
             day_map
                 .into_iter()

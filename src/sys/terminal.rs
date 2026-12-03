@@ -47,11 +47,13 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
-        if let Some(prev) = self.prev_hook.take() {
-            let _ = std::panic::take_hook();
-            match Arc::try_unwrap(prev) {
-                Ok(original) => std::panic::set_hook(original),
-                Err(shared) => std::panic::set_hook(Box::new(move |info| shared(info))),
+        if !std::thread::panicking() {
+            if let Some(prev) = self.prev_hook.take() {
+                let _ = std::panic::take_hook();
+                match Arc::try_unwrap(prev) {
+                    Ok(original) => std::panic::set_hook(original),
+                    Err(shared) => std::panic::set_hook(Box::new(move |info| shared(info))),
+                }
             }
         }
     }
