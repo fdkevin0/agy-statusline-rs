@@ -6,13 +6,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{
-    db_file_fingerprint, deduplicate_parent_priority_turns, discover_sqlite_db_targets,
-    extract_sqlite_db_data, merge_raw_turn, table_columns, valid_decode_speed, valid_ttft_secs,
-    DbFileFingerprint, RawTurn, TurnPricer,
+    bfs_descendant_ids, db_file_fingerprint, deduplicate_parent_priority_turns,
+    discover_sqlite_db_targets, extract_sqlite_db_data, merge_raw_turn, table_columns,
+    valid_decode_speed, valid_ttft_secs, DbFileFingerprint, RawTurn, TurnPricer,
 };
 use crate::agy::db::{
-    compute_median, is_safe_sqlite_file, is_sqlite_db_ready_for_read, is_valid_uuid,
-    open_readonly_db, resolve_conversation_db_path, safe_sqlite_metadata,
+    compute_median, is_safe_sqlite_file, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
+    resolve_conversation_db_path, safe_sqlite_metadata,
 };
 use crate::stats::metric::{cache_hit_pct, StatsMetric};
 use crate::stats::pricing::{round_usd_6, PricingCatalog};
@@ -431,37 +431,14 @@ fn descendant_ids_from_summaries(
     summaries: &HashMap<String, IndexedSummaryRow>,
     root_id: &str,
 ) -> Vec<String> {
-    let root_lower = root_id.to_ascii_lowercase();
-    let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (id, row) in summaries {
-        if let Some(parent) = row.parent_conversation_id.as_deref() {
-            children_by_parent
-                .entry(parent)
-                .or_default()
-                .push(id.as_str());
-        }
-    }
-    let mut seen: HashSet<&str> = HashSet::from([root_lower.as_str()]);
-    let mut frontier: Vec<(&str, usize)> = vec![(root_lower.as_str(), 0)];
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while idx < frontier.len() {
-        let (cur, depth) = frontier[idx];
-        idx += 1;
-        if depth >= 8 {
-            continue;
-        }
-        if let Some(children) = children_by_parent.get(cur) {
-            for &child in children {
-                if seen.insert(child) {
-                    out.push(child.to_string());
-                    frontier.push((child, depth + 1));
-                }
-            }
-        }
-    }
-    out.sort();
-    out
+    bfs_descendant_ids(
+        summaries.iter().filter_map(|(id, row)| {
+            row.parent_conversation_id
+                .as_deref()
+                .map(|parent| (id.as_str(), parent))
+        }),
+        root_id,
+    )
 }
 
 struct ConversationTurnSlot {
@@ -491,29 +468,23 @@ fn load_conversation_turn_slots(
     let mut db_files: u64 = 1;
     let mut diagnostics = ConversationDiagnostics::default();
 
-    if is_sqlite_db_ready_for_read(&target.db_path) {
-        let parent_conn = open_readonly_db(&target.db_path).map_err(|err| {
-            io::Error::other(format!(
-                "failed to open conversation '{}': {err}",
-                target.conversation_id
-            ))
-        })?;
-        if let Some(data) = extract_sqlite_db_data(
-            &parent_conn,
+    if let Some((data, _)) = read_db_with_seqlock(&target.db_path, |parent_conn| {
+        extract_sqlite_db_data(
+            parent_conn,
             target.db_mtime_secs,
             Some(&target.conversation_id),
-        ) {
-            diagnostics.main.merge(&data.diagnostics);
-            diagnostics.total.merge(&data.diagnostics);
-            for turn in data.turns {
-                let order = tagged_turns.len();
-                tagged_turns.push(ConversationTurnSlot {
-                    conversation_id: target.conversation_id.clone(),
-                    is_subagent: false,
-                    order,
-                    turn,
-                });
-            }
+        )
+    }) {
+        diagnostics.main.merge(&data.diagnostics);
+        diagnostics.total.merge(&data.diagnostics);
+        for turn in data.turns {
+            let order = tagged_turns.len();
+            tagged_turns.push(ConversationTurnSlot {
+                conversation_id: target.conversation_id.clone(),
+                is_subagent: false,
+                order,
+                turn,
+            });
         }
     }
 
@@ -525,24 +496,24 @@ fn load_conversation_turn_slots(
         let desc_mtime = safe_sqlite_metadata(&desc_path)
             .map(|m| modified_timestamp(&m).0)
             .filter(|&secs| secs > 0);
-        let Ok(desc_conn) = open_readonly_db(&desc_path) else {
+        let lower_desc_id = desc_id.to_ascii_lowercase();
+        let Some((data, _)) = read_db_with_seqlock(&desc_path, |desc_conn| {
+            extract_sqlite_db_data(desc_conn, desc_mtime, Some(&lower_desc_id))
+        }) else {
             continue;
         };
-        let lower_desc_id = desc_id.to_ascii_lowercase();
         db_files += 1;
         active_subagent_ids.push(lower_desc_id.clone());
-        if let Some(data) = extract_sqlite_db_data(&desc_conn, desc_mtime, Some(&lower_desc_id)) {
-            diagnostics.subagents.merge(&data.diagnostics);
-            diagnostics.total.merge(&data.diagnostics);
-            for turn in data.turns {
-                let order = tagged_turns.len();
-                tagged_turns.push(ConversationTurnSlot {
-                    conversation_id: lower_desc_id.clone(),
-                    is_subagent: true,
-                    order,
-                    turn,
-                });
-            }
+        diagnostics.subagents.merge(&data.diagnostics);
+        diagnostics.total.merge(&data.diagnostics);
+        for turn in data.turns {
+            let order = tagged_turns.len();
+            tagged_turns.push(ConversationTurnSlot {
+                conversation_id: lower_desc_id.clone(),
+                is_subagent: true,
+                order,
+                turn,
+            });
         }
     }
 

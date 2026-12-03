@@ -6,6 +6,7 @@ pub(crate) mod metrics;
 pub mod render;
 pub(crate) mod theme;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -13,8 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::agy::db::{
-    open_readonly_db, query_session_metadata_in, query_session_snapshot_from_conn,
-    resolve_conversation_db_path, ActiveOrchestratorTurn, OrchestratorPhase, SessionMetadata,
+    query_session_snapshot_in, ActiveOrchestratorTurn, OrchestratorPhase, SessionMetadata,
     SpeedReader,
 };
 use crate::agy::model::{
@@ -22,20 +22,22 @@ use crate::agy::model::{
     split_sanitized_model_and_effort,
 };
 use crate::agy::quota::{
-    load_quota_snapshot, save_quota_snapshot, BucketHistory, QuotaSnapshot, QuotaSource,
+    load_quota_snapshot, parsed_reset_time_unix, save_quota_snapshot, BucketHistory, QuotaSnapshot,
+    QuotaSource,
 };
 use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings};
 use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
-    estimate_conversation_cost_usd_with_parent_conn, is_pricing_fingerprint_fresh,
+    estimate_conversation_cost_usd_with_pre_scanned_parent, is_pricing_fingerprint_fresh,
     lookup_cached_conversation_cost, maybe_spawn_pricing_sync_if_stale, pricing_cache_fingerprint,
-    PricingCatalog, SyncMode,
+    read_parent_session_snapshot_and_turns, CostCacheLookup, PricingCatalog, ScanBudget, SyncMode,
 };
 use crate::statusline::git::{GitInfo, GitProbe};
 use crate::statusline::metrics::resolve_credit_views;
 use crate::statusline::render::{write_statusline_with, RenderExtras};
-use crate::sys::fmt::{ascii_values_conflict, sanitize_inline_text, trimmed_non_empty};
-use crate::sys::time::parse_rfc3339_unix_secs;
+use crate::sys::fmt::{
+    ascii_values_conflict, sanitize_inline_text, tokenize_alnum_lower, trimmed_non_empty,
+};
 
 /// Maximum age (6 hours) for falling back to cached `quota_snapshot.json` on empty statusline ticks.
 pub(crate) const MAX_QUOTA_FALLBACK_AGE_SECS: u64 = 6 * 3_600;
@@ -457,12 +459,14 @@ pub struct StatuslineRuntime<'a> {
     pub session: SessionSource<'a>,
     /// Git branch/worktree/diff probe.
     pub git_probe: &'a dyn GitProbe,
-    /// Optional statusline cache directory (`models_dev_pricing.json`, `conv_cost_cache.json`).
+    /// Optional statusline cache directory (`models_dev_pricing.json`, `cost_<uuid>.pb`).
     pub cache_dir: Option<&'a Path>,
     /// Pricing source for fallback cost estimation when `cost.total_usd` is absent.
     pub pricing: PricingSource<'a>,
     /// Current Unix epoch timestamp in seconds.
     pub now_unix_secs: u64,
+    /// Execution budget for incremental SQLite conversation cost scanning.
+    pub cost_scan_budget: ScanBudget,
 }
 
 impl<'a> StatuslineRuntime<'a> {
@@ -474,6 +478,7 @@ impl<'a> StatuslineRuntime<'a> {
             cache_dir: None,
             pricing: PricingSource::Disabled,
             now_unix_secs: 0,
+            cost_scan_budget: ScanBudget::Unlimited,
         }
     }
 }
@@ -656,11 +661,7 @@ fn filter_fresh_fallback_quota(
         if bucket.disabled == Some(true) {
             continue;
         }
-        if let Some(reset_unix) = bucket
-            .reset_time
-            .as_deref()
-            .and_then(parse_rfc3339_unix_secs)
-        {
+        if let Some(reset_unix) = parsed_reset_time_unix(bucket) {
             if reset_unix <= now_unix_secs as i64 {
                 continue;
             }
@@ -701,7 +702,10 @@ fn should_enrich_plan_with_ultra(payload_tier: Option<&str>, snap: &QuotaSnapsho
     }
     match payload_tier {
         None => true,
-        Some(t) => t.eq_ignore_ascii_case("pro") || t.eq_ignore_ascii_case("ultra"),
+        Some(t) => {
+            let tokens = tokenize_alnum_lower(t);
+            tokens.iter().any(|tok| tok == "ultra") || tokens.as_slice() == ["pro"]
+        }
     }
 }
 
@@ -759,23 +763,34 @@ fn record_stdin_quota_observation(
         quota: quota_map.clone(),
         history: BTreeMap::new(),
     };
-    let merged = match prev {
-        Some(mut existing) => {
-            existing.merge_observation(incoming, now_unix_secs);
-            existing
+    let (merged, should_save, retained_fresher) = match prev {
+        Some(existing) => {
+            let mut updated = existing.clone();
+            let retained = updated.merge_observation(incoming, now_unix_secs);
+            let dirty = updated.needs_persist(Some(&existing), now_unix_secs);
+            (updated, dirty, retained)
         }
         None => {
             let mut fresh = incoming;
+            fresh.normalize_and_prune_quota(now_unix_secs);
             fresh.record_bucket_samples(now_unix_secs);
-            fresh
+            (fresh, true, false)
         }
     };
-    let _ = save_quota_snapshot(dir, &merged);
+    if should_save {
+        let _ = save_quota_snapshot(dir, &merged);
+    }
+    let fallback_quota = retained_fresher
+        .then(|| {
+            let filtered = filter_fresh_fallback_quota(&merged, now_unix_secs);
+            (!filtered.is_empty()).then_some(filtered)
+        })
+        .flatten();
     let plan_tier_override = (merged.ultra_tier_label.is_some() || payload_tier.is_none())
         .then(|| merged.display_plan_tier())
         .flatten();
     StatuslineQuotaState {
-        fallback_quota: None,
+        fallback_quota,
         history: (!merged.history.is_empty()).then_some(merged.history),
         plan_tier_override,
         ai_credits_fallback: merged.ai_credits,
@@ -961,54 +976,90 @@ fn resolve_session_state(
         && valid_cost_usd(payload).is_none()
         && !matches!(runtime.pricing, PricingSource::Disabled);
 
-    // Fast path: check bounded LRU conversation cost cache via lstat before parsing pricing JSON
-    // or opening any SQLite DB for cost scanning.
-    let cached_cost = if needs_cost {
+    let payload_total_subagents = payload.subagents.as_ref().map_or(0, Vec::len);
+
+    // Fast path: check sharded conversation cost cache (`cost_<uuid>.pb`) via lstat before
+    // parsing pricing JSON or opening any SQLite DB for cost scanning.
+    let (cost_cache_hit, cached_cost, existing_cost_shard, blocking_pricing_refresh) = if needs_cost
+    {
         match (runtime.pricing, runtime.cache_dir, cli_dir, conv_id) {
             (PricingSource::Effective(mode), Some(cache_dir), Some(cli_dir), Some(cid)) => {
-                let pricing_fp = pricing_cache_fingerprint(Some(cache_dir));
-                let allow_hit = mode != SyncMode::BlockingIfStale
-                    || is_pricing_fingerprint_fresh(pricing_fp, runtime.now_unix_secs);
-                let hit = allow_hit
-                    .then(|| lookup_cached_conversation_cost(cache_dir, cli_dir, cid, pricing_fp))
-                    .flatten();
-                if hit.is_some() && mode == SyncMode::SpawnIfStale {
+                if mode == SyncMode::SpawnIfStale {
                     maybe_spawn_pricing_sync_if_stale(Some(cache_dir), runtime.now_unix_secs);
                 }
-                hit
+                let pricing_fp = pricing_cache_fingerprint(Some(cache_dir));
+                let blocking_refresh = mode == SyncMode::BlockingIfStale
+                    && !is_pricing_fingerprint_fresh(pricing_fp, runtime.now_unix_secs);
+                if !blocking_refresh {
+                    match lookup_cached_conversation_cost(
+                        cache_dir,
+                        cli_dir,
+                        cid,
+                        pricing_fp,
+                        runtime.now_unix_secs,
+                        payload_total_subagents,
+                    ) {
+                        CostCacheLookup::Hit(hit) => (true, hit, None, false),
+                        CostCacheLookup::Miss(miss) => (false, None, miss, false),
+                    }
+                } else {
+                    (false, None, None, true)
+                }
             }
-            _ => None,
+            _ => (false, None, None, false),
         }
     } else {
-        None
+        (false, None, None, false)
     };
 
-    // Reuse a single read-only parent SQLite connection across metadata, uncached SQLite cost,
-    // and active Orchestrator phase tracking for the same local conversation DB.
-    let shared_parent_conn = (wants_live_orch
-        || (needs_meta && needs_cost && cached_cost.is_none()))
-    .then(|| {
-        cli_dir
-            .zip(conv_id)
-            .and_then(|(dir, cid)| resolve_conversation_db_path(dir, cid))
-            .and_then(|db_path| open_readonly_db(&db_path).ok())
-    })
-    .flatten();
+    // Combine parent metadata, active Orchestrator phase, and uncached parent turn extraction into
+    // a single seqlock-verified SQLite pass whenever the parent DB itself needs cost scanning.
+    let needs_parent_cost_scan = needs_cost
+        && !cost_cache_hit
+        && !matches!(runtime.pricing, PricingSource::Disabled)
+        && !existing_cost_shard
+            .as_ref()
+            .is_some_and(|m| m.parent_verified_fresh)
+        && runtime.cost_scan_budget.allows(0);
 
-    let (mut meta, live_turn) = if let Some(conn) = shared_parent_conn.as_ref() {
-        query_session_snapshot_from_conn(conn, needs_meta, wants_live_orch)
-    } else {
-        let meta = if needs_meta {
-            match (runtime.session, conv_id) {
-                (SessionSource::LocalDir(dir), Some(id)) => query_session_metadata_in(dir, id),
-                (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
-                _ => SessionMetadata::default(),
+    let (mut meta, live_turn, pre_scanned_parent) =
+        if (needs_meta || wants_live_orch) && needs_parent_cost_scan {
+            match (cli_dir, conv_id) {
+                (Some(dir), Some(cid)) => {
+                    read_parent_session_snapshot_and_turns(dir, cid, needs_meta, wants_live_orch)
+                }
+                _ => (
+                    SessionMetadata::default(),
+                    ActiveOrchestratorTurn::default(),
+                    None,
+                ),
+            }
+        } else if wants_live_orch {
+            match (cli_dir, conv_id) {
+                (Some(dir), Some(cid)) => {
+                    let (m, lt) = query_session_snapshot_in(dir, cid, needs_meta, wants_live_orch);
+                    (m, lt, None)
+                }
+                _ => (
+                    SessionMetadata::default(),
+                    ActiveOrchestratorTurn::default(),
+                    None,
+                ),
             }
         } else {
-            SessionMetadata::default()
+            let meta = if needs_meta {
+                match (runtime.session, conv_id) {
+                    (SessionSource::LocalDir(dir), Some(id)) => {
+                        query_session_snapshot_in(dir, id, true, false).0
+                    }
+                    (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
+                    _ => SessionMetadata::default(),
+                }
+            } else {
+                SessionMetadata::default()
+            };
+            (meta, ActiveOrchestratorTurn::default(), None)
         };
-        (meta, ActiveOrchestratorTurn::default())
-    };
 
     let orch_settings = wants_orch
         .then(|| cli_dir.and_then(read_orchestrator_settings))
@@ -1019,36 +1070,58 @@ fn resolve_session_state(
 
     let mut unpriced_turns = 0u64;
     if needs_cost {
-        let resolved = cached_cost.or_else(|| {
-            let (dir, cid) = cli_dir.zip(conv_id)?;
-            match runtime.pricing {
-                PricingSource::Disabled => None,
-                PricingSource::Catalog(pricing) => estimate_conversation_cost_usd_with_parent_conn(
-                    dir,
-                    cid,
-                    pricing,
-                    shared_parent_conn.as_ref(),
-                    None,
-                ),
-                PricingSource::Effective(mode) => {
-                    let pricing = PricingCatalog::load_effective_in(
-                        runtime.cache_dir,
-                        mode,
-                        runtime.now_unix_secs,
-                    );
-                    let cache_target = runtime
-                        .cache_dir
-                        .map(|cdir| (cdir, pricing_cache_fingerprint(Some(cdir))));
-                    estimate_conversation_cost_usd_with_parent_conn(
-                        dir,
-                        cid,
-                        &pricing,
-                        shared_parent_conn.as_ref(),
-                        cache_target,
-                    )
-                }
-            }
-        });
+        let resolved = if cost_cache_hit {
+            cached_cost
+        } else {
+            cli_dir
+                .zip(conv_id)
+                .and_then(|(dir, cid)| match runtime.pricing {
+                    PricingSource::Disabled => None,
+                    PricingSource::Catalog(pricing) => {
+                        estimate_conversation_cost_usd_with_pre_scanned_parent(
+                            dir,
+                            cid,
+                            || Cow::Borrowed(pricing),
+                            pre_scanned_parent,
+                            None,
+                            None,
+                            runtime.now_unix_secs,
+                            payload_total_subagents,
+                            runtime.cost_scan_budget,
+                        )
+                    }
+                    PricingSource::Effective(mode) => {
+                        let refreshed_catalog = blocking_pricing_refresh.then(|| {
+                            PricingCatalog::load_effective_in(
+                                runtime.cache_dir,
+                                mode,
+                                runtime.now_unix_secs,
+                            )
+                        });
+                        let cache_target = runtime
+                            .cache_dir
+                            .map(|cdir| (cdir, pricing_cache_fingerprint(Some(cdir))));
+                        estimate_conversation_cost_usd_with_pre_scanned_parent(
+                            dir,
+                            cid,
+                            || match refreshed_catalog.as_ref() {
+                                Some(catalog) => Cow::Borrowed(catalog),
+                                None => Cow::Owned(PricingCatalog::load_effective_in(
+                                    runtime.cache_dir,
+                                    mode,
+                                    runtime.now_unix_secs,
+                                )),
+                            },
+                            pre_scanned_parent,
+                            cache_target,
+                            existing_cost_shard,
+                            runtime.now_unix_secs,
+                            payload_total_subagents,
+                            runtime.cost_scan_budget,
+                        )
+                    }
+                })
+        };
         if let Some(cost) = resolved {
             unpriced_turns = cost.unpriced_turns;
             meta.estimated_cost_usd = cost.usd;
@@ -1378,6 +1451,7 @@ mod tests {
             cache_dir: None,
             pricing: PricingSource::Catalog(&pricing),
             now_unix_secs: 0,
+            cost_scan_budget: ScanBudget::Unlimited,
         };
         let mut cfg = LayoutConfig::preset_minimal();
         cfg.theme = crate::config::layout::ThemeStyle::Mono;
@@ -1414,12 +1488,14 @@ mod tests {
     }
 
     fn bump_mtime(path: &Path, secs: u64) {
-        let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(mtime + std::time::Duration::from_secs(secs))
+        let meta = std::fs::metadata(path).unwrap();
+        let mtime = meta.modified().unwrap();
+        let file = if meta.is_dir() {
+            std::fs::File::open(path).unwrap()
+        } else {
+            std::fs::File::options().write(true).open(path).unwrap()
+        };
+        file.set_modified(mtime + std::time::Duration::from_secs(secs))
             .unwrap();
     }
 
@@ -1490,19 +1566,20 @@ mod tests {
             cache_dir: Some(&cache_dir),
             pricing: PricingSource::Effective(SyncMode::Offline),
             now_unix_secs: 1_700_000_000,
+            cost_scan_budget: ScanBudget::Unlimited,
         };
         let mut cfg = LayoutConfig::preset_minimal();
         cfg.theme = crate::config::layout::ThemeStyle::Mono;
         cfg.rows = vec![vec![WidgetId::Speed, WidgetId::Cost]];
         let json = format!(r#"{{"conversation_id":"{parent}"}}"#);
 
-        // Run 1: cache miss populates conv_cost_cache.json ($2 parent + $2 child = $4, sub $2).
+        // Run 1: cache miss populates cost_<uuid>.pb ($2 parent + $2 child = $4, sub $2).
         let mut out = Vec::new();
         process_statusline(&json, &runtime, &cfg, &mut out).unwrap();
         let text1 = String::from_utf8(out).unwrap();
         assert!(text1.contains("50 tok/s"), "run 1: {text1:?}");
         assert!(text1.contains("~$4.00 (sub $2.00)"), "run 1: {text1:?}");
-        assert!(cache_dir.join("conv_cost_cache.json").exists());
+        assert!(cache_dir.join(format!("cost_{parent}.pb")).exists());
 
         // Cache hit skips parsing models_dev_pricing.json: corrupt bytes with identical length and
         // preserved mtime still serve the cached cost without parsing JSON.
@@ -1600,6 +1677,7 @@ mod tests {
             )
             .unwrap();
         drop(summaries2);
+        bump_mtime(&cli_dir.join("conversations"), 2);
         bump_mtime(&summaries_path, 2);
         let mut out_summaries = Vec::new();
         process_statusline(&json, &runtime, &cfg, &mut out_summaries).unwrap();
@@ -1670,6 +1748,7 @@ mod tests {
             cache_dir: Some(cache.path()),
             pricing: PricingSource::Disabled,
             now_unix_secs: t0 + 600,
+            cost_scan_budget: ScanBudget::Unlimited,
         };
         let idle_json =
             r#"{"plan_tier":"Pro","email":"dev@example.com","model":{"id":"gemini-4"},"quota":{}}"#;
@@ -1688,6 +1767,7 @@ mod tests {
             cache_dir: Some(cache.path()),
             pricing: PricingSource::Disabled,
             now_unix_secs: t0 + 3_600,
+            cost_scan_budget: ScanBudget::Unlimited,
         };
         let active_json = r#"{
             "plan_tier":"Pro",
@@ -1713,6 +1793,7 @@ mod tests {
             cache_dir: Some(cache.path()),
             pricing: PricingSource::Disabled,
             now_unix_secs: t0 + 3_600 + MAX_QUOTA_FALLBACK_AGE_SECS + 60,
+            cost_scan_budget: ScanBudget::Unlimited,
         };
         let empty_json = r#"{"email":"dev@example.com","model":{"id":"gemini-4"}}"#;
         let mut out3 = Vec::new();
@@ -1856,5 +1937,149 @@ mod tests {
                 quota_id: None,
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk_write() {
+        use std::os::unix::fs::MetadataExt;
+
+        use crate::agy::quota::quota_snapshot_path;
+        use crate::config::layout::{GlyphMode, ThemeStyle};
+
+        let cache = tempfile::tempdir().unwrap();
+        let t0 = 1_796_300_000u64;
+        let seeded = QuotaSnapshot {
+            updated_at: t0,
+            source: QuotaSource::HubRpc,
+            plan_tier: Some("Ultra".to_string()),
+            ultra_tier_label: Some("20x".to_string()),
+            email: Some("dev@example.com".to_string()),
+            quota: BTreeMap::from([(
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.80),
+                    reset_time: Some("2026-12-04T00:00:00Z".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        save_quota_snapshot(cache.path(), &seeded).unwrap();
+
+        let mut cfg = LayoutConfig::preset_minimal();
+        cfg.theme = ThemeStyle::Mono;
+        cfg.glyph_mode = GlyphMode::Ascii;
+        cfg.no_color = true;
+        cfg.responsive = false;
+        cfg.rows = vec![vec![WidgetId::Plan, WidgetId::Quota5h]];
+        let reader = StubReader(None);
+        let git = NoopGit;
+
+        // Tick 1 (at t0 + 10): "Google AI Ultra" retains ultra_tier_label "20x" and records initial history sample.
+        let payload_json = r#"{
+            "plan_tier": "Google AI Ultra",
+            "email": "dev@example.com",
+            "model": {"id": "gemini-4"},
+            "quota": {"gemini-5h": {"remaining_fraction": 0.80, "reset_time": "2026-12-04T00:00:00Z"}}
+        }"#;
+        let rt1 = StatuslineRuntime {
+            session: SessionSource::Reader(&reader),
+            git_probe: &git,
+            cache_dir: Some(cache.path()),
+            pricing: PricingSource::Disabled,
+            now_unix_secs: t0 + 10,
+            cost_scan_budget: ScanBudget::Unlimited,
+        };
+        let mut out1 = Vec::new();
+        process_statusline(payload_json, &rt1, &cfg, &mut out1).unwrap();
+        let text1 = String::from_utf8(out1).unwrap();
+        assert!(text1.contains("Ultra 20x"), "text1: {text1:?}");
+        let snap1 = load_quota_snapshot(cache.path()).unwrap().unwrap();
+        assert_eq!(snap1.ultra_tier_label.as_deref(), Some("20x"));
+
+        let snap_path = quota_snapshot_path(cache.path());
+        let inode_before = std::fs::metadata(&snap_path).unwrap().ino();
+
+        // Tick 2 (at t0 + 30, < 60s later, identical quota): must NOT rewrite quota_snapshot.json.
+        let rt2 = StatuslineRuntime {
+            session: SessionSource::Reader(&reader),
+            git_probe: &git,
+            cache_dir: Some(cache.path()),
+            pricing: PricingSource::Disabled,
+            now_unix_secs: t0 + 30,
+            cost_scan_budget: ScanBudget::Unlimited,
+        };
+        let mut out2 = Vec::new();
+        process_statusline(payload_json, &rt2, &cfg, &mut out2).unwrap();
+        let inode_after_noop = std::fs::metadata(&snap_path).unwrap().ino();
+        assert_eq!(inode_after_noop, inode_before);
+        assert_eq!(
+            load_quota_snapshot(cache.path())
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            t0 + 10
+        );
+
+        // Tick 3 (at t0 + 75, >= 60s after last write): heartbeat refreshes quota_snapshot.json.
+        let rt3 = StatuslineRuntime {
+            session: SessionSource::Reader(&reader),
+            git_probe: &git,
+            cache_dir: Some(cache.path()),
+            pricing: PricingSource::Disabled,
+            now_unix_secs: t0 + 75,
+            cost_scan_budget: ScanBudget::Unlimited,
+        };
+        let mut out3 = Vec::new();
+        process_statusline(payload_json, &rt3, &cfg, &mut out3).unwrap();
+        assert_eq!(
+            load_quota_snapshot(cache.path())
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            t0 + 75
+        );
+
+        // Tick 4 (at t0 + 200): consume quota to 50%, then a stale sibling sends 78% for the
+        // same reset window -> rendered statusline must show monotonic 50%, not stale 78%.
+        let consumed_json = r#"{
+            "plan_tier": "Google AI Ultra",
+            "email": "dev@example.com",
+            "model": {"id": "gemini-4"},
+            "quota": {"gemini-5h": {"remaining_fraction": 0.50, "reset_time": "2026-12-04T00:00:00Z"}}
+        }"#;
+        let rt4 = StatuslineRuntime {
+            session: SessionSource::Reader(&reader),
+            git_probe: &git,
+            cache_dir: Some(cache.path()),
+            pricing: PricingSource::Disabled,
+            now_unix_secs: t0 + 200,
+            cost_scan_budget: ScanBudget::Unlimited,
+        };
+        let mut out4 = Vec::new();
+        process_statusline(consumed_json, &rt4, &cfg, &mut out4).unwrap();
+        let text4 = String::from_utf8(out4).unwrap();
+        assert!(text4.contains("50%"), "text4: {text4:?}");
+
+        let stale_sibling_json = r#"{
+            "plan_tier": "Google AI Ultra",
+            "email": "dev@example.com",
+            "model": {"id": "gemini-4"},
+            "quota": {"gemini-5h": {"remaining_fraction": 0.78, "reset_time": "2026-12-04T00:00:00Z"}}
+        }"#;
+        let rt5 = StatuslineRuntime {
+            session: SessionSource::Reader(&reader),
+            git_probe: &git,
+            cache_dir: Some(cache.path()),
+            pricing: PricingSource::Disabled,
+            now_unix_secs: t0 + 260,
+            cost_scan_budget: ScanBudget::Unlimited,
+        };
+        let mut out5 = Vec::new();
+        process_statusline(stale_sibling_json, &rt5, &cfg, &mut out5).unwrap();
+        let text5 = String::from_utf8(out5).unwrap();
+        assert!(text5.contains("50%"), "text5: {text5:?}");
+        assert!(!text5.contains("78%"), "text5: {text5:?}");
     }
 }

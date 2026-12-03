@@ -179,8 +179,10 @@ fn tier2_cli_reads_real_sqlite_gen_metadata_thinking_tokens() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cli_renders_sub_one_percent_quota_and_expired_reset_time_with_preset_full() {
+fn cli_renders_sub_one_percent_quota_and_suppresses_expired_reset_time_with_preset_full() {
     let dir = tempfile::tempdir().unwrap();
+    // Untouched 1970-01-01T00:00:00Z normalizes to None (renders 0.4% with no timer),
+    // while positive expired reset_time (2020-01-01T00:00:00Z) is suppressed.
     let payload = serde_json::json!({
         "agent_state": "idle",
         "model": {
@@ -194,6 +196,10 @@ fn cli_renders_sub_one_percent_quota_and_expired_reset_time_with_preset_full() {
             },
             "3p-5h": {
                 "remaining_fraction": 0.004,
+                "reset_time": "1970-01-01T00:00:00Z"
+            },
+            "3p-weekly": {
+                "remaining_fraction": 0.42,
                 "reset_time": "2020-01-01T00:00:00Z"
             }
         }
@@ -209,6 +215,7 @@ fn cli_renders_sub_one_percent_quota_and_expired_reset_time_with_preset_full() {
     assert!(row1.contains("GPT-OSS 120B"), "unexpected row1: {row1}");
     assert!(row2.contains("3p 5h 0.4%"), "unexpected row2: {row2}");
     assert!(!row2.contains("3p 5h 0%"), "unexpected row2: {row2}");
+    assert!(!row2.contains("3p 7d"), "expired 3p-weekly leaked: {row2}");
     assert!(
         !stdout.contains('↻'),
         "unexpected timer in stdout: {stdout}"
@@ -838,4 +845,180 @@ fn tier2_orchestrator_tracks_live_roles_settings_fallback_and_quota_pool() {
         unicode_out.contains("Orch·P · 模型 · high"),
         "unicode_out: {unicode_out:?}"
     );
+}
+
+fn cache_has_tmp_files(cache_dir: &Path) -> bool {
+    fs::read_dir(cache_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+}
+
+#[test]
+fn tier2_full_swarm_orchestrator_quota_and_closed_wal_descendants_leave_zero_sidecars_or_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cli = home.join(".gemini/antigravity-cli");
+    let conv_dir = cli.join("conversations");
+    let cache_dir = home.join("cache/agy-statusline");
+    fs::create_dir_all(&conv_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    seed_alpha_rate(home);
+    fs::write(
+        cli.join("settings.json"),
+        serde_json::json!({
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {
+                "planner": "Gemini 4 Carbon (High)",
+                "executor": "Claude Sonnet 5.5 (Medium)"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Seed parent DB with USER_INPUT + Plan mode is off + 100 [swarm] board messages + Executor gen.
+    let parent_id = "aaaa0000-0000-4000-8000-000000000001";
+    let worker_id = "aaaa0000-0000-4000-8000-000000000002";
+    let parent_db = conv_dir.join(format!("{parent_id}.db"));
+    let pconn = Connection::open(&parent_db).unwrap();
+    pconn
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+             CREATE INDEX idx_steps_step_type ON steps(step_type, idx);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+    pconn
+        .execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (1, 14, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+    pconn
+        .execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (2, 101, NULL, ?1)",
+            [build_step_system_payload_blob("Plan mode is off. Execute.")],
+        )
+        .unwrap();
+    pconn
+        .execute(
+            "WITH RECURSIVE cnt(x) AS (VALUES(3) UNION ALL SELECT x + 1 FROM cnt WHERE x <= 102)
+             INSERT INTO steps (idx, step_type, metadata, step_payload)
+             SELECT x, 101, NULL, ?1 FROM cnt",
+            [build_step_system_payload_blob(
+                "[swarm] new board message #42",
+            )],
+        )
+        .unwrap();
+    pconn
+        .execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            [build_gen_blob(TestGenSpec {
+                step_idx: 3,
+                resp_model: "model-alpha",
+                disp_name: "Claude Sonnet 5.5 (Medium)",
+                input_tok: 200_000,
+                output_tok: 100,
+                dur_secs: 2,
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+    drop(pconn);
+
+    // Seed closed WAL-mode descendant worker DB (closing unlinks -wal/-shm).
+    let worker_db = conv_dir.join(format!("{worker_id}.db"));
+    let wconn = Connection::open(&worker_db).unwrap();
+    wconn
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+    wconn
+        .execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            [build_gen_blob(TestGenSpec {
+                step_idx: 1,
+                resp_model: "model-alpha",
+                disp_name: "Model Alpha",
+                input_tok: 300_000,
+                dur_secs: 1,
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+    drop(wconn);
+
+    assert!(!conv_dir.join(format!("{worker_id}.db-wal")).exists());
+    assert!(!conv_dir.join(format!("{worker_id}.db-shm")).exists());
+
+    let summaries = Connection::open(cli.join("conversation_summaries.db")).unwrap();
+    summaries
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE conversation_summaries (
+                 conversation_id TEXT PRIMARY KEY,
+                 parent_conversation_id TEXT,
+                 nesting_depth INTEGER
+             );",
+        )
+        .unwrap();
+    summaries
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
+            [worker_id, parent_id],
+        )
+        .unwrap();
+    drop(summaries);
+
+    let payload = serde_json::json!({
+        "agent_state": "working",
+        "conversation_id": parent_id,
+        "plan_tier": "Google AI Ultra",
+        "email": "dev@example.com",
+        "terminal_width": 240,
+        "model": {
+            "id": "gemini-pro-orchestrator-neon",
+            "display_name": "Orchestrator (Neon)"
+        },
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.90, "reset_in_seconds": 3600 },
+            "3p-5h": { "remaining_fraction": 0.76, "reset_in_seconds": 7200 },
+            "3p-weekly": { "remaining_fraction": 0.11, "reset_time": "2020-01-01T00:00:00Z" }
+        }
+    })
+    .to_string();
+
+    let stdout = run_statusline_stdin(home, &["--full"], &payload);
+    assert!(
+        stdout.contains("Orch·E · Claude Sonnet 5.5 · medium"),
+        "stdout: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("~$0.50 (sub $0.30)"),
+        "expected combined cost in stdout: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("3p 5h 76%"),
+        "expected 3p 5h quota in stdout: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("3p 7d 11%"),
+        "expired 3p-weekly leaked: {stdout:?}"
+    );
+    assert!(
+        !conv_dir.join(format!("{worker_id}.db-wal")).exists(),
+        "immutable=1 open must not create worker -wal sidecar"
+    );
+    assert!(
+        !conv_dir.join(format!("{worker_id}.db-shm")).exists(),
+        "immutable=1 open must not create worker -shm sidecar"
+    );
+    assert!(cache_dir.join(format!("cost_{parent_id}.pb")).is_file());
+    assert!(!cache_dir.join("conv_cost_cache.json").exists());
+    assert!(!cache_has_tmp_files(&cache_dir));
 }

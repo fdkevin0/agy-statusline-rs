@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::agy::quota::{BucketHistory, BurnProjection};
+use crate::agy::quota::{
+    is_bucket_reset_expired, parsed_reset_time_unix, BucketHistory, BurnProjection,
+};
 use crate::statusline::{QuotaBucket, ResolvedModel, StatuslinePayload};
 use crate::sys::fmt::{format_duration_compact, tokenize_alnum_lower};
-use crate::sys::time::{parse_rfc3339_unix_secs, SECS_PER_DAY as SECS_PER_DAY_I64, SECS_PER_HOUR};
+use crate::sys::time::{SECS_PER_DAY as SECS_PER_DAY_I64, SECS_PER_HOUR};
 
 const SECS_PER_DAY: u64 = SECS_PER_DAY_I64 as u64;
 const SECS_PER_WEEK: u64 = 7 * SECS_PER_DAY;
@@ -285,14 +287,10 @@ fn raw_remaining_reset_secs(bucket: &QuotaBucket, now_unix_secs: u64) -> Option<
     match bucket.reset_in_seconds {
         Some(secs) if secs <= 0 => None,
         Some(secs) => Some(secs as u64),
-        None => bucket
-            .reset_time
-            .as_deref()
-            .and_then(parse_rfc3339_unix_secs)
-            .and_then(|reset_unix| {
-                let diff = i128::from(reset_unix) - i128::from(now_unix_secs);
-                (diff > 0).then(|| diff.min(i128::from(u64::MAX)) as u64)
-            }),
+        None => parsed_reset_time_unix(bucket).and_then(|reset_unix| {
+            let diff = i128::from(reset_unix) - i128::from(now_unix_secs);
+            (diff > 0).then(|| diff.min(i128::from(u64::MAX)) as u64)
+        }),
     }
 }
 
@@ -321,7 +319,7 @@ fn build_quota_view(
     bucket_history: Option<&BucketHistory>,
     now_unix_secs: u64,
 ) -> Option<(QuotaView, bool)> {
-    if bucket.disabled == Some(true) {
+    if bucket.disabled == Some(true) || is_bucket_reset_expired(bucket, now_unix_secs) {
         return None;
     }
     let (remaining_frac, remaining_pct, remaining_amount, remaining_secs) = if let Some(frac) =
@@ -948,12 +946,23 @@ mod tests {
     fn expired_negative_or_zero_reset_emits_no_timer_and_disabled_is_ignored() {
         let now = 1_795_003_200;
         let mut quota = BTreeMap::new();
+        // Positive reset_time <= now is treated as expired and ignored.
+        quota.insert(
+            "acme-expired-5h".to_string(),
+            QuotaBucket {
+                remaining_fraction: Some(0.05),
+                reset_in_seconds: Some(0),
+                reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+                ..Default::default()
+            },
+        );
+        // Epoch sentinel 1970-01-01T00:00:00Z normalizes to None and renders without timer.
         quota.insert(
             "acme-5h".to_string(),
             QuotaBucket {
                 remaining_fraction: Some(0.10),
                 reset_in_seconds: Some(-12),
-                reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+                reset_time: Some("1970-01-01T00:00:00Z".to_string()),
                 ..Default::default()
             },
         );
@@ -990,6 +999,20 @@ mod tests {
         let qw = resolve_quota_weekly_at(&payload, now).unwrap();
         assert_eq!(qw.reset_compact, None);
         assert!(!qw.pace_behind);
+
+        // When only an expired bucket exists, quota view resolves to None.
+        let expired_only = StatuslinePayload {
+            quota: Some(BTreeMap::from([(
+                "acme-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.42),
+                    reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(resolve_quota_5h_at(&expired_only, now), None);
     }
 
     #[test]

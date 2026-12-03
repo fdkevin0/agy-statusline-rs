@@ -4,6 +4,7 @@ use std::env;
 use std::io;
 use std::path::{self, Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::sys::fmt::sanitize_inline_text;
@@ -25,18 +26,32 @@ fn sanitize_optional_setting(raw: Option<&str>) -> Option<String> {
     raw.map(sanitize_inline_text).filter(|s| !s.is_empty())
 }
 
-pub(crate) fn extract_orchestrator_settings(
-    root: &Map<String, Value>,
-) -> Option<OrchestratorSettings> {
-    let obj = root.get("orchestrator").and_then(Value::as_object)?;
+#[derive(Deserialize)]
+struct OrchestratorOnlySettings {
+    #[serde(default)]
+    orchestrator: Option<Value>,
+}
+
+fn extract_orchestrator_value(val: &Value) -> Option<OrchestratorSettings> {
+    let obj = val.as_object()?;
     let planner = sanitize_optional_setting(obj.get("planner").and_then(Value::as_str));
     let executor = sanitize_optional_setting(obj.get("executor").and_then(Value::as_str));
     (planner.is_some() || executor.is_some()).then_some(OrchestratorSettings { planner, executor })
 }
 
 pub(crate) fn read_orchestrator_settings(cli_dir: &Path) -> Option<OrchestratorSettings> {
-    let map = read_settings_object(&cli_dir.join("settings.json"), true).ok()?;
-    extract_orchestrator_settings(&map)
+    let content =
+        read_bounded_file_to_string(&cli_dir.join("settings.json"), MAX_SETTINGS_FILE_BYTES)
+            .ok()?;
+    let trimmed_bom = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    if trimmed_bom.trim().is_empty() {
+        return None;
+    }
+    let parsed: OrchestratorOnlySettings = serde_json::from_str(trimmed_bom).ok()?;
+    parsed
+        .orchestrator
+        .as_ref()
+        .and_then(extract_orchestrator_value)
 }
 
 /// Resolves the preferred binary path to register in AGY `settings.json`.
@@ -225,37 +240,28 @@ mod tests {
         )
         .unwrap();
 
-        let root = read_settings_object(&settings, false).unwrap();
         assert_eq!(
-            extract_orchestrator_settings(&root),
+            read_orchestrator_settings(dir.path()),
             Some(OrchestratorSettings {
                 planner: Some("Gemini 4 Carbon (High)".to_string()),
                 executor: None,
             })
         );
 
-        let mut ansi_sanitized = Map::new();
-        ansi_sanitized.insert(
-            "orchestrator".to_string(),
-            serde_json::json!({
-                "planner": "\x1b[31m  \x1b[0m",
-                "executor": "\x1b[32mClaude Sonnet 5.5\t(Medium)\x1b[0m"
-            }),
-        );
+        let ansi_sanitized = serde_json::json!({
+            "planner": "\x1b[31m  \x1b[0m",
+            "executor": "\x1b[32mClaude Sonnet 5.5\t(Medium)\x1b[0m"
+        });
         assert_eq!(
-            extract_orchestrator_settings(&ansi_sanitized),
+            extract_orchestrator_value(&ansi_sanitized),
             Some(OrchestratorSettings {
                 planner: None,
                 executor: Some("Claude Sonnet 5.5 (Medium)".to_string()),
             })
         );
 
-        let mut empty = Map::new();
-        empty.insert(
-            "orchestrator".to_string(),
-            serde_json::json!({"planner": " \x1b[31m\x1b[0m ", "executor": ""}),
-        );
-        assert_eq!(extract_orchestrator_settings(&empty), None);
+        let empty = serde_json::json!({"planner": " \x1b[31m\x1b[0m ", "executor": ""});
+        assert_eq!(extract_orchestrator_value(&empty), None);
 
         apply_statusline_config(&settings, Path::new("/bin/agy-statusline"), false).unwrap();
         let updated = read_settings_object(&settings, false).unwrap();
@@ -270,5 +276,26 @@ mod tests {
             updated["effortByBase"],
             serde_json::json!({"gemini-4-carbon": "high"})
         );
+    }
+
+    #[test]
+    fn read_orchestrator_settings_projects_minimal_struct_with_bom_and_unrelated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            "\u{feff}{\"trustedWorkspaces\":[\"/a\",\"/b\"],\"orchestrator\":{\"planner\":\" Gemini 4 Carbon (High) \",\"executor\":123}}",
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_orchestrator_settings(dir.path()),
+            Some(OrchestratorSettings {
+                planner: Some("Gemini 4 Carbon (High)".to_string()),
+                executor: None,
+            })
+        );
+
+        fs::write(dir.path().join("settings.json"), r#"{"orchestrator":null}"#).unwrap();
+        assert_eq!(read_orchestrator_settings(dir.path()), None);
     }
 }

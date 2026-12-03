@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::sys::fs::{
-    atomic_write, is_real_dir, is_safe_cache_target, modified_timestamp,
+    atomic_write_cache, is_real_dir, is_safe_cache_target, modified_timestamp,
     read_bounded_file_to_string, read_bounded_regular_file,
 };
 use crate::sys::process::run_command_stdout_bounded;
@@ -17,6 +17,7 @@ const DEFAULT_DIFF_CACHE_TTL_SECS: u64 = 3;
 const MAX_GIT_METADATA_FILE_BYTES: u64 = 8 * 1024;
 const MAX_DIFF_CACHE_FILE_BYTES: u64 = 256;
 const DIFF_CACHE_STALE_SECS: u64 = SECS_PER_DAY as u64;
+const TMP_ORPHAN_STALE_SECS: u64 = SECS_PER_HOUR;
 const DIFF_CACHE_PRUNE_INTERVAL_SECS: u64 = SECS_PER_HOUR;
 const MAX_DIFF_CACHE_FILES: usize = 32;
 const MAX_DIFF_PRUNE_SCAN: usize = 128;
@@ -161,7 +162,8 @@ fn is_diff_cache_filename(name: &str) -> bool {
         && name[5..21].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Opportunistically removes stale or excess `diff_*.txt` cache files on cold/hourly misses
+/// Opportunistically removes stale or excess `diff_*.txt` cache files and aged `.tmp*`
+/// orphans (left by `SIGKILL`-interrupted `NamedTempFile` writes) on cold/hourly misses
 /// without scanning the directory on hot cache hits or normal 3s TTL refreshes.
 fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_secs: u64) {
     if !is_real_dir(cache_dir) {
@@ -176,7 +178,12 @@ fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_secs: u64) 
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == current_file || !is_diff_cache_filename(name_str) {
+        if name_str == current_file {
+            continue;
+        }
+        let is_tmp_orphan = name_str.starts_with(".tmp");
+        let is_diff_file = !is_tmp_orphan && is_diff_cache_filename(name_str);
+        if !is_tmp_orphan && !is_diff_file {
             continue;
         }
         let path = entry.path();
@@ -188,7 +195,15 @@ fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_secs: u64) 
             continue;
         }
         let (mtime_secs, _) = modified_timestamp(&meta);
-        if mtime_secs >= 0 && now_secs.saturating_sub(mtime_secs as u64) >= DIFF_CACHE_STALE_SECS {
+        if is_tmp_orphan {
+            if mtime_secs >= 0
+                && now_secs.saturating_sub(mtime_secs as u64) >= TMP_ORPHAN_STALE_SECS
+            {
+                let _ = fs::remove_file(&path);
+            }
+        } else if mtime_secs >= 0
+            && now_secs.saturating_sub(mtime_secs as u64) >= DIFF_CACHE_STALE_SECS
+        {
             let _ = fs::remove_file(&path);
         } else {
             active.push((mtime_secs, path));
@@ -256,7 +271,7 @@ where
         None => (format!("{idx_mtime} {now_secs} timeout\n"), (0, 0)),
     };
     if is_safe_cache_target(&cache_path) {
-        let _ = atomic_write(&cache_path, payload.as_bytes());
+        let _ = atomic_write_cache(&cache_path, payload.as_bytes());
         if should_prune {
             prune_stale_diff_caches(cache_dir, &file_name, now_secs);
         }
@@ -286,9 +301,13 @@ fn parse_numstat(bytes: &[u8]) -> (u64, u64) {
 
 fn run_git_diff_bounded(dir: &Path, timeout: Duration) -> Option<(u64, u64)> {
     let mut cmd = Command::new("git");
-    cmd.args(["--no-optional-locks", "-C"])
-        .arg(dir)
-        .args(["diff", "--numstat", "HEAD"]);
+    cmd.args(["--no-optional-locks", "-C"]).arg(dir).args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--numstat",
+        "HEAD",
+    ]);
     let out = run_command_stdout_bounded(&mut cmd, timeout, 2 * 1024 * 1024).ok()?;
     if !out.truncated && out.status.is_some_and(|s| s.success()) {
         Some(parse_numstat(&out.stdout))
@@ -449,9 +468,13 @@ mod tests {
         let now_secs = 200_000u64;
         let stale_diff = cache_dir.join("diff_0000000000000001.txt");
         let fresh_diff = cache_dir.join("diff_0000000000000002.txt");
+        let stale_tmp = cache_dir.join(".tmpOrphanOld");
+        let fresh_tmp = cache_dir.join(".tmpInFlight");
         let unrelated = cache_dir.join("quota_snapshot.json");
         fs::write(&stale_diff, b"0 100 1 1\n").unwrap();
         fs::write(&fresh_diff, b"0 199990 2 2\n").unwrap();
+        fs::write(&stale_tmp, b"partial").unwrap();
+        fs::write(&fresh_tmp, b"active").unwrap();
         fs::write(&unrelated, b"{}").unwrap();
 
         fs::File::options()
@@ -468,6 +491,18 @@ mod tests {
             .unwrap();
         fs::File::options()
             .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now_secs - SECS_PER_HOUR - 10))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&fresh_tmp)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now_secs - 60))
+            .unwrap();
+        fs::File::options()
+            .write(true)
             .open(&unrelated)
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(100))
@@ -477,6 +512,8 @@ mod tests {
         assert_eq!(got, (3, 1));
         assert!(!stale_diff.exists());
         assert!(fresh_diff.exists());
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists());
         assert!(unrelated.exists());
     }
 

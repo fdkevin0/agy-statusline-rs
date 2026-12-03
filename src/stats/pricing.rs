@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::sys::fmt::sanitize_inline_text;
 use crate::sys::fs::{
-    atomic_write, is_safe_cache_target, modified_timestamp, read_bounded_regular_file,
+    atomic_write_cache, is_safe_cache_target, modified_timestamp, read_bounded_regular_file,
     safe_regular_metadata, BoundedReadError,
 };
 use crate::sys::process::{run_command_stdout_bounded, BoundedCommandError};
@@ -123,7 +123,7 @@ struct ContextPricingTier {
 
 /// Per-million-token pricing rates supplied by `models.dev`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct ModelPricingRate {
+pub(in crate::stats) struct ModelPricingRate {
     /// USD per 1M uncached input tokens.
     #[serde(default)]
     input_per_mtok: f64,
@@ -162,6 +162,44 @@ struct PricingCacheStatus {
     fresh: bool,
     /// Configured TTL in seconds.
     ttl_secs: u64,
+}
+
+impl ModelPricingRate {
+    pub(in crate::stats) fn estimate_cost_usd(
+        &self,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+    ) -> Option<f64> {
+        let prompt_context_tokens = input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        let active_tier = self
+            .context_tiers
+            .iter()
+            .rfind(|tier| prompt_context_tokens > tier.min_context_tokens);
+        let (input_rate, cache_read_rate, cache_write_rate, output_rate) = match active_tier {
+            Some(tier) => (
+                tier.input_per_mtok,
+                tier.cache_read_per_mtok,
+                tier.cache_write_per_mtok,
+                tier.output_per_mtok,
+            ),
+            None => (
+                self.input_per_mtok,
+                self.cache_read_per_mtok,
+                self.cache_write_per_mtok,
+                self.output_per_mtok,
+            ),
+        };
+        let cost = ((input_tokens as f64) * input_rate
+            + (cache_read_tokens as f64) * cache_read_rate
+            + (cache_write_tokens as f64) * cache_write_rate
+            + (output_tokens as f64) * output_rate)
+            / 1_000_000.0;
+        cost.is_finite().then(|| round_usd_6(cost))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -217,6 +255,11 @@ impl PricingCatalog {
             exact_raw,
             exact_norm,
         }
+    }
+
+    /// Returns the pricing rate for a resolved `entry_idx`.
+    pub(in crate::stats) fn entry_rate(&self, idx: usize) -> Option<&ModelPricingRate> {
+        self.entries.get(idx).map(|e| &e.rate)
     }
 
     /// Loads rates from an explicit `cache_dir` using `mode` (returns empty catalog when `None`).
@@ -381,37 +424,13 @@ impl PricingCatalog {
         output_tokens: u64,
     ) -> Option<(String, f64)> {
         let entry = self.entries.get(entry_idx)?;
-        let prompt_context_tokens = input_tokens
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens);
-        let active_tier = entry
-            .rate
-            .context_tiers
-            .iter()
-            .rfind(|tier| prompt_context_tokens > tier.min_context_tokens);
-        let (input_rate, cache_read_rate, cache_write_rate, output_rate) = match active_tier {
-            Some(tier) => (
-                tier.input_per_mtok,
-                tier.cache_read_per_mtok,
-                tier.cache_write_per_mtok,
-                tier.output_per_mtok,
-            ),
-            None => (
-                entry.rate.input_per_mtok,
-                entry.rate.cache_read_per_mtok,
-                entry.rate.cache_write_per_mtok,
-                entry.rate.output_per_mtok,
-            ),
-        };
-        let cost = ((input_tokens as f64) * input_rate
-            + (cache_read_tokens as f64) * cache_read_rate
-            + (cache_write_tokens as f64) * cache_write_rate
-            + (output_tokens as f64) * output_rate)
-            / 1_000_000.0;
-        if !cost.is_finite() {
-            return None;
-        }
-        Some((entry.key.clone(), round_usd_6(cost)))
+        let cost = entry.rate.estimate_cost_usd(
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+        )?;
+        Some((entry.key.clone(), cost))
     }
 
     /// Returns `true` when `response_model` carries an explicit orchestrator codename or
@@ -642,7 +661,7 @@ fn record_retry_cooldown(cache_dir: &Path, now_secs: u64) {
     if !is_safe_cache_target(&err_path) {
         return;
     }
-    let _ = atomic_write(&err_path, format!("{now_secs}\n").as_bytes());
+    let _ = atomic_write_cache(&err_path, format!("{now_secs}\n").as_bytes());
 }
 
 fn spawn_background_pricing_sync() {
@@ -886,7 +905,7 @@ where
     };
     let encoded = serde_json::to_string(&cached)
         .map_err(|e| io::Error::other(format!("serialize pricing cache: {e}")))?;
-    atomic_write(&target, encoded.as_bytes())?;
+    atomic_write_cache(&target, encoded.as_bytes())?;
     let err_path = cache_dir.join(MODELS_DEV_ERR_FILE);
     if is_safe_cache_target(&err_path) {
         let _ = fs::remove_file(&err_path);

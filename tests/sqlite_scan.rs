@@ -379,6 +379,7 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
         cache_dir: Some(&cache_dir),
         pricing: PricingSource::Catalog(&pricing),
         now_unix_secs: now_secs as u64,
+        cost_scan_budget: agy_statusline::stats::ScanBudget::Unlimited,
     };
     let mut status_out = Vec::new();
     process_statusline(&payload, &runtime, &cfg, &mut status_out).unwrap();
