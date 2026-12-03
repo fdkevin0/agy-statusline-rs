@@ -26,10 +26,11 @@ pub(crate) use pricing::{
     pricing_cache_fingerprint, DEFAULT_PRICING_TTL_SECS, MODELS_DEV_CACHE_FILE,
 };
 pub use pricing::{run_pricing_command, PricingCatalog, SyncMode};
-pub use scan::ScanDiagnostics;
 pub(crate) use scan::{
     estimate_conversation_cost_usd_with_parent_conn, lookup_cached_conversation_cost,
+    CostCacheLookup,
 };
+pub use scan::{ScanBudget, ScanDiagnostics};
 pub use tui::{run_conversation_stats_tui, run_conversations_tui, run_stats_tui};
 
 use crate::agy::db::compute_median;

@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 
 use crate::agy::protobuf::{
     extract_gen_metadata_summary, extract_step_payload_system_text, extract_step_phase_metadata,
     is_foreign_cascade_id, RetryAttemptRecord, RetryStatusClass, TurnMetrics,
 };
-use crate::sys::fs::{is_absent_or_real_file, is_real_dir};
+use crate::sys::fs::{is_absent_or_real_file, is_real_dir, modified_timestamp};
 
 const SQLITE_HEADER_BYTES: usize = 100;
 const SQLITE_WAL_HEADER_BYTES: u64 = 32;
@@ -213,6 +214,209 @@ pub(crate) fn conversation_id_from_db_path(db_path: &Path) -> Option<String> {
     is_valid_uuid(stem).then(|| stem.to_ascii_lowercase())
 }
 
+/// File-level change fingerprint for a SQLite database and its `-wal` sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DbFileFingerprint {
+    pub(crate) db_mtime_secs: i64,
+    pub(crate) db_mtime_nanos: u32,
+    pub(crate) db_ctime_secs: i64,
+    pub(crate) db_ctime_nanos: u32,
+    pub(crate) db_size: u64,
+    /// SQLite header `header[24..28]` file change counter (`Some` when read from header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) change_counter: Option<u32>,
+    /// Normalized to `0` when `wal_size == 0` so AGY startup touching idle 0-byte
+    /// `-wal` files does not trigger redundant re-scans.
+    pub(crate) wal_mtime_secs: i64,
+    pub(crate) wal_mtime_nanos: u32,
+    pub(crate) wal_ctime_secs: i64,
+    pub(crate) wal_ctime_nanos: u32,
+    pub(crate) wal_size: u64,
+}
+
+impl DbFileFingerprint {
+    /// Compares metadata fields (`mtime`/`ctime`/`size` on `.db` and `-wal`), and also
+    /// compares `change_counter` whenever both fingerprints carry it.
+    pub(crate) fn matches_stat(&self, other: &Self) -> bool {
+        self.db_mtime_secs == other.db_mtime_secs
+            && self.db_mtime_nanos == other.db_mtime_nanos
+            && self.db_ctime_secs == other.db_ctime_secs
+            && self.db_ctime_nanos == other.db_ctime_nanos
+            && self.db_size == other.db_size
+            && self.wal_mtime_secs == other.wal_mtime_secs
+            && self.wal_mtime_nanos == other.wal_mtime_nanos
+            && self.wal_ctime_secs == other.wal_ctime_secs
+            && self.wal_ctime_nanos == other.wal_ctime_nanos
+            && self.wal_size == other.wal_size
+            && match (self.change_counter, other.change_counter) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+/// Verified metadata and readiness state from a single-pass SQLite header + sidecar inspection.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadySqliteDb {
+    pub(crate) path: PathBuf,
+    pub(crate) fingerprint: DbFileFingerprint,
+    /// `true` when `<db>-wal` is absent (`NotFound`) or `0` bytes (contains zero WAL frames),
+    /// enabling zero-mutation `immutable=1` opens guarded by post-read seqlock verification.
+    pub(crate) wal_empty: bool,
+}
+
+#[cfg(unix)]
+fn status_change_timestamp(meta: &fs::Metadata) -> (i64, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let secs = meta.ctime();
+    let nanos = meta.ctime_nsec().clamp(0, 999_999_999) as u32;
+    (secs, nanos)
+}
+
+#[cfg(not(unix))]
+fn status_change_timestamp(_meta: &fs::Metadata) -> (i64, u32) {
+    (0, 0)
+}
+
+/// Computes an `lstat`-only [`DbFileFingerprint`] (zero `openat` calls on the `.db` file)
+/// for fast cache validation while rejecting symlinked DBs or `-wal`/`-shm` sidecars.
+pub(crate) fn db_file_fingerprint(db_path: &Path) -> Option<DbFileFingerprint> {
+    let db_meta = fs::symlink_metadata(db_path).ok()?;
+    let db_ft = db_meta.file_type();
+    if db_ft.is_symlink() || !db_ft.is_file() {
+        return None;
+    }
+    if !is_absent_or_real_file(&sidecar_path(db_path, "-shm")) {
+        return None;
+    }
+    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(&db_meta);
+    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(&db_meta);
+    let db_size = db_meta.len();
+
+    let (wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
+        match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
+            Ok(wal_meta) => {
+                let wal_ft = wal_meta.file_type();
+                if wal_ft.is_symlink() || !wal_ft.is_file() {
+                    return None;
+                }
+                if wal_meta.len() > 0 {
+                    let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
+                    let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
+                    (
+                        mtime_secs,
+                        mtime_nanos,
+                        ctime_secs,
+                        ctime_nanos,
+                        wal_meta.len(),
+                    )
+                } else {
+                    (0, 0, 0, 0, 0)
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (0, 0, 0, 0, 0),
+            Err(_) => return None,
+        };
+
+    Some(DbFileFingerprint {
+        db_mtime_secs,
+        db_mtime_nanos,
+        db_ctime_secs,
+        db_ctime_nanos,
+        db_size,
+        change_counter: None,
+        wal_mtime_secs,
+        wal_mtime_nanos,
+        wal_ctime_secs,
+        wal_ctime_nanos,
+        wal_size,
+    })
+}
+
+/// Single-pass zero-lock SQLite readiness inspection (`4` `lstat`s + `100B` header read),
+/// capturing `DbFileFingerprint` (including `header[24..28]` `change_counter`) and WAL absence.
+pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
+    let db_meta = fs::symlink_metadata(db_path).ok()?;
+    let db_ft = db_meta.file_type();
+    if db_ft.is_symlink() || !db_ft.is_file() || db_meta.len() < SQLITE_HEADER_BYTES as u64 {
+        return None;
+    }
+    if !is_absent_or_real_file(&sidecar_path(db_path, "-shm")) {
+        return None;
+    }
+
+    let (wal_empty, wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
+        match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
+            Ok(wal_meta) => {
+                let wal_ft = wal_meta.file_type();
+                if wal_ft.is_symlink() || !wal_ft.is_file() {
+                    return None;
+                }
+                if wal_meta.len() > 0 {
+                    let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
+                    let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
+                    (
+                        false,
+                        mtime_secs,
+                        mtime_nanos,
+                        ctime_secs,
+                        ctime_nanos,
+                        wal_meta.len(),
+                    )
+                } else {
+                    (true, 0, 0, 0, 0, 0)
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (true, 0, 0, 0, 0, 0),
+            Err(_) => return None,
+        };
+
+    match fs::symlink_metadata(sidecar_path(db_path, "-journal")) {
+        Ok(journal_meta) => {
+            let ft = journal_meta.file_type();
+            if ft.is_symlink() || !ft.is_file() || journal_meta.len() > 0 {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    let mut file = fs::File::open(db_path).ok()?;
+    let mut header = [0u8; SQLITE_HEADER_BYTES];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..16] != SQLITE_MAGIC_PREFIX {
+        return None;
+    }
+
+    let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
+    let page_count = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    let schema_cookie = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
+    if !(page_count >= 2 && schema_cookie > 0) && wal_size <= SQLITE_WAL_HEADER_BYTES {
+        return None;
+    }
+
+    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(&db_meta);
+    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(&db_meta);
+    Some(ReadySqliteDb {
+        path: db_path.to_path_buf(),
+        fingerprint: DbFileFingerprint {
+            db_mtime_secs,
+            db_mtime_nanos,
+            db_ctime_secs,
+            db_ctime_nanos,
+            db_size: db_meta.len(),
+            change_counter: Some(change_counter),
+            wal_mtime_secs,
+            wal_mtime_nanos,
+            wal_ctime_secs,
+            wal_ctime_nanos,
+            wal_size,
+        },
+        wal_empty,
+    })
+}
+
 /// Zero-lock 100-byte SQLite header readiness check run before `sqlite3_open_v2`.
 ///
 /// Rejects symlinks, files shorter than 100 bytes, non-SQLite magic headers, non-empty or
@@ -220,60 +424,105 @@ pub(crate) fn conversation_id_from_db_path(db_path: &Path) -> Option<String> {
 /// neither been committed to the main DB (`page_count >= 2 && schema_cookie > 0`) nor written
 /// to a non-empty WAL sidecar (`wal_size > 32`).
 pub fn is_sqlite_db_ready_for_read(db_path: &Path) -> bool {
-    let Some(meta) = safe_sqlite_metadata(db_path) else {
-        return false;
-    };
-    if meta.len() < SQLITE_HEADER_BYTES as u64 {
-        return false;
-    }
-
-    match fs::symlink_metadata(sidecar_path(db_path, "-journal")) {
-        Ok(journal_meta) => {
-            let ft = journal_meta.file_type();
-            if ft.is_symlink() || !ft.is_file() || journal_meta.len() > 0 {
-                return false;
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
-
-    let Ok(mut file) = fs::File::open(db_path) else {
-        return false;
-    };
-    let mut header = [0u8; SQLITE_HEADER_BYTES];
-    if file.read_exact(&mut header).is_err() {
-        return false;
-    }
-    if &header[0..16] != SQLITE_MAGIC_PREFIX {
-        return false;
-    }
-
-    let page_count = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
-    let schema_cookie = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
-    if page_count >= 2 && schema_cookie > 0 {
-        return true;
-    }
-
-    match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
-        Ok(wal_meta) => {
-            let ft = wal_meta.file_type();
-            !ft.is_symlink() && ft.is_file() && wal_meta.len() > SQLITE_WAL_HEADER_BYTES
-        }
-        Err(_) => false,
-    }
+    inspect_ready_sqlite_db(db_path).is_some()
 }
 
-/// Opens a SQLite database in read-only, no-mutex mode with a 25ms busy timeout,
-/// guarded by the zero-lock 100-byte header readiness check.
-pub(crate) fn open_readonly_db(path: &Path) -> rusqlite::Result<Connection> {
-    if !is_sqlite_db_ready_for_read(path) {
-        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+fn sqlite_immutable_uri(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let mut uri = String::with_capacity(raw.len() + 32);
+    uri.push_str("file:");
+    #[cfg(windows)]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw;
+    #[cfg(windows)]
+    if normalized.as_bytes().get(1) == Some(&b':') {
+        uri.push('/');
     }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            _ => uri.push(ch),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Some(uri)
+}
+
+pub(crate) fn open_readonly_db_from_ready(ready: &ReadySqliteDb) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)?;
+    let conn = Connection::open_with_flags(&ready.path, flags)?;
     let _ = conn.busy_timeout(Duration::from_millis(25));
     Ok(conn)
+}
+
+/// Opens a quiescent SQLite DB (`-wal` absent or 0 bytes) via `file:<uri>?mode=ro&immutable=1` to avoid
+/// creating `.db-wal`/`.db-shm` sidecars or issuing `ftruncate`/`pwrite64` journal writes;
+/// falls back to [`open_readonly_db_from_ready`] when `-wal` is present or URI open fails.
+///
+/// Returns `(connection, used_immutable)`.
+pub(crate) fn open_quiescent_or_readonly_db(
+    ready: &ReadySqliteDb,
+) -> rusqlite::Result<(Connection, bool)> {
+    if ready.wal_empty {
+        if let Some(uri) = sqlite_immutable_uri(&ready.path) {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if let Ok(conn) = Connection::open_with_flags(uri, flags) {
+                return Ok((conn, true));
+            }
+        }
+    }
+    open_readonly_db_from_ready(ready).map(|conn| (conn, false))
+}
+
+/// Reads from `db_path` using [`open_quiescent_or_readonly_db`] and post-read seqlock
+/// verification (`fp_before == fp_after`), retrying once via standard read-only open if an
+/// `immutable=1` read returned `None` or raced with a concurrent writer.
+///
+/// Returns `Some((value, verified_fingerprint))`, where `verified_fingerprint` is `Some(fp)` only
+/// when the pre-read and post-read fingerprints (including SQLite `change_counter`) match.
+pub(crate) fn read_db_with_seqlock<T, F>(
+    db_path: &Path,
+    mut reader: F,
+) -> Option<(T, Option<DbFileFingerprint>)>
+where
+    F: FnMut(&Connection) -> Option<T>,
+{
+    let before = inspect_ready_sqlite_db(db_path)?;
+    let (conn, used_immutable) = open_quiescent_or_readonly_db(&before).ok()?;
+    let first = reader(&conn);
+    drop(conn);
+
+    if let Some(val) = first {
+        let after = inspect_ready_sqlite_db(db_path);
+        if after
+            .as_ref()
+            .is_some_and(|a| a.fingerprint == before.fingerprint)
+        {
+            return Some((val, Some(before.fingerprint)));
+        }
+        if !used_immutable {
+            return Some((val, None));
+        }
+    } else if !used_immutable {
+        return None;
+    }
+
+    // Retry once via standard read-only open after an immutable=1 miss or concurrent mutation.
+    let retry_before = inspect_ready_sqlite_db(db_path)?;
+    let conn = open_readonly_db_from_ready(&retry_before).ok()?;
+    let val = reader(&conn)?;
+    drop(conn);
+    let retry_after = inspect_ready_sqlite_db(db_path);
+    let verified_fp = retry_after
+        .as_ref()
+        .is_some_and(|a| a.fingerprint == retry_before.fingerprint)
+        .then_some(retry_before.fingerprint);
+    Some((val, verified_fp))
 }
 
 /// Computes the exact median of finite values in `values`, returning `None` if empty.
@@ -441,17 +690,16 @@ fn query_orchestrator_phase_boundary(
     conn: &Connection,
     expected_conversation_id: Option<&str>,
 ) -> Option<(OrchestratorPhase, u64)> {
-    // Stage 1: locate the newest own USER_INPUT / system handoff boundary without being
-    // diluted by hundreds of regular `step_type = 132` tool calls inside an Executor run.
-    let base_boundary = conn
+    // Stage 1a: anchor the newest own USER_INPUT (Planner) via pure reverse-index scan on
+    // `idx_steps_step_type(step_type, idx)` (zero TEMP B-TREE, immune to step_type=101 floods).
+    let user_boundary = conn
         .prepare(
-            "SELECT idx, step_type, metadata,
-                    CASE WHEN step_type = 101 AND length(step_payload) <= ?1 THEN step_payload ELSE NULL END
+            "SELECT idx, step_type, metadata, NULL
              FROM steps
-             WHERE step_type IN (14, 101)
+             WHERE step_type = 14
                AND (metadata IS NULL OR length(metadata) <= ?1)
              ORDER BY idx DESC
-             LIMIT 64",
+             LIMIT 16",
         )
         .ok()
         .and_then(|mut stmt| {
@@ -459,6 +707,31 @@ fn query_orchestrator_phase_boundary(
                 .ok()
                 .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
         });
+
+    // Stage 1b: scan system handoff messages strictly newer than `user_boundary` via pure
+    // reverse-index scan (zero TEMP B-TREE) so Swarm board notifications cannot evict USER_INPUT.
+    let user_min_idx = user_boundary
+        .and_then(|(_, idx)| i64::try_from(idx).ok())
+        .unwrap_or(-1);
+    let sys_boundary = conn
+        .prepare(
+            "SELECT idx, step_type, metadata, step_payload
+             FROM steps
+             WHERE step_type = 101
+               AND idx > ?2
+               AND (metadata IS NULL OR length(metadata) <= ?1)
+               AND step_payload IS NOT NULL
+               AND length(step_payload) <= ?1
+             ORDER BY idx DESC
+             LIMIT 256",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query([MAX_ORCH_STEP_BLOB_BYTES, user_min_idx])
+                .ok()
+                .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
+        });
+    let base_boundary = sys_boundary.or(user_boundary);
 
     // Stage 2: check only tool calls strictly newer than `base_boundary` so an in-flight
     // `exit_plan_mode` / `enter_plan_mode` before its system message lands still takes effect.
@@ -596,12 +869,20 @@ pub(crate) fn query_active_orchestrator_turn_from_conn(
     query_session_snapshot_for_id(conn, expected_conversation_id, false, true).1
 }
 
+/// Opens a conversation DB via `immutable=1` when quiescent (`-wal` absent) or standard
+/// read-only mode when `-wal` is present.
+pub(crate) fn open_conversation_db_for_read(path: &Path) -> rusqlite::Result<Connection> {
+    let ready =
+        inspect_ready_sqlite_db(path).ok_or_else(|| rusqlite::Error::InvalidPath(path.into()))?;
+    open_quiescent_or_readonly_db(&ready).map(|(conn, _)| conn)
+}
+
 /// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata.
 pub(crate) fn query_session_metadata_in(cli_dir: &Path, conversation_id: &str) -> SessionMetadata {
     let Some(db_path) = resolve_conversation_db_path(cli_dir, conversation_id) else {
         return SessionMetadata::default();
     };
-    let Ok(conn) = open_readonly_db(&db_path) else {
+    let Ok(conn) = open_conversation_db_for_read(&db_path) else {
         return SessionMetadata::default();
     };
     query_session_snapshot_for_id(&conn, Some(conversation_id), true, false).0
@@ -1282,6 +1563,149 @@ mod tests {
                 phase: Some(OrchestratorPhase::Planner),
                 model_display_name: Some("Gemini 4 Carbon (High)".to_string()),
                 response_model: Some("gemini-4-carbon".to_string()),
+            }
+        );
+    }
+
+    fn explain_plan_details(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn open_quiescent_or_readonly_db_leaves_no_wal_or_shm_sidecars_on_closed_wal_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let special_dir = dir.path().join("dir with #hash?query%20");
+        fs::create_dir_all(&special_dir).unwrap();
+        let db_path = special_dir.join("closed.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             INSERT INTO gen_metadata (idx, data) VALUES (1, X'0102');",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+
+        let ready = inspect_ready_sqlite_db(&db_path).unwrap();
+        assert!(ready.wal_empty);
+        assert!(ready.fingerprint.change_counter.is_some());
+
+        let (ro_conn, used_immutable) = open_quiescent_or_readonly_db(&ready).unwrap();
+        assert!(used_immutable);
+        let count: i64 = ro_conn
+            .query_row("SELECT COUNT(*) FROM gen_metadata", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(ro_conn);
+
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+    }
+
+    #[test]
+    fn orchestrator_phase_survives_100_swarm_system_messages_with_zero_temp_btree() {
+        use crate::agy::protobuf::{encode_step_system_payload, encode_step_tool_call_meta};
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+             CREATE INDEX idx_steps_step_type ON steps(step_type, idx);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        let uuid = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+
+        // Verify Stage 1a and Stage 1b plans use idx_steps_step_type with zero TEMP B-TREE.
+        let plan_1a = explain_plan_details(
+            &conn,
+            "SELECT idx, step_type, metadata, NULL FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT 16",
+        )
+        .join(" | ");
+        assert!(
+            !plan_1a.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in Stage 1a: {plan_1a}"
+        );
+        let plan_1b = explain_plan_details(
+            &conn,
+            "SELECT idx, step_type, metadata, step_payload FROM steps WHERE step_type = 101 AND idx > 0 ORDER BY idx DESC LIMIT 256",
+        )
+        .join(" | ");
+        assert!(
+            !plan_1b.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in Stage 1b: {plan_1b}"
+        );
+
+        // User input (Planner) at idx 1, followed by 100 consecutive [swarm] board messages.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (1, 14, ?1, NULL)",
+            [encode_step_tool_call_meta(None, Some(uuid))],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE cnt(x) AS (VALUES(2) UNION ALL SELECT x + 1 FROM cnt WHERE x < 101)
+             INSERT INTO steps (idx, step_type, metadata, step_payload)
+             SELECT x, 101, ?1, ?2 FROM cnt",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("[swarm] new board message #5"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Planner),
+                model_display_name: None,
+                response_model: None,
+            }
+        );
+
+        // Now transition to Executor ("Plan mode is off") at idx 102, followed by 100 more [swarm] messages.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (102, 101, ?1, ?2)",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("Plan mode is off. Execute."),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE cnt(x) AS (VALUES(103) UNION ALL SELECT x + 1 FROM cnt WHERE x < 202)
+             INSERT INTO steps (idx, step_type, metadata, step_payload)
+             SELECT x, 101, ?1, ?2 FROM cnt",
+            [
+                encode_step_tool_call_meta(None, Some(uuid)),
+                encode_step_system_payload("[swarm] new board message #99"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            [encode_gen_blob(GenBlobSpec {
+                origin_cascade_id: Some(uuid),
+                step_indices: vec![103],
+                disp_name: Some("Claude Sonnet 5.5 (Medium)"),
+                resp_model: Some("claude-sonnet-5-5"),
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
+            ActiveOrchestratorTurn {
+                phase: Some(OrchestratorPhase::Executor),
+                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+                response_model: Some("claude-sonnet-5-5".to_string()),
             }
         );
     }

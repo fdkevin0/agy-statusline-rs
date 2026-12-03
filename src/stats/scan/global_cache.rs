@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{DbFileFingerprint, ScannedDbData};
 use crate::sys::fs::{
-    atomic_write_preserving_mode, is_safe_cache_target, read_bounded_regular_file,
+    atomic_write_cache_preserving_mode, is_safe_cache_target, read_bounded_regular_file,
 };
 
 pub(crate) const STATS_SCAN_CACHE_FILE: &str = "stats_scan_cache.json";
@@ -68,7 +68,10 @@ impl GlobalStatsCache {
         fingerprint: DbFileFingerprint,
     ) -> Option<&ScannedDbData> {
         let entry = self.entries.get(canonical_key)?;
-        (entry.fingerprint == fingerprint).then_some(&entry.data)
+        entry
+            .fingerprint
+            .matches_stat(&fingerprint)
+            .then_some(&entry.data)
     }
 
     /// Inserts or updates a scanned DB entry and marks the cache dirty if it changed.
@@ -94,7 +97,7 @@ impl GlobalStatsCache {
         }
     }
 
-    /// Persists the cache atomically via [`atomic_write_preserving_mode`] only if modified,
+    /// Persists the cache atomically via [`atomic_write_cache_preserving_mode`] only if modified,
     /// enforcing symlink rejection and the serialized size cap.
     pub(super) fn save_if_dirty(&mut self, cache_path: &Path) -> bool {
         if !self.dirty {
@@ -122,7 +125,7 @@ impl GlobalStatsCache {
             return false;
         }
 
-        if atomic_write_preserving_mode(cache_path, &bytes).is_ok() {
+        if atomic_write_cache_preserving_mode(cache_path, &bytes).is_ok() {
             self.dirty = false;
             true
         } else {
@@ -145,6 +148,7 @@ mod tests {
             db_ctime_secs: 1_795_000_000,
             db_ctime_nanos: 0,
             db_size: size,
+            change_counter: None,
             wal_mtime_secs: wal_ts,
             wal_mtime_nanos: 0,
             wal_ctime_secs: wal_ts,

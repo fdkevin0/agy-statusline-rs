@@ -239,11 +239,11 @@ fn sample_quota_routes(chunked_summary: bool) -> BTreeMap<String, RouteReply> {
                                 {
                                     "bucketId": "gemini-5h",
                                     "remainingFraction": 0.72,
-                                    "resetTime": "2026-11-26T16:00:00Z"
+                                    "resetTime": "2099-11-26T16:00:00Z"
                                 },
                                 {
                                     "bucketId": "gemini-weekly",
-                                    "resetTime": "2026-12-01T00:00:00Z"
+                                    "resetTime": "2099-12-01T00:00:00Z"
                                 }
                             ]
                         },
@@ -253,7 +253,7 @@ fn sample_quota_routes(chunked_summary: bool) -> BTreeMap<String, RouteReply> {
                                 {
                                     "bucketId": "argon-weekly",
                                     "remainingFraction": 0.55,
-                                    "resetTime": "2026-12-01T00:00:00Z"
+                                    "resetTime": "2099-12-01T00:00:00Z"
                                 }
                             ]
                         },
@@ -264,7 +264,7 @@ fn sample_quota_routes(chunked_summary: bool) -> BTreeMap<String, RouteReply> {
                                 {
                                     "bucketId": "3p-5h",
                                     "remainingFraction": 0.35,
-                                    "resetTime": "2026-11-26T14:00:00Z"
+                                    "resetTime": "2099-11-26T14:00:00Z"
                                 }
                             ]
                         }

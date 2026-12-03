@@ -11,8 +11,10 @@ pub(in crate::stats) use conversation::{
     conversations_list_fingerprint, list_conversations, ConversationWatchFingerprint,
     ConversationsListFingerprint,
 };
+pub use cost_cache::ScanBudget;
 pub(crate) use cost_cache::{
     estimate_conversation_cost_usd_with_parent_conn, lookup_cached_conversation_cost,
+    CostCacheLookup,
 };
 pub(crate) use global_cache::STATS_SCAN_CACHE_FILE;
 
@@ -25,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
 use super::SqliteStats;
 use crate::agy::db::{
-    compute_median, conversation_id_from_db_path, is_safe_sqlite_file, is_valid_uuid,
-    open_readonly_db, safe_sqlite_metadata, sidecar_path,
+    compute_median, db_file_fingerprint, is_safe_sqlite_file, is_valid_uuid,
+    open_conversation_db_for_read, read_db_with_seqlock, safe_sqlite_metadata, DbFileFingerprint,
 };
 use crate::agy::protobuf::{
     extract_gen_metadata_record, extract_step_metadata_record, extract_trajectory_created_at_secs,
@@ -34,7 +36,7 @@ use crate::agy::protobuf::{
     MAX_TURN_SPEED_TPS,
 };
 use crate::sys::fmt::trimmed_non_empty;
-use crate::sys::fs::{canonical_or_self, is_absent_or_real_file, is_real_dir, modified_timestamp};
+use crate::sys::fs::{canonical_or_self, is_real_dir, modified_timestamp};
 use crate::sys::time::TimeZoneSpec;
 
 const STEP_TYPE_ERROR_MESSAGE: i64 = 17;
@@ -156,88 +158,6 @@ pub(crate) struct GlobalScanResult {
     pub(crate) cache_misses: usize,
 }
 
-/// File-level change fingerprint for a SQLite conversation DB and its `-wal` sidecar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct DbFileFingerprint {
-    pub(super) db_mtime_secs: i64,
-    pub(super) db_mtime_nanos: u32,
-    pub(super) db_ctime_secs: i64,
-    pub(super) db_ctime_nanos: u32,
-    pub(super) db_size: u64,
-    /// Normalized to `0` when `wal_size == 0` so AGY startup touching idle 0-byte
-    /// `-wal` files does not trigger redundant re-scans.
-    pub(super) wal_mtime_secs: i64,
-    pub(super) wal_mtime_nanos: u32,
-    pub(super) wal_ctime_secs: i64,
-    pub(super) wal_ctime_nanos: u32,
-    pub(super) wal_size: u64,
-}
-
-#[cfg(unix)]
-fn status_change_timestamp(meta: &fs::Metadata) -> (i64, u32) {
-    use std::os::unix::fs::MetadataExt;
-    let secs = meta.ctime();
-    let nanos = meta.ctime_nsec().clamp(0, 999_999_999) as u32;
-    (secs, nanos)
-}
-
-#[cfg(not(unix))]
-fn status_change_timestamp(_meta: &fs::Metadata) -> (i64, u32) {
-    (0, 0)
-}
-
-pub(super) fn db_file_fingerprint(db_path: &Path) -> Option<DbFileFingerprint> {
-    let db_meta = fs::symlink_metadata(db_path).ok()?;
-    let db_ft = db_meta.file_type();
-    if db_ft.is_symlink() || !db_ft.is_file() {
-        return None;
-    }
-    if !is_absent_or_real_file(&sidecar_path(db_path, "-shm")) {
-        return None;
-    }
-    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(&db_meta);
-    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(&db_meta);
-    let db_size = db_meta.len();
-
-    let (wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
-        match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
-            Ok(wal_meta) => {
-                let wal_ft = wal_meta.file_type();
-                if wal_ft.is_symlink() || !wal_ft.is_file() {
-                    return None;
-                }
-                if wal_meta.len() > 0 {
-                    let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
-                    let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
-                    (
-                        mtime_secs,
-                        mtime_nanos,
-                        ctime_secs,
-                        ctime_nanos,
-                        wal_meta.len(),
-                    )
-                } else {
-                    (0, 0, 0, 0, 0)
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (0, 0, 0, 0, 0),
-            Err(_) => return None,
-        };
-
-    Some(DbFileFingerprint {
-        db_mtime_secs,
-        db_mtime_nanos,
-        db_ctime_secs,
-        db_ctime_nanos,
-        db_size,
-        wal_mtime_secs,
-        wal_mtime_nanos,
-        wal_ctime_secs,
-        wal_ctime_nanos,
-        wal_size,
-    })
-}
-
 /// Derives a clean display model group name strictly from AGY metadata without hardcoded models.
 ///
 /// Strips trailing parenthetical effort tiers (e.g. `(Low)`, `(Medium)`, `(High)`, `(High Thinking)`)
@@ -293,10 +213,6 @@ pub(super) struct UsageEvent {
     pub(super) cost_usd: Option<f64>,
     pub(super) decode_speed: Option<f64>,
     pub(super) ttft_secs: Option<f64>,
-}
-
-fn root_path_key(root: &Path) -> String {
-    canonical_or_self(root).to_string_lossy().into_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -984,28 +900,28 @@ pub(super) fn extract_sqlite_db_turns(
     extract_sqlite_db_data(conn, db_mtime_secs, expected_conversation_id).map(|data| data.turns)
 }
 
-fn scan_single_sqlite_db_raw(target: &DbTarget) -> Option<ScannedDbData> {
-    let conn = open_readonly_db(&target.path).ok()?;
-    extract_sqlite_db_data(&conn, target.db_mtime_secs, Some(&target.conversation_id))
+fn scan_single_sqlite_db_raw(
+    target: &DbTarget,
+) -> Option<(ScannedDbData, Option<DbFileFingerprint>)> {
+    read_db_with_seqlock(&target.path, |conn| {
+        extract_sqlite_db_data(conn, target.db_mtime_secs, Some(&target.conversation_id))
+    })
 }
 
-fn scan_missed_targets_parallel(
-    misses: &[(usize, String, Option<DbFileFingerprint>, &DbTarget)],
-) -> Vec<(
+type ScannedMissResult = (
     usize,
     String,
-    Option<DbFileFingerprint>,
-    Option<ScannedDbData>,
-)> {
+    Option<(ScannedDbData, Option<DbFileFingerprint>)>,
+);
+
+fn scan_missed_targets_parallel(misses: &[(usize, String, &DbTarget)]) -> Vec<ScannedMissResult> {
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(1, 8);
     if misses.len() <= 8 || workers == 1 {
         misses
             .iter()
-            .map(|(slot, key, fp, target)| {
-                (*slot, key.clone(), *fp, scan_single_sqlite_db_raw(target))
-            })
+            .map(|(slot, key, target)| (*slot, key.clone(), scan_single_sqlite_db_raw(target)))
             .collect()
     } else {
         let chunk_size = misses.len().div_ceil(workers);
@@ -1016,8 +932,8 @@ fn scan_missed_targets_parallel(
                     scope.spawn(move || {
                         chunk
                             .iter()
-                            .map(|(slot, key, fp, target)| {
-                                (*slot, key.clone(), *fp, scan_single_sqlite_db_raw(target))
+                            .map(|(slot, key, target)| {
+                                (*slot, key.clone(), scan_single_sqlite_db_raw(target))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -1041,7 +957,7 @@ fn scan_sqlite_targets_with_cache(
     let mut cache = cache_path.map(global_cache::GlobalStatsCache::load);
     let mut slots: Vec<Option<(&'static str, ScannedDbData)>> = vec![None; targets.len()];
     let mut live_keys: HashSet<String> = HashSet::with_capacity(targets.len());
-    let mut misses: Vec<(usize, String, Option<DbFileFingerprint>, &DbTarget)> = Vec::new();
+    let mut misses: Vec<(usize, String, &DbTarget)> = Vec::new();
     let mut cache_hits = 0usize;
 
     for (idx, target) in targets.iter().enumerate() {
@@ -1049,7 +965,6 @@ fn scan_sqlite_targets_with_cache(
             .to_string_lossy()
             .into_owned();
         live_keys.insert(key.clone());
-        // Stat before opening so concurrent SQLite commits invalidate on the next scan.
         let fp = db_file_fingerprint(&target.path);
         if let (Some(c), Some(fp_val)) = (cache.as_ref(), fp) {
             if let Some(hit) = c.get_matching(&key, fp_val) {
@@ -1058,14 +973,14 @@ fn scan_sqlite_targets_with_cache(
                 continue;
             }
         }
-        misses.push((idx, key, fp, target));
+        misses.push((idx, key, target));
     }
 
     let cache_misses = misses.len();
     let scanned_misses = scan_missed_targets_parallel(&misses);
-    for (slot_idx, key, fp, data_opt) in scanned_misses {
-        if let Some(data) = data_opt {
-            if let (Some(c), Some(fp_val)) = (cache.as_mut(), fp) {
+    for (slot_idx, key, res_opt) in scanned_misses {
+        if let Some((data, verified_fp)) = res_opt {
+            if let (Some(c), Some(fp_val)) = (cache.as_mut(), verified_fp) {
                 c.upsert(key, fp_val, data.clone());
             }
             slots[slot_idx] = Some((targets[slot_idx].source, data));
@@ -1122,6 +1037,34 @@ struct ResolvedTurnPricing {
 
 type ModelLookupKey<'b> = (Option<&'b str>, Option<&'b str>, u64);
 type ResolvedModelInfo = (String, Option<usize>, bool);
+
+/// Zero-allocation borrowed view of turn fields needed by [`TurnPricer`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TurnPricingView<'b> {
+    pub(super) model_enum: u64,
+    pub(super) response_model: Option<&'b str>,
+    pub(super) model_display_name: Option<&'b str>,
+    pub(super) input_tokens: u64,
+    pub(super) cache_read_tokens: u64,
+    pub(super) cache_write_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) native_cost_usd: Option<f64>,
+}
+
+impl RawTurn {
+    pub(super) fn pricing_view(&self) -> TurnPricingView<'_> {
+        TurnPricingView {
+            model_enum: self.model_enum,
+            response_model: self.response_model.as_deref(),
+            model_display_name: self.model_display_name.as_deref(),
+            input_tokens: self.input_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            native_cost_usd: self.native_cost_usd,
+        }
+    }
+}
 
 /// Shared scan-time model-enum learner, memoized catalog resolver, and dynamic
 /// `response_model` pricing inferrer used by both `stats` projection and statusline cost.
@@ -1280,12 +1223,19 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
     }
 
     fn build(pricing: &'a PricingCatalog, turns: impl IntoIterator<Item = &'b RawTurn>) -> Self {
+        Self::build_from_views(pricing, turns.into_iter().map(RawTurn::pricing_view))
+    }
+
+    fn build_from_views(
+        pricing: &'a PricingCatalog,
+        turns: impl IntoIterator<Item = TurnPricingView<'b>>,
+    ) -> Self {
         let mut resolution_cache: HashMap<ModelLookupKey<'b>, ResolvedModelInfo> = HashMap::new();
         let mut enum_states: HashMap<u64, LearnedModelEnum<'b>> = HashMap::new();
 
         for turn in turns {
-            let resp = trimmed_non_empty(turn.response_model.as_deref());
-            let disp = trimmed_non_empty(turn.model_display_name.as_deref());
+            let resp = trimmed_non_empty(turn.response_model);
+            let disp = trimmed_non_empty(turn.model_display_name);
             let (group, entry_idx, _) = resolution_cache
                 .entry((resp, disp, turn.model_enum))
                 .or_insert_with(|| Self::resolve_uncached(pricing, resp, disp, turn.model_enum));
@@ -1337,9 +1287,73 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
         }
     }
 
+    /// Returns all matched catalog entries referenced by this pricer for compact shard memoization.
+    fn collect_matched_rates(
+        &self,
+    ) -> std::collections::BTreeMap<String, super::pricing::ModelPricingRate> {
+        let mut out = std::collections::BTreeMap::new();
+        for (_, entry_idx, _) in self.resolution_cache.values() {
+            if let Some((key, rate)) =
+                entry_idx.and_then(|idx| self.pricing.entry_key_and_rate(idx))
+            {
+                out.entry(key.to_string()).or_insert_with(|| rate.clone());
+            }
+        }
+        for idx_opt in self.inferred_response_models.values() {
+            if let Some((key, rate)) = idx_opt.and_then(|idx| self.pricing.entry_key_and_rate(idx))
+            {
+                out.entry(key.to_string()).or_insert_with(|| rate.clone());
+            }
+        }
+        out
+    }
+
+    fn resolve_entry_idx_for_tuple(
+        &self,
+        response_model: Option<&str>,
+        model_display_name: Option<&str>,
+        model_enum: u64,
+    ) -> Option<usize> {
+        let raw_resp = trimmed_non_empty(response_model);
+        let raw_disp = trimmed_non_empty(model_display_name);
+        let (eff_resp, eff_disp) = if raw_resp.is_none() && raw_disp.is_none() && model_enum > 0 {
+            self.learned_enums
+                .get(&model_enum)
+                .copied()
+                .unwrap_or((None, None))
+        } else {
+            (raw_resp, raw_disp)
+        };
+
+        let cached = self.resolution_cache.get(&(eff_resp, eff_disp, model_enum));
+        let owned_fallback;
+        let (direct_entry_idx, has_specific_qualifier) = match cached {
+            Some(entry) => (entry.1, entry.2),
+            None => {
+                owned_fallback =
+                    Self::resolve_uncached(self.pricing, eff_resp, eff_disp, model_enum);
+                (owned_fallback.1, owned_fallback.2)
+            }
+        };
+
+        direct_entry_idx.or_else(|| {
+            (!has_specific_qualifier)
+                .then(|| {
+                    eff_resp
+                        .and_then(|resp| self.inferred_response_models.get(resp).copied())
+                        .flatten()
+                })
+                .flatten()
+        })
+    }
+
     fn price_turn(&self, turn: &RawTurn) -> ResolvedTurnPricing {
-        let raw_resp = trimmed_non_empty(turn.response_model.as_deref());
-        let raw_disp = trimmed_non_empty(turn.model_display_name.as_deref());
+        self.price_view(turn.pricing_view())
+    }
+
+    fn price_view(&self, turn: TurnPricingView<'_>) -> ResolvedTurnPricing {
+        let raw_resp = trimmed_non_empty(turn.response_model);
+        let raw_disp = trimmed_non_empty(turn.model_display_name);
 
         let (eff_resp, eff_disp) =
             if raw_resp.is_none() && raw_disp.is_none() && turn.model_enum > 0 {
@@ -1516,6 +1530,40 @@ pub(crate) fn scan_sqlite_conversations_with_cache(
     }
 }
 
+/// Walks descendant conversation IDs in memory (BFS, depth <= 8, cycle-safe) from
+/// `(child_lower, parent_lower)` edges, returning deterministically sorted lowercase UUIDs.
+pub(super) fn bfs_descendant_ids<'a>(
+    edges: impl IntoIterator<Item = (&'a str, &'a str)>,
+    root_id: &str,
+) -> Vec<String> {
+    let root_lower = root_id.to_ascii_lowercase();
+    let mut children_by_parent: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    for (child, parent) in edges {
+        children_by_parent.entry(parent).or_default().push(child);
+    }
+    let mut seen: HashSet<&str> = HashSet::from([root_lower.as_str()]);
+    let mut frontier: Vec<(&str, usize)> = vec![(root_lower.as_str(), 0)];
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < frontier.len() {
+        let (cur, depth) = frontier[idx];
+        idx += 1;
+        if depth >= 8 {
+            continue;
+        }
+        if let Some(children) = children_by_parent.get(cur) {
+            for &child in children {
+                if seen.insert(child) {
+                    out.push(child.to_string());
+                    frontier.push((child, depth + 1));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn resolve_descendant_conversation_ids(cli_dir: &Path, root_id: &str) -> Vec<String> {
     if !is_valid_uuid(root_id) {
         return Vec::new();
@@ -1524,52 +1572,30 @@ fn resolve_descendant_conversation_ids(cli_dir: &Path, root_id: &str) -> Vec<Str
     if !is_safe_sqlite_file(&summaries_path) {
         return Vec::new();
     }
-    let Ok(conn) = open_readonly_db(&summaries_path) else {
+    let Ok(conn) = open_conversation_db_for_read(&summaries_path) else {
         return Vec::new();
     };
     let Ok(mut stmt) = conn.prepare(
-        "WITH RECURSIVE descendants(conversation_id, depth) AS (
-             SELECT conversation_id, 1
-             FROM conversation_summaries
-             WHERE parent_conversation_id = ?1 COLLATE NOCASE
-             UNION
-             SELECT cs.conversation_id, d.depth + 1
-             FROM conversation_summaries cs
-             JOIN descendants d ON cs.parent_conversation_id = d.conversation_id COLLATE NOCASE
-             WHERE d.depth < 8
-         )
-         SELECT DISTINCT conversation_id FROM descendants",
+        "SELECT conversation_id, parent_conversation_id
+         FROM conversation_summaries
+         WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
     ) else {
         return Vec::new();
     };
-    let Ok(mut rows) = stmt.query([root_id]) else {
+    let Ok(mut rows) = stmt.query([]) else {
         return Vec::new();
     };
 
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
+    let mut edges: Vec<(String, String)> = Vec::new();
     while let Ok(Some(row)) = rows.next() {
-        if let Ok(id) = row.get::<_, String>(0) {
-            if is_valid_uuid(&id)
-                && !id.eq_ignore_ascii_case(root_id)
-                && seen.insert(id.to_ascii_lowercase())
-            {
-                ids.push(id);
-            }
+        let (Ok(child), Ok(parent)) = (row.get::<_, String>(0), row.get::<_, String>(1)) else {
+            continue;
+        };
+        if is_valid_uuid(&child) && is_valid_uuid(&parent) {
+            edges.push((child.to_ascii_lowercase(), parent.to_ascii_lowercase()));
         }
     }
-    ids
-}
-
-fn read_single_db_turns(
-    db_path: &Path,
-    expected_conversation_id: Option<&str>,
-) -> Option<Vec<RawTurn>> {
-    let conn = open_readonly_db(db_path).ok()?;
-    let inferred = expected_conversation_id
-        .map(str::to_string)
-        .or_else(|| conversation_id_from_db_path(db_path));
-    extract_sqlite_db_turns(&conn, None, inferred.as_deref())
+    bfs_descendant_ids(edges.iter().map(|(c, p)| (c.as_str(), p.as_str())), root_id)
 }
 
 /// Deduplicates tagged turns across parent + descendant DBs via Union-Find, preferring

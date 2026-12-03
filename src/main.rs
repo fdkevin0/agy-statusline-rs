@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
@@ -23,8 +24,8 @@ use agy_statusline::config::layout::{
 };
 use agy_statusline::stats::{
     run_conversation_stats_command, run_conversation_stats_tui, run_conversations_command,
-    run_conversations_tui, run_pricing_command, run_stats_command, run_stats_tui, StatsMetric,
-    StatsOptions, StatsTuiPrefs, SyncMode,
+    run_conversations_tui, run_pricing_command, run_stats_command, run_stats_tui, ScanBudget,
+    StatsMetric, StatsOptions, StatsTuiPrefs, SyncMode,
 };
 use agy_statusline::statusline::git::SystemGitProbe;
 use agy_statusline::statusline::{
@@ -33,6 +34,7 @@ use agy_statusline::statusline::{
 use agy_statusline::unix_now_secs;
 
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
+const STATUSLINE_COST_SCAN_BUDGET: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -493,6 +495,7 @@ fn main() -> ExitCode {
         cache_dir: cache_dir.as_deref(),
         pricing: PricingSource::Effective(SyncMode::SpawnIfStale),
         now_unix_secs: unix_now_secs(),
+        cost_scan_budget: ScanBudget::Deadline(Instant::now() + STATUSLINE_COST_SCAN_BUDGET),
     };
     let mut stdout = io::stdout().lock();
     run_statusline_guarded(&input, &runtime, &cfg, &mut stdout)

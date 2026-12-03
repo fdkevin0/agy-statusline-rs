@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::sys::fmt::sanitize_inline_text;
 use crate::sys::fs::{
-    atomic_write, is_safe_cache_target, modified_timestamp, read_bounded_regular_file,
+    atomic_write_cache, is_safe_cache_target, modified_timestamp, read_bounded_regular_file,
     safe_regular_metadata, BoundedReadError,
 };
 use crate::sys::process::{run_command_stdout_bounded, BoundedCommandError};
@@ -123,7 +123,7 @@ struct ContextPricingTier {
 
 /// Per-million-token pricing rates supplied by `models.dev`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct ModelPricingRate {
+pub(in crate::stats) struct ModelPricingRate {
     /// USD per 1M uncached input tokens.
     #[serde(default)]
     input_per_mtok: f64,
@@ -182,7 +182,7 @@ pub struct PricingCatalog {
 
 impl PricingCatalog {
     /// Builds a pre-indexed [`PricingCatalog`] from a map of model patterns to rates.
-    fn from_models(models: BTreeMap<String, ModelPricingRate>) -> Self {
+    pub(in crate::stats) fn from_models(models: BTreeMap<String, ModelPricingRate>) -> Self {
         let mut entries = Vec::with_capacity(models.len());
         let mut exact_raw: HashMap<String, usize> = HashMap::with_capacity(models.len());
         let mut exact_norm: HashMap<String, usize> = HashMap::with_capacity(models.len());
@@ -217,6 +217,14 @@ impl PricingCatalog {
             exact_raw,
             exact_norm,
         }
+    }
+
+    /// Returns the catalog key and pricing rate for a resolved `entry_idx`.
+    pub(in crate::stats) fn entry_key_and_rate(
+        &self,
+        idx: usize,
+    ) -> Option<(&str, &ModelPricingRate)> {
+        self.entries.get(idx).map(|e| (e.key.as_str(), &e.rate))
     }
 
     /// Loads rates from an explicit `cache_dir` using `mode` (returns empty catalog when `None`).
@@ -372,14 +380,14 @@ impl PricingCatalog {
     }
 
     /// Computes USD cost for a pre-resolved catalog entry index.
-    pub(super) fn estimate_cost_for_entry(
+    pub(super) fn estimate_cost_usd_for_entry(
         &self,
         entry_idx: usize,
         input_tokens: u64,
         cache_read_tokens: u64,
         cache_write_tokens: u64,
         output_tokens: u64,
-    ) -> Option<(String, f64)> {
+    ) -> Option<f64> {
         let entry = self.entries.get(entry_idx)?;
         let prompt_context_tokens = input_tokens
             .saturating_add(cache_read_tokens)
@@ -408,10 +416,26 @@ impl PricingCatalog {
             + (cache_write_tokens as f64) * cache_write_rate
             + (output_tokens as f64) * output_rate)
             / 1_000_000.0;
-        if !cost.is_finite() {
-            return None;
-        }
-        Some((entry.key.clone(), round_usd_6(cost)))
+        cost.is_finite().then(|| round_usd_6(cost))
+    }
+
+    pub(super) fn estimate_cost_for_entry(
+        &self,
+        entry_idx: usize,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+    ) -> Option<(String, f64)> {
+        let cost = self.estimate_cost_usd_for_entry(
+            entry_idx,
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+        )?;
+        let key = self.entries.get(entry_idx)?.key.clone();
+        Some((key, cost))
     }
 
     /// Returns `true` when `response_model` carries an explicit orchestrator codename or
@@ -642,7 +666,7 @@ fn record_retry_cooldown(cache_dir: &Path, now_secs: u64) {
     if !is_safe_cache_target(&err_path) {
         return;
     }
-    let _ = atomic_write(&err_path, format!("{now_secs}\n").as_bytes());
+    let _ = atomic_write_cache(&err_path, format!("{now_secs}\n").as_bytes());
 }
 
 fn spawn_background_pricing_sync() {
@@ -886,7 +910,7 @@ where
     };
     let encoded = serde_json::to_string(&cached)
         .map_err(|e| io::Error::other(format!("serialize pricing cache: {e}")))?;
-    atomic_write(&target, encoded.as_bytes())?;
+    atomic_write_cache(&target, encoded.as_bytes())?;
     let err_path = cache_dir.join(MODELS_DEV_ERR_FILE);
     if is_safe_cache_target(&err_path) {
         let _ = fs::remove_file(&err_path);

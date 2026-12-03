@@ -169,6 +169,7 @@ fn atomic_write_impl(
     target: &Path,
     bytes: &[u8],
     permissions: Option<fs::Permissions>,
+    durable: bool,
 ) -> io::Result<()> {
     let parent = target
         .parent()
@@ -181,18 +182,22 @@ fn atomic_write_impl(
     if let Some(perms) = permissions {
         tmp.as_file().set_permissions(perms)?;
     }
-    tmp.as_file().sync_all()?;
+    if durable {
+        tmp.as_file().sync_all()?;
+    }
     tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path`, creating parent directories as needed.
+/// Durably and atomically writes `bytes` to `path` (`fsync` + `rename`), creating parent
+/// directories as needed. Reserved for authoritative user configuration (`config.json`).
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_impl(path, bytes, None)
+    atomic_write_impl(path, bytes, None, true)
 }
 
-/// Atomically writes `bytes` to `path`, preserving existing file permissions and
-/// replacing the canonical target when `path` is a symlink.
+/// Durably and atomically writes `bytes` to `path` (`fsync` + `rename`), preserving existing
+/// file permissions and replacing the canonical target when `path` is a symlink.
+/// Reserved for authoritative user configuration (`settings.json`).
 pub(crate) fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (target, permissions) = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -204,7 +209,43 @@ pub(crate) fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
         Err(e) => return Err(e),
     };
-    atomic_write_impl(&target, bytes, permissions)
+    atomic_write_impl(&target, bytes, permissions, true)
+}
+
+/// Atomically writes a regenerable cache file (`NamedTempFile` + `rename`, no `fsync`) to `path`,
+/// rejecting symlinked parent directories, symlinked targets, and non-regular files.
+pub(crate) fn atomic_write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if !is_safe_cache_target(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write cache to unsafe target {}",
+                path.display()
+            ),
+        ));
+    }
+    atomic_write_impl(path, bytes, None, false)
+}
+
+/// Atomically writes a regenerable cache file (`NamedTempFile` + `rename`, no `fsync`) while
+/// preserving existing regular-file permissions and rejecting symlinks or non-regular files.
+pub(crate) fn atomic_write_cache_preserving_mode(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let permissions = match safe_regular_metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(BoundedReadError::Missing) => None,
+        Err(BoundedReadError::Symlink | BoundedReadError::NotAFile) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write cache to unsafe target {}",
+                    path.display()
+                ),
+            ));
+        }
+        Err(BoundedReadError::Io(err)) => return Err(err),
+        Err(BoundedReadError::Oversized(_)) => None,
+    };
+    atomic_write_impl(path, bytes, permissions, false)
 }
 
 #[cfg(test)]
@@ -383,6 +424,71 @@ mod tests {
         assert_eq!(
             read_bounded_file_to_string(&link, 4).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn atomic_write_cache_overwrites_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("cache.json");
+
+        atomic_write_cache(&target, b"v1").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+
+        atomic_write_cache(&target, b"v2").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_cache_rejects_symlinks_and_preserves_mode_on_regular_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let regular = real_dir.join("cache.json");
+        fs::write(&regular, b"old").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+
+        atomic_write_cache_preserving_mode(&regular, b"new").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let sentinel = dir.path().join("sentinel.json");
+        fs::write(&sentinel, b"keep").unwrap();
+        let link_file = real_dir.join("link.json");
+        symlink(&sentinel, &link_file).unwrap();
+        assert_eq!(
+            atomic_write_cache(&link_file, b"clobber")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            atomic_write_cache_preserving_mode(&link_file, b"clobber")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+
+        let link_dir = dir.path().join("sym_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert_eq!(
+            atomic_write_cache(&link_dir.join("new.json"), b"clobber")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            atomic_write_cache_preserving_mode(&link_dir.join("new.json"), b"clobber")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
         );
     }
 }
