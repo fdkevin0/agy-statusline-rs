@@ -43,6 +43,68 @@ pub(crate) fn current_context_tokens(payload: &StatuslinePayload) -> Option<u64>
     Some(inp.saturating_add(read).saturating_add(create))
 }
 
+/// Parses AGY's `AGY_CLI_AUTO_COMPACT_OVERRIDE` value (`700000`, `800K`, `0.5M`, or `80%`)
+/// and clamps it to `window_size` when known (`AGY >= 1.5.15`).
+pub(crate) fn parse_auto_compact_override(raw: &str, window_size: Option<u64>) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let win = window_size.filter(|&w| w > 0);
+    let parsed = if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct: f64 = pct_str.trim().parse().ok()?;
+        if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+            return None;
+        }
+        round_positive_u64((win? as f64) * (pct / 100.0))?
+    } else if let Some(num_str) = trimmed
+        .strip_suffix('K')
+        .or_else(|| trimmed.strip_suffix('k'))
+    {
+        parse_scaled_token_count(num_str, 1_000.0)?
+    } else if let Some(num_str) = trimmed
+        .strip_suffix('M')
+        .or_else(|| trimmed.strip_suffix('m'))
+    {
+        parse_scaled_token_count(num_str, 1_000_000.0)?
+    } else {
+        trimmed.parse::<u64>().ok().filter(|&v| v > 0)?
+    };
+    Some(win.map_or(parsed, |w| parsed.min(w)))
+}
+
+fn parse_scaled_token_count(num_str: &str, multiplier: f64) -> Option<u64> {
+    let val: f64 = num_str.trim().parse().ok()?;
+    (val.is_finite() && val > 0.0)
+        .then(|| round_positive_u64(val * multiplier))
+        .flatten()
+}
+
+/// Converts a positive finite `f64` within the exact IEEE-754 integer range (`< 2^53`) to `u64`.
+fn round_positive_u64(val: f64) -> Option<u64> {
+    const MAX_EXACT_F64_INT: f64 = (1u64 << 53) as f64;
+    let rounded = val.round();
+    (1.0..MAX_EXACT_F64_INT)
+        .contains(&rounded)
+        .then_some(rounded as u64)
+}
+
+/// Resolves the effective context compaction budget in tokens:
+/// explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` (clamped to `window_size`),
+/// falling back to SQLite `gen_metadata.max_context_tokens`, then `window_size`.
+pub(crate) fn resolve_effective_context_limit(
+    window_size: Option<u64>,
+    db_max_context: Option<u64>,
+    env_override: Option<&str>,
+) -> Option<u64> {
+    let win = window_size.filter(|&v| v > 0);
+    let db_max = db_max_context.filter(|&v| v > 0);
+    env_override
+        .and_then(|raw| parse_auto_compact_override(raw, win))
+        .or(db_max)
+        .or(win)
+}
+
 /// Resolves both the active short-window (`< 24h`) and multi-day (`>= 24h`) quota buckets
 /// against an explicit `quota` map and optional sample `history`.
 pub(crate) fn resolve_quota_views_for_map(
@@ -120,6 +182,48 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(valid_cache_usage(&without_create), Some((80.0, 800)));
+    }
+
+    #[test]
+    fn resolves_auto_compact_override_formats_and_clamps_to_window() {
+        assert_eq!(
+            parse_auto_compact_override("700000", Some(1_000_000)),
+            Some(700_000)
+        );
+        assert_eq!(
+            parse_auto_compact_override(" 800K ", Some(1_000_000)),
+            Some(800_000)
+        );
+        assert_eq!(
+            parse_auto_compact_override("0.5m", Some(1_000_000)),
+            Some(500_000)
+        );
+        assert_eq!(
+            parse_auto_compact_override("80%", Some(1_000_000)),
+            Some(800_000)
+        );
+        assert_eq!(
+            parse_auto_compact_override("2M", Some(1_000_000)),
+            Some(1_000_000)
+        );
+        assert_eq!(parse_auto_compact_override("700000", None), Some(700_000));
+        assert_eq!(parse_auto_compact_override("80%", None), None);
+        assert_eq!(parse_auto_compact_override("0", Some(1_000_000)), None);
+        assert_eq!(parse_auto_compact_override("120%", Some(1_000_000)), None);
+        assert_eq!(parse_auto_compact_override("bogus", Some(1_000_000)), None);
+
+        assert_eq!(
+            resolve_effective_context_limit(Some(1_000_000), Some(900_000), Some("800K")),
+            Some(800_000)
+        );
+        assert_eq!(
+            resolve_effective_context_limit(Some(1_000_000), Some(900_000), Some("invalid")),
+            Some(900_000)
+        );
+        assert_eq!(
+            resolve_effective_context_limit(Some(1_000_000), None, None),
+            Some(1_000_000)
+        );
     }
 
     #[test]

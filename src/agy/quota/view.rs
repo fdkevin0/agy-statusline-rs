@@ -39,6 +39,16 @@ pub(crate) struct QuotaView {
     pub(crate) will_exhaust_before_reset: bool,
 }
 
+impl QuotaView {
+    /// Returns `true` when this windowed quota bucket still has remaining capacity.
+    pub(crate) fn has_remaining_capacity(&self) -> bool {
+        match self.remaining_amount {
+            Some(amt) => amt > 0,
+            None => self.remaining_pct > 0.0,
+        }
+    }
+}
+
 /// Warning band for discrete AI / prompt / flow credit balances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CreditSeverity {

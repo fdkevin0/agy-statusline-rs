@@ -1,6 +1,6 @@
 # Configuration & Reference
 
-Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`** to aggregate desktop `~/.gemini/antigravity` sessions).
+Requires **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`** to aggregate desktop `~/.gemini/antigravity` sessions).
 
 **Sections:** [CLI Commands](#cli-commands) · [Presets & Settings](#presets--settings) · [Widgets (33)](#widgets-33) · [Styles, Themes & Compaction](#styles-themes--compaction) · [Interactive TUI Controls](#interactive-tui-controls) · [Pricing, Storage & Cache Files](#pricing-storage--cache-files)
 
@@ -12,6 +12,7 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | `XDG_CACHE_HOME` | Root for `agy-statusline/` cache files | `<home>/.cache` |
 | `ANTIGRAVITY_CLI_HOME` | AGY CLI data & `settings.json` directory | `<home>/.gemini/antigravity-cli` |
 | `ANTIGRAVITY_DATA_DIR` | Optional comma-separated extra AGY roots scanned by `stats`, `conversations` & `doctor` (also probes `<dir>/daemon` for Hub RPC) | *(unset)* |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | Optional AGY auto-compaction budget override (`700000`, `800K`, `0.5M`, or `80%`, clamped to model context window) reflected by `ctx_bar` / `ctx_pct` / `ctx_tokens` | *(unset)* |
 | `NO_COLOR` | Disables ANSI color escapes when non-empty | *(unset)* |
 
 `<home>` resolves from `HOME` (or `USERPROFILE` on Windows).
@@ -26,6 +27,7 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | `agy-statusline doctor` | Inspect `config.json`, `NO_COLOR`, `agy --version`, `git`/`curl`, AGY hook wiring, all AGY roots' `conversations/*.db` counts, pricing cache, live Hub RPC / cached `quota_snapshot.json` pools & AI credits, and render a live sample preview. |
 | `agy-statusline stats [<CONVERSATION_ID>]` | Local CLI + Desktop usage dashboard in host local timezone (interactive TUI on a TTY). Flags: `--days <N>` (`>= 1`, global only), `--metric <total\|cost\|io\|output\|turns>` (non-JSON), `--all` (all turns statically for a single conversation), `--tui\|--plain\|--json`, `--ascii`. `<CONVERSATION_ID>` accepts a full UUID or unique `>=4`-char hex prefix. |
 | `agy-statusline conversations [QUERY]` | *(Aliases: `conv`, `sessions`)* Full-screen fuzzy conversation browser (interactive TUI on a TTY). Flags: `--subagents`, `--cwd` (current dir + Git worktrees), `--group` (group by workspace), `--limit <N>` (`>= 1`, non-TUI), `--tui\|--plain\|--json`, `--ascii`. |
+| `agy-statusline conversations clean-empty` | *(Alias: `prune`)* Safely delete idle, childless empty conversation DBs (`0` steps and `0` generation turns) plus empty `brain/<uuid>/` skeletons and stale cost shards. Flags: `--dry-run`, `-y`/`--yes`, `--min-age <SECS>` (default `600`), `--json`. |
 | `agy-statusline pricing [status\|sync]` | Show pricing cache status (`status`, default) or refresh from `models.dev` (`sync`, or `sync --if-stale` to refresh only when missing/expired past 24h TTL). |
 | `agy-statusline version` | Print `agy-statusline <version>` (also `--version` / `-V`). |
 
@@ -66,11 +68,11 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | ID | Prio | Description | Source & Behavior |
 | :--- | :---: | :--- | :--- |
 | `state` | 5 | Agent state | `tool_confirmation_pending` -> `CONFIRM`; else `agent_state` (`READY`, `THINKING`, `WORKING`, `TOOL`, `REVIEW`, `AUTH`, `INIT`, `DONE`, `ERROR`, or uppercased fallback) |
-| `model` | 4 | Model + effort | `model.display_name` + `model.effort` (dedupes trailing `(<effort>)` / `(<effort> thinking)` suffixes and `x`/`extra` equivalence); for AGY `>= 1.5.14` custom Orchestrator placeholders, tracks live active Planner (`Orch·P`) vs Executor (`Orch·E`) from `<agy_cli_dir>/conversations/<id>.db` with `<agy_cli_dir>/settings.json` global fallback (or upcoming `Planner` when idle/completed) |
+| `model` | 4 | Model + effort | `model.display_name` + `model.effort` (dedupes trailing `(<effort>)` / `(<effort> thinking)` suffixes and `x`/`extra` equivalence); for custom Orchestrator placeholders, tracks live active Planner (`Orch·P`) vs Executor (`Orch·E`) from `<agy_cli_dir>/conversations/<id>.db` with `<agy_cli_dir>/settings.json` global fallback (omitting role prefixes when Planner and Executor match in single-agent mode) |
 | `directory` | 2 | Workspace dir | Basename of `workspace.project_dir` -> `workspace.current_dir` -> `cwd` |
 | `vcs` | 3 | VCS branch + diff | `vcs.branch` -> `vcs.client` -> `.git/HEAD`; dirty `*`; optional cached `+ins -del` when `show_git_diff` is on |
 | `worktree` | 2 | Git worktree | `.git` `gitdir:` pointer -> `wt:<name>` (`wt:main` when `smart_hide: false`) |
-| `ctx_bar` | 4 | Context bar | Progress bar + `%` + `(current/limit)`; prefers SQLite `max_context_tokens` over payload size; bar clamps `0..=100%`, `%` shows overflow |
+| `ctx_bar` | 4 | Context bar | Progress bar + `%` + `(current/limit)`; resolves effective limit from `AGY_CLI_AUTO_COMPACT_OVERRIDE` (clamped to window) -> SQLite `max_context_tokens` -> payload size; bar clamps `0..=100%`, `%` shows overflow |
 | `ctx_pct` | 4 | Context % | Same context calculation without the bar (`ctx` or `rem`) |
 | `ctx_tokens` | 2 | Session tokens | `current/limit` or cumulative `total_input_tokens + total_output_tokens` (`K`/`M`/`B`) |
 | `cache_hit` | 3 | Cache hit % | `cache_read / (input + cache_read + cache_creation)`; warns `<50%` / alerts `<20%` when context `>= 10K` |
@@ -80,8 +82,8 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | `thinking` | 1 | Thinking tokens | Latest turn thinking tokens from SQLite `gen_metadata`; hidden when absent/zero if `smart_hide` |
 | `cost` | 3 | Session cost | Payload `cost.total_usd`, else native/catalog estimate across active DB + descendant subagents; appends `(sub $...)` and `(N unpriced)` |
 | `mode` | 3 | Cycle mode | Uppercased `cycle_mode` (`PLAN`/`AUTO`/`EDIT`), plus `>200K` badge when `exceeds_200k_tokens` |
-| `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from payload or `<=6h` `quota_snapshot.json`; model token-affinity matching (dynamically tracking active Orchestrator `Planner`/`Executor` role when configured/observed rather than wrapper slug), Proto3 `0%` recovery, burn-rate ETA (`!<eta>`/`!`), low/critical AI credits (`<=50` warn, `<=0` critical) |
-| `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching (tracking active Orchestrator role), burn-rate ETA, and credit fallback |
+| `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from payload or `<=6h` `quota_snapshot.json`; model token-affinity matching (dynamically tracking active Orchestrator `Planner`/`Executor` role when configured/observed rather than wrapper slug), Proto3 `0%` recovery, burn-rate ETA (`!<eta>`/`!`), and AI credits surfacing (positive low `<=50` warn; `<=0` suppressed while windowed quota remains available) |
+| `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching (tracking active Orchestrator role), burn-rate ETA, and credit fallback (suppressing `<=0` while windowed quota remains available) |
 | `artifacts` | 1 | Artifact count | `art <n>`; hidden at `0` if `smart_hide` |
 | `subagents` | 1 | Active subagents | Non-completed `subagents` count (`sub <n>`, plus single active `(<label>)` up to 20 cols); hidden at `0` if `smart_hide` |
 | `tasks` | 1 | Task count | `tasks <n>`; hidden at `0` if `smart_hide` |

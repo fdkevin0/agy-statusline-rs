@@ -185,7 +185,7 @@ pub struct StatuslinePayload {
     pub conversation_title: Option<String>,
     /// Filesystem path to the active conversation transcript (`transcript.jsonl`).
     pub transcript_path: Option<String>,
-    /// AGY CLI version string (`"1.5.16"`).
+    /// AGY CLI version string (`"1.5.23"`).
     pub version: Option<String>,
     /// Product name string (e.g. `"Antigravity"`).
     pub product: Option<String>,
@@ -320,7 +320,7 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
         session_id: Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b".to_string()),
         conversation_title: Some("Add AGY payload widgets".to_string()),
         transcript_path: Some("/tmp/agy/logs/transcript.jsonl".to_string()),
-        version: Some("1.5.16".to_string()),
+        version: Some("1.5.23".to_string()),
         product: Some("Antigravity".to_string()),
         cycle_mode: Some("plan".to_string()),
         plan_tier: Some("Pro".to_string()),
@@ -458,6 +458,8 @@ pub struct StatuslineRuntime<'a> {
     pub now_unix_secs: u64,
     /// Execution budget for incremental SQLite conversation cost scanning.
     pub cost_scan_budget: ScanBudget,
+    /// Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value (`700000`, `800K`, `0.5M`, or `80%`).
+    pub auto_compact_override: Option<&'a str>,
 }
 
 impl std::fmt::Debug for StatuslineRuntime<'_> {
@@ -469,6 +471,7 @@ impl std::fmt::Debug for StatuslineRuntime<'_> {
             .field("pricing", &self.pricing)
             .field("now_unix_secs", &self.now_unix_secs)
             .field("cost_scan_budget", &self.cost_scan_budget)
+            .field("auto_compact_override", &self.auto_compact_override)
             .finish()
     }
 }
@@ -483,6 +486,7 @@ impl<'a> StatuslineRuntime<'a> {
             pricing: PricingSource::Disabled,
             now_unix_secs: 0,
             cost_scan_budget: ScanBudget::Unlimited,
+            auto_compact_override: None,
         }
     }
 }
@@ -642,8 +646,14 @@ pub(crate) fn resolve_active_model(
         if let Some((phase, chosen_clean, db_resp)) = resolved_orch {
             let (base, effort) = split_sanitized_model_and_effort(&chosen_clean);
             if !base.is_empty() {
+                let effective_phase =
+                    if settings.is_some_and(OrchestratorSettings::is_degenerate_single_agent) {
+                        None
+                    } else {
+                        phase
+                    };
                 return Some(ResolvedModel {
-                    phase,
+                    phase: effective_phase,
                     display_name: Some(base),
                     effort,
                     quota_id: db_resp,
@@ -1189,6 +1199,7 @@ pub fn process_statusline<W: Write>(
         plan_tier_override: quota_state.plan_tier_override.as_deref(),
         ai_credits_fallback: quota_state.ai_credits_fallback,
         resolved_model: session_state.resolved_model.as_ref(),
+        auto_compact_override: runtime.auto_compact_override,
     };
 
     write_statusline_with(

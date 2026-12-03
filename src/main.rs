@@ -22,10 +22,11 @@ use agy_statusline::config::layout::{
     LayoutConfig, Preset,
 };
 use agy_statusline::stats::{
-    run_conversation_stats_command, run_conversation_stats_tui, run_conversations_command,
-    run_conversations_tui, run_pricing_command, run_stats_command, run_stats_tui,
+    run_clean_empty_conversations_command, run_conversation_stats_command,
+    run_conversation_stats_tui, run_conversations_command, run_conversations_tui,
+    run_pricing_command, run_stats_command, run_stats_tui, CleanEmptyMode, CleanEmptyOptions,
     ConversationsViewOptions, PricingAction, ScanBudget, StatsMetric, StatsOptions, StatsTuiPrefs,
-    SyncMode,
+    SyncMode, DEFAULT_CLEAN_EMPTY_MIN_AGE_SECS,
 };
 use agy_statusline::statusline::git::SystemGitProbe;
 use agy_statusline::statusline::{
@@ -106,8 +107,14 @@ enum Command {
     },
 
     /// Browse and search historical conversations, then inspect per-turn stats (launches interactive TUI on a TTY)
-    #[command(visible_aliases = ["conv", "sessions"])]
+    #[command(
+        visible_aliases = ["conv", "sessions"],
+        args_conflicts_with_subcommands = true
+    )]
     Conversations {
+        #[command(subcommand)]
+        action: Option<ConversationsCommand>,
+
         /// Optional initial search query (matches title, model, workspace, status, or ID)
         #[arg(value_name = "QUERY")]
         query: Option<String>,
@@ -241,6 +248,29 @@ struct ConfigArgs {
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
+enum ConversationsCommand {
+    /// Delete empty saved conversations (0 steps and 0 generation turns)
+    #[command(visible_alias = "prune")]
+    CleanEmpty {
+        /// Preview matched empty conversations without modifying disk
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+
+        /// Skip confirmation prompt
+        #[arg(short = 'y', long = "yes", conflicts_with = "dry_run")]
+        yes: bool,
+
+        /// Minimum age in seconds before an empty conversation is eligible for deletion
+        #[arg(long, value_name = "SECS", default_value_t = DEFAULT_CLEAN_EMPTY_MIN_AGE_SECS)]
+        min_age: u64,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 enum PricingCommand {
     /// Show current pricing cache status (default)
     Status,
@@ -356,6 +386,46 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             run_stats_command(&ctx.roots, &opts, output.json, &mut stdout)
         }
         Command::Conversations {
+            action:
+                Some(ConversationsCommand::CleanEmpty {
+                    dry_run,
+                    yes,
+                    min_age,
+                    json,
+                }),
+            ..
+        } => {
+            let mode = if dry_run {
+                CleanEmptyMode::DryRun
+            } else if yes {
+                CleanEmptyMode::Yes
+            } else if json || !io::stdin().is_terminal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to delete without confirmation on non-interactive stdin or --json (pass --yes or --dry-run)",
+                ));
+            } else {
+                CleanEmptyMode::Interactive
+            };
+            let roots = resolve_agy_roots();
+            let cache_dir = xdg_cache_dir();
+            let mut stdin = io::stdin().lock();
+            let mut stdout = io::stdout().lock();
+            run_clean_empty_conversations_command(
+                &roots,
+                cache_dir.as_deref(),
+                unix_now_secs(),
+                CleanEmptyOptions {
+                    mode,
+                    min_age_secs: min_age,
+                    json,
+                },
+                &mut stdin,
+                &mut stdout,
+            )
+        }
+        Command::Conversations {
+            action: None,
             query,
             subagents,
             cwd,
@@ -502,6 +572,7 @@ fn main() -> ExitCode {
         cache_dir: cache_dir.clone(),
     };
     let agy_cli_dir = resolve_agy_cli_dir();
+    let auto_compact_override = env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE").ok();
     let runtime = StatuslineRuntime {
         session: agy_cli_dir
             .as_deref()
@@ -511,6 +582,7 @@ fn main() -> ExitCode {
         pricing: PricingSource::Effective(SyncMode::SpawnIfStale),
         now_unix_secs: unix_now_secs(),
         cost_scan_budget: ScanBudget::Deadline(Instant::now() + STATUSLINE_COST_SCAN_BUDGET),
+        auto_compact_override: auto_compact_override.as_deref(),
     };
     let mut stdout = io::stdout().lock();
     run_statusline_guarded(&input, &runtime, &cfg, &mut stdout)
@@ -609,6 +681,7 @@ mod tests {
         assert_eq!(
             conv_alias.command,
             Some(Command::Conversations {
+                action: None,
                 query: Some("cache".to_string()),
                 subagents: true,
                 cwd: true,
@@ -626,6 +699,7 @@ mod tests {
         assert_eq!(
             sessions_alias.command,
             Some(Command::Conversations {
+                action: None,
                 query: None,
                 subagents: false,
                 cwd: false,
@@ -635,6 +709,38 @@ mod tests {
                     tui: false,
                     plain: false,
                     json: true,
+                    ascii: false,
+                },
+            })
+        );
+        let clean_empty = Cli::try_parse_from([
+            "agy-statusline",
+            "conv",
+            "clean-empty",
+            "--dry-run",
+            "--min-age",
+            "0",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            clean_empty.command,
+            Some(Command::Conversations {
+                action: Some(ConversationsCommand::CleanEmpty {
+                    dry_run: true,
+                    yes: false,
+                    min_age: 0,
+                    json: true,
+                }),
+                query: None,
+                subagents: false,
+                cwd: false,
+                group: false,
+                limit: None,
+                output: OutputModeArgs {
+                    tui: false,
+                    plain: false,
+                    json: false,
                     ascii: false,
                 },
             })

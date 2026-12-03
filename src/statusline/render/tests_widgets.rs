@@ -1020,3 +1020,198 @@ fn renders_custom_orchestrator_variants_and_compaction() {
         "G4 Carbon\n"
     );
 }
+
+#[test]
+fn suppresses_zero_ai_credits_while_window_quota_is_available() {
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Default;
+    cfg.glyph_mode = GlyphMode::Unicode;
+    cfg.no_color = false;
+    cfg.smart_hide = true;
+    cfg.rows = vec![vec![WidgetId::Quota5h, WidgetId::QuotaWeekly]];
+
+    // 1) Active 5h + 7d quota with 0 AI credits: no `cr:0` suffix, stays green (ctx_ok 78).
+    let healthy_payload = StatuslinePayload {
+        model: Some(ModelInfo {
+            id: Some("gemini-4-carbon".to_string()),
+            display_name: Some("Gemini 4 Carbon".to_string()),
+            effort: None,
+        }),
+        quota: Some(BTreeMap::from([
+            (
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.80),
+                    reset_in_seconds: Some(7_200),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gemini-weekly".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.90),
+                    reset_in_seconds: Some(300_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "google_one_ai".to_string(),
+                QuotaBucket {
+                    remaining_amount: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ])),
+        ..Default::default()
+    };
+    let mut out_healthy = Vec::new();
+    write_statusline(
+        &healthy_payload,
+        &SessionMetadata::default(),
+        &GitInfo::default(),
+        &cfg,
+        &mut out_healthy,
+    )
+    .unwrap();
+    let raw_healthy = String::from_utf8(out_healthy).unwrap();
+    assert!(
+        raw_healthy.contains("\x1b[38;5;78m5h 80%"),
+        "raw_healthy: {raw_healthy:?}"
+    );
+    assert!(
+        !raw_healthy.contains("cr:0"),
+        "raw_healthy: {raw_healthy:?}"
+    );
+    assert!(
+        !raw_healthy.contains("\x1b[38;5;203m"),
+        "raw_healthy: {raw_healthy:?}"
+    );
+
+    // 2) Active 5h only + 0 AI credits: QuotaWeekly does not fall back to red `credits 0`.
+    let short_only_payload = StatuslinePayload {
+        quota: Some(BTreeMap::from([
+            (
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.80),
+                    reset_in_seconds: Some(7_200),
+                    ..Default::default()
+                },
+            ),
+            (
+                "google_one_ai".to_string(),
+                QuotaBucket {
+                    remaining_amount: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ])),
+        ..healthy_payload.clone()
+    };
+    let mut out_short = Vec::new();
+    write_statusline(
+        &short_only_payload,
+        &SessionMetadata::default(),
+        &GitInfo::default(),
+        &cfg,
+        &mut out_short,
+    )
+    .unwrap();
+    let plain_short = strip_ansi_escapes::strip_str(String::from_utf8(out_short).unwrap());
+    assert!(
+        !plain_short.contains("credits"),
+        "plain_short: {plain_short:?}"
+    );
+    assert!(
+        !plain_short.contains("cr:0"),
+        "plain_short: {plain_short:?}"
+    );
+
+    // 3) Positive low credits (25) still surface as amber `cr:25` alongside active window quota.
+    let low_credit_payload = StatuslinePayload {
+        quota: Some(BTreeMap::from([
+            (
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.80),
+                    reset_in_seconds: Some(7_200),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gemini-weekly".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.90),
+                    reset_in_seconds: Some(300_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "google_one_ai".to_string(),
+                QuotaBucket {
+                    remaining_amount: Some(25),
+                    ..Default::default()
+                },
+            ),
+        ])),
+        ..healthy_payload.clone()
+    };
+    let mut out_low = Vec::new();
+    write_statusline(
+        &low_credit_payload,
+        &SessionMetadata::default(),
+        &GitInfo::default(),
+        &cfg,
+        &mut out_low,
+    )
+    .unwrap();
+    let raw_low = String::from_utf8(out_low).unwrap();
+    assert!(
+        raw_low.contains("\x1b[38;5;220m5h 80%") && raw_low.contains("cr:25"),
+        "raw_low: {raw_low:?}"
+    );
+
+    // 4) Exhausted 5h quota (0%) + 0 AI credits surfaces bold red `cr:0`.
+    let exhausted_payload = StatuslinePayload {
+        quota: Some(BTreeMap::from([
+            (
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.0),
+                    reset_in_seconds: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gemini-weekly".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.90),
+                    reset_in_seconds: Some(300_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "google_one_ai".to_string(),
+                QuotaBucket {
+                    remaining_amount: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ])),
+        ..healthy_payload
+    };
+    let mut out_exhausted = Vec::new();
+    write_statusline(
+        &exhausted_payload,
+        &SessionMetadata::default(),
+        &GitInfo::default(),
+        &cfg,
+        &mut out_exhausted,
+    )
+    .unwrap();
+    let raw_exhausted = String::from_utf8(out_exhausted).unwrap();
+    assert!(
+        raw_exhausted.contains("\x1b[1m\x1b[38;5;203m5h 0%") && raw_exhausted.contains("cr:0"),
+        "raw_exhausted: {raw_exhausted:?}"
+    );
+}

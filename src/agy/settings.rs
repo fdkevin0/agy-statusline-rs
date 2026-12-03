@@ -7,6 +7,9 @@ use std::path::{self, Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::agy::model::{
+    display_includes_effort, normalize_effort_words, split_sanitized_model_and_effort,
+};
 use crate::sys::fmt::sanitize_inline_text;
 use crate::sys::fs::{atomic_write_preserving_mode, read_bounded_file_to_string};
 
@@ -22,8 +25,36 @@ pub(crate) struct OrchestratorSettings {
     pub(crate) executor: Option<String>,
 }
 
+impl OrchestratorSettings {
+    /// Returns `true` when both `planner` and `executor` resolve to the same model and
+    /// thinking effort (`AGY >= 1.5.17` single-agent direct execution).
+    pub(crate) fn is_degenerate_single_agent(&self) -> bool {
+        let (Some(planner), Some(executor)) = (self.planner.as_deref(), self.executor.as_deref())
+        else {
+            return false;
+        };
+        let (p_base, p_eff) = split_sanitized_model_and_effort(planner);
+        let (e_base, e_eff) = split_sanitized_model_and_effort(executor);
+        !p_base.is_empty()
+            && p_base.eq_ignore_ascii_case(&e_base)
+            && match (p_eff.as_deref(), e_eff.as_deref()) {
+                (Some(a), Some(b)) => normalize_effort_words(a) == normalize_effort_words(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 fn sanitize_optional_setting(raw: Option<&str>) -> Option<String> {
     raw.map(sanitize_inline_text).filter(|s| !s.is_empty())
+}
+
+fn combine_role_and_effort(model: Option<String>, effort: Option<String>) -> Option<String> {
+    let model = model?;
+    match effort {
+        Some(eff) if !display_includes_effort(&model, &eff) => Some(format!("{model} ({eff})")),
+        _ => Some(model),
+    }
 }
 
 #[derive(Deserialize)]
@@ -34,8 +65,14 @@ struct OrchestratorOnlySettings {
 
 fn extract_orchestrator_value(val: &Value) -> Option<OrchestratorSettings> {
     let obj = val.as_object()?;
-    let planner = sanitize_optional_setting(obj.get("planner").and_then(Value::as_str));
-    let executor = sanitize_optional_setting(obj.get("executor").and_then(Value::as_str));
+    let planner = combine_role_and_effort(
+        sanitize_optional_setting(obj.get("planner").and_then(Value::as_str)),
+        sanitize_optional_setting(obj.get("plannerEffort").and_then(Value::as_str)),
+    );
+    let executor = combine_role_and_effort(
+        sanitize_optional_setting(obj.get("executor").and_then(Value::as_str)),
+        sanitize_optional_setting(obj.get("executorEffort").and_then(Value::as_str)),
+    );
     (planner.is_some() || executor.is_some()).then_some(OrchestratorSettings { planner, executor })
 }
 
@@ -297,5 +334,26 @@ mod tests {
 
         fs::write(dir.path().join("settings.json"), r#"{"orchestrator":null}"#).unwrap();
         assert_eq!(read_orchestrator_settings(dir.path()), None);
+    }
+
+    #[test]
+    fn orchestrator_detects_single_agent_degeneration_and_separate_effort_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"orchestrator":{"planner":"Gemini 4 Carbon","plannerEffort":"xhigh","executor":"Gemini 4 Carbon (Extra High)"}}"#,
+        )
+        .unwrap();
+        let same = read_orchestrator_settings(dir.path()).unwrap();
+        assert_eq!(same.planner.as_deref(), Some("Gemini 4 Carbon (xhigh)"));
+        assert!(same.is_degenerate_single_agent());
+
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"orchestrator":{"planner":"Gemini 4 Carbon (High)","executor":"Gemini 4 Carbon (Medium)"}}"#,
+        )
+        .unwrap();
+        let diff_effort = read_orchestrator_settings(dir.path()).unwrap();
+        assert!(!diff_effort.is_degenerate_single_agent());
     }
 }
