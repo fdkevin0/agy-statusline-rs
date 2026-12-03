@@ -4,7 +4,112 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::scan::ScanDiagnostics;
+use crate::agy::protobuf::{RetryAttemptRecord, RetryStatusClass};
+
+/// Aggregated retry, error-step, and compaction-checkpoint diagnostics extracted from SQLite DBs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScanDiagnostics {
+    /// Total actionable retry attempts (excluding user cancellations).
+    #[serde(default)]
+    pub retry_count: u64,
+    /// Actionable retries classified as HTTP 429 / rate limit / quota exhaustion.
+    #[serde(default)]
+    pub retries_429: u64,
+    /// Actionable retries classified as HTTP 503 / capacity / overloaded.
+    #[serde(default)]
+    pub retries_503: u64,
+    /// Actionable retries classified as HTTP 500/502/504 upstream errors.
+    #[serde(default)]
+    pub retries_5xx: u64,
+    /// Actionable retries classified as timeouts.
+    #[serde(default)]
+    pub retries_timeout: u64,
+    /// All other actionable retries (disconnect, model output, unclassified).
+    #[serde(default)]
+    pub retries_other: u64,
+    /// Cumulative retry backoff delay in seconds.
+    #[serde(default)]
+    pub total_retry_delay_secs: f64,
+    /// Count of own error steps (`steps.step_type == 17`).
+    #[serde(default)]
+    pub error_steps: u64,
+    /// Count of own compaction checkpoint steps (`steps.step_type == 23`).
+    #[serde(default)]
+    pub compaction_steps: u64,
+}
+
+impl ScanDiagnostics {
+    /// Records one decoded [`RetryAttemptRecord`] if it represents an actionable anomaly.
+    pub fn record_retry(&mut self, attempt: &RetryAttemptRecord) {
+        if !attempt.is_anomaly() {
+            return;
+        }
+        self.retry_count = self.retry_count.saturating_add(1);
+        match attempt.status_class {
+            RetryStatusClass::RateLimit429 => {
+                self.retries_429 = self.retries_429.saturating_add(1);
+            }
+            RetryStatusClass::Capacity503 => {
+                self.retries_503 = self.retries_503.saturating_add(1);
+            }
+            RetryStatusClass::Upstream5xx => {
+                self.retries_5xx = self.retries_5xx.saturating_add(1);
+            }
+            RetryStatusClass::Timeout => {
+                self.retries_timeout = self.retries_timeout.saturating_add(1);
+            }
+            RetryStatusClass::Canceled => {}
+            RetryStatusClass::Disconnect
+            | RetryStatusClass::ModelOutput
+            | RetryStatusClass::Other => {
+                self.retries_other = self.retries_other.saturating_add(1);
+            }
+        }
+        if let Some(delay) = attempt
+            .retry_delay_secs
+            .filter(|d| d.is_finite() && *d > 0.0)
+        {
+            self.total_retry_delay_secs += delay;
+        }
+    }
+
+    /// Records one own error step (`steps.step_type == 17`).
+    pub fn record_error_step(&mut self) {
+        self.error_steps = self.error_steps.saturating_add(1);
+    }
+
+    /// Records one own compaction checkpoint step (`steps.step_type == 23`).
+    pub fn record_compaction_step(&mut self) {
+        self.compaction_steps = self.compaction_steps.saturating_add(1);
+    }
+
+    /// Merges another [`ScanDiagnostics`] accumulator into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        self.retry_count = self.retry_count.saturating_add(other.retry_count);
+        self.retries_429 = self.retries_429.saturating_add(other.retries_429);
+        self.retries_503 = self.retries_503.saturating_add(other.retries_503);
+        self.retries_5xx = self.retries_5xx.saturating_add(other.retries_5xx);
+        self.retries_timeout = self.retries_timeout.saturating_add(other.retries_timeout);
+        self.retries_other = self.retries_other.saturating_add(other.retries_other);
+        if other.total_retry_delay_secs.is_finite() && other.total_retry_delay_secs > 0.0 {
+            self.total_retry_delay_secs += other.total_retry_delay_secs;
+        }
+        self.error_steps = self.error_steps.saturating_add(other.error_steps);
+        self.compaction_steps = self.compaction_steps.saturating_add(other.compaction_steps);
+    }
+
+    /// Count of non-429, non-503 actionable retries (`5xx + timeout + other`).
+    pub fn retries_non_429_503(&self) -> u64 {
+        self.retries_5xx
+            .saturating_add(self.retries_timeout)
+            .saturating_add(self.retries_other)
+    }
+
+    /// Returns `true` when no retries, error steps, or compaction checkpoints were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.retry_count == 0 && self.error_steps == 0 && self.compaction_steps == 0
+    }
+}
 
 /// Serializable window summary for a single quota pool in `stats --json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -416,8 +521,29 @@ pub struct ConversationStatsReport {
     pub diagnostics: ConversationDiagnostics,
 }
 
-/// Lightweight historical conversation metadata row (`agy-statusline conversations`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Normalized non-idle conversation run status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationStatus {
+    Running,
+    Killed,
+}
+
+impl ConversationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+/// Historical conversation summary row (`agy-statusline conversations`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConversationListItem {
     /// Canonical lowercase conversation UUID.
     pub conversation_id: String,
@@ -427,18 +553,70 @@ pub struct ConversationListItem {
     pub title: Option<String>,
     /// Basename of the primary workspace directory, if recorded.
     pub workspace: Option<String>,
+    /// Full workspace directory paths associated with this conversation (including multi-root workspaces).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_paths: Vec<String>,
     /// Agent name from `conversation_summaries.db`, if recorded.
     pub agent_name: Option<String>,
     /// Parent conversation UUID when this conversation is a descendant subagent.
     pub parent_conversation_id: Option<String>,
+    /// Subagent nesting depth (`> 0` for descendant conversations), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nesting_depth: Option<u32>,
     /// Count of descendant subagent conversation databases linked to this conversation.
     pub subagent_count: usize,
     /// Recorded step count from `conversation_summaries.db`, if available.
     pub step_count: Option<u64>,
+    /// Normalized conversation run status (`"running"` or `"killed"`), omitted when idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ConversationStatus>,
     /// Last modification Unix timestamp in seconds.
     pub last_modified_secs: i64,
     /// Last modification timestamp formatted in host local time (`YYYY-MM-DD HH:MM`).
     pub last_modified_local: String,
     /// Conversation SQLite file size in bytes.
     pub db_size_bytes: u64,
+    /// Primary model display name (highest token usage across main + descendant subagents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Distinct model display names used across main + descendant subagents (sorted by tokens desc).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Deduplicated billable LLM turns across main + descendant subagents.
+    #[serde(default)]
+    pub turns: u64,
+    /// Total tokens (`input + cache_read + cache_write + output`) across main + descendant subagents.
+    #[serde(default)]
+    pub total_tokens: u64,
+    /// Peak single-turn prompt context size (`input + cache_read + cache_write`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_context_tokens: Option<u64>,
+    /// Prompt cache hit percentage (`0.0..=100.0`), if any prompt tokens exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+    /// Estimated total cost in USD across priced turns (main + descendant subagents), if priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_usd: Option<f64>,
+    /// Count of billable turns without a price entry or native cost.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
+    /// Elapsed seconds between first and last turn timestamps, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// Aggregated retry, error-step, and compaction diagnostics across main + descendant subagents.
+    #[serde(default, skip_serializing_if = "ScanDiagnostics::is_empty")]
+    pub diagnostics: ScanDiagnostics,
+}
+
+impl ConversationListItem {
+    /// Returns `true` for pre-allocated idle draft sessions that have no turns, steps,
+    /// title/preview, subagents, active/killed status, or diagnostics.
+    pub fn is_empty_session(&self) -> bool {
+        self.turns == 0
+            && self.step_count.unwrap_or(0) == 0
+            && self.subagent_count == 0
+            && self.title.is_none()
+            && self.status.is_none()
+            && self.diagnostics.is_empty()
+    }
 }

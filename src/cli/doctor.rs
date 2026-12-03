@@ -13,13 +13,13 @@ use serde_json::Value;
 use crate::agy::db::{is_safe_sqlite_file, is_valid_uuid};
 use crate::agy::hub::{fetch_or_load_quota_snapshot, HubQuotaResult};
 use crate::agy::paths::{resolve_agy_daemon_dirs, resolve_agy_roots};
+use crate::agy::quota::view::{
+    format_quota_pct, summarize_quota_pools_with_history, CreditSeverity, QuotaView,
+};
 use crate::agy::quota::{inspect_quota_snapshot_file, SnapshotFileState};
 use crate::agy::settings::read_settings_object;
 use crate::config::layout::try_load_layout_config;
 use crate::stats::{inspect_pricing_cache, MODELS_DEV_CACHE_FILE};
-use crate::statusline::metrics::{
-    format_quota_pct, summarize_quota_pools_with_history, CreditSeverity, QuotaView,
-};
 use crate::statusline::render::write_statusline;
 use crate::statusline::{sample_preview_git, sample_preview_metadata, sample_preview_payload};
 use crate::sys::fmt::{format_duration_compact, sanitize_inline_text};

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::stats::{ConversationSort, StatsMetric, StatsTuiPrefs, TurnSort};
+use super::prefs::{ConversationSort, StatsMetric, StatsTuiPrefs, TurnSort};
 use crate::sys::fs::{atomic_write, read_bounded_file_to_string};
 
 /// Maximum size accepted when loading `config.json`.
@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn stats_tui_prefs_persist_without_breaking_presets_custom_layout_or_corrupt_files() {
-        use crate::stats::{ConversationSortField, SortDir, TurnSortField};
+        use super::super::prefs::{ConversationSortField, SortDir, TurnSortField};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");

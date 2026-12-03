@@ -25,7 +25,7 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 | `agy-statusline apply` | Register `statusLine` in `<agy_cli_dir>/settings.json`, preserving existing keys (e.g. `padding`), Unix file mode, and invoked launcher symlink. Flags: `-y`/`--yes`, `--stack`/`--replace`, or `--disable` (sets `enabled = false`). |
 | `agy-statusline doctor` | Inspect `config.json`, `NO_COLOR`, `agy --version`, `git`/`curl`, AGY hook wiring, all AGY roots' `conversations/*.db` counts, pricing cache, live Hub RPC / cached `quota_snapshot.json` pools & AI credits, and render a live sample preview. |
 | `agy-statusline stats [<CONVERSATION_ID>]` | Local CLI + Desktop usage dashboard in host local timezone (interactive TUI on a TTY). Flags: `--days <N>` (`>= 1`, global only), `--metric <total\|cost\|io\|output\|turns>` (non-JSON), `--all` (all turns statically for a single conversation), `--tui\|--plain\|--json`, `--ascii`. `<CONVERSATION_ID>` accepts a full UUID or unique `>=4`-char hex prefix. |
-| `agy-statusline conversations [QUERY]` | *(Aliases: `conv`, `sessions`)* Full-screen fuzzy conversation browser (interactive TUI on a TTY). Flags: `--subagents`, `--limit <N>` (`>= 1`, non-TUI), `--tui\|--plain\|--json`, `--ascii`. |
+| `agy-statusline conversations [QUERY]` | *(Aliases: `conv`, `sessions`)* Full-screen fuzzy conversation browser (interactive TUI on a TTY). Flags: `--subagents`, `--cwd` (current dir + Git worktrees), `--group` (group by workspace), `--limit <N>` (`>= 1`, non-TUI), `--tui\|--plain\|--json`, `--ascii`. |
 | `agy-statusline pricing [status\|sync]` | Show pricing cache status (`status`, default) or refresh from `models.dev` (`sync`, or `sync --if-stale` to refresh only when missing/expired past 24h TTL). |
 | `agy-statusline version` | Print `agy-statusline <version>` (also `--version` / `-V`). |
 
@@ -130,14 +130,14 @@ Requires **Antigravity CLI `>= 1.5.15`** (and **Antigravity Desktop `>= 2.35.0`*
 
 ### Conversations Browser & Detail (`conversations` / `stats <ID>`)
 
-Both screens watch local SQLite `.db` / `-wal` metadata (`● Live`) and persist sort orders (`conv_list_sort`, `conv_turn_sort`).
+Both screens watch local SQLite `.db` / `-wal` changes (`● Live` — Conversations uses an event-driven OS filesystem watcher with debounce; Detail checks metadata fingerprints) and persist sort orders (`conv_list_sort`, `conv_turn_sort`).
 
 | Screen | Action | Keyboard / Mouse |
 | :--- | :--- | :--- |
-| **Conversations** | Search & filter | `/` or click search bar (`Ctrl+N/P`/`↑↓` select while typing, `Enter` open, `Esc` exit search), click `(Esc clear)`, `a` subagents, `f` / click `[Src:...]` source |
-| **Conversations** | Sort, open & return | `s`/`S` or click any column header (`Modified`, `ID`, `Title`, `Workspace`, `Steps`, `Sub`, `Src`); `Enter` or re-click selected row to inspect; `r` reload; `b`/`Esc` back; `q` quit |
+| **Conversations** | Search & filter | `/` or click search bar (`Ctrl+N/P`/`↑↓` select while typing, `Enter` open, `Esc` exit search), fuzzy-matches title, model, workspace, status, or ID; click `(Esc clear)`, `w` / click `[Cwd:...]` current directory + Git worktree filter, `W` group by workspace, `a` subagents, `f` / click `[Src:...]` source |
+| **Conversations** | Sort, copy & open | `s`/`S` or click any column header (`Modified`, `ID`, `Title`, `Model`, `Workspace`, `Turns`, `Tokens`, `Hit%`, `Cost`, `Dur`, `Sub`, `Src`); `y` or click `y Copy` to copy full UUID (OSC 52 + native clipboard); `Enter` or re-click selected row to inspect; `r` reload; `b`/`Esc` back; `q` quit |
 | **Detail** | Sort & inspect turns | `↑↓`/`jk`/`PgUp`/`PgDn`/`g`/`G` or wheel/click; `s`/`S` or click any column header (`#`, `Time`, `Model`, `Ctx`, `Input`, `Cache`, `Out`, `Hit%`, `tok/s`, `TTFT`, `Cost`) or header sort pill (right-click cycles field); auto-follows tail in `# ↑` mode |
-| **Detail** | Filter & navigate | `m` or click `N miss` KPI badge / `Misses` pill; `Tab` switch to `3. Models / Subagents`; `v` or click title to toggle; `Enter` or re-click row to cross-filter; `Esc` or click `×` pills to clear; `c` Conversations; `r` refresh; `b` back; `q` quit |
+| **Detail** | Filter, copy & navigate | `m` or click `N miss` KPI badge / `Misses` pill; `Tab` switch to `3. Models / Subagents`; `v` or click title to toggle; `Enter` or re-click row to cross-filter; `y` or click `y Copy ID` to copy root UUID (or selected subagent UUID when focused on `Subagents`); `Esc` or click `×` pills to clear; `c` Conversations; `r` refresh; `b` back; `q` quit |
 
 ## Pricing, Storage & Cache Files
 

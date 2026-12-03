@@ -24,8 +24,8 @@ use agy_statusline::config::layout::{
 };
 use agy_statusline::stats::{
     run_conversation_stats_command, run_conversation_stats_tui, run_conversations_command,
-    run_conversations_tui, run_pricing_command, run_stats_command, run_stats_tui, ScanBudget,
-    StatsMetric, StatsOptions, StatsTuiPrefs, SyncMode,
+    run_conversations_tui, run_pricing_command, run_stats_command, run_stats_tui,
+    ConversationsViewOptions, ScanBudget, StatsMetric, StatsOptions, StatsTuiPrefs, SyncMode,
 };
 use agy_statusline::statusline::git::SystemGitProbe;
 use agy_statusline::statusline::{
@@ -108,13 +108,21 @@ enum Command {
     /// Browse and search historical conversations, then inspect per-turn stats (launches interactive TUI on a TTY)
     #[command(visible_aliases = ["conv", "sessions"])]
     Conversations {
-        /// Optional initial search query (matches title, workspace, agent name, or ID)
+        /// Optional initial search query (matches title, model, workspace, status, or ID)
         #[arg(value_name = "QUERY")]
         query: Option<String>,
 
         /// Include descendant subagent conversations
         #[arg(long)]
         subagents: bool,
+
+        /// Restrict to conversations associated with the current directory (or its Git worktrees)
+        #[arg(long)]
+        cwd: bool,
+
+        /// Group conversations by workspace directory
+        #[arg(long)]
+        group: bool,
 
         /// Maximum number of conversations to print in static/JSON output (implies non-interactive)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "tui")]
@@ -348,10 +356,17 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
         Command::Conversations {
             query,
             subagents,
+            cwd,
+            group,
             limit,
             output,
         } => {
             let ctx = resolve_stats_context(None)?;
+            let current_dir = if cwd {
+                Some(env::current_dir()?)
+            } else {
+                env::current_dir().ok()
+            };
             let opts = StatsOptions {
                 cache_dir: ctx.cache_dir.as_deref(),
                 daemon_dirs: &ctx.daemon_dirs,
@@ -361,11 +376,18 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 ascii: output.ascii,
                 now_unix_secs: unix_now_secs(),
             };
+            let view = ConversationsViewOptions {
+                query: query.as_deref(),
+                show_subagents: subagents,
+                current_dir: current_dir.as_deref(),
+                cwd_only: cwd,
+                group_by_workspace: group,
+                limit: limit.map(|n| n as usize),
+            };
             if output.is_interactive(limit.is_some()) {
                 run_conversations_tui(
                     &ctx.roots,
-                    query.as_deref(),
-                    subagents,
+                    &view,
                     &opts,
                     ctx.prefs,
                     make_prefs_saver(ctx.config_path),
@@ -373,15 +395,7 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 return Ok(());
             }
             let mut stdout = io::stdout().lock();
-            run_conversations_command(
-                &ctx.roots,
-                query.as_deref(),
-                subagents,
-                limit.map(|n| n as usize),
-                &opts,
-                output.json,
-                &mut stdout,
-            )
+            run_conversations_command(&ctx.roots, &view, &opts, output.json, &mut stdout)
         }
         Command::Config(args) => {
             let config_path = xdg_config_dir()?.join("config.json");
@@ -585,6 +599,8 @@ mod tests {
             "conv",
             "cache",
             "--subagents",
+            "--cwd",
+            "--group",
             "--limit",
             "10",
         ])
@@ -594,6 +610,8 @@ mod tests {
             Some(Command::Conversations {
                 query: Some("cache".to_string()),
                 subagents: true,
+                cwd: true,
+                group: true,
                 limit: Some(10),
                 output: OutputModeArgs {
                     tui: false,
@@ -609,6 +627,8 @@ mod tests {
             Some(Command::Conversations {
                 query: None,
                 subagents: false,
+                cwd: false,
+                group: false,
                 limit: None,
                 output: OutputModeArgs {
                     tui: false,

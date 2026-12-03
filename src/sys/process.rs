@@ -1,6 +1,6 @@
 //! Bounded subprocess execution helpers (strict byte caps and wall-clock timeout).
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -118,6 +118,34 @@ pub(crate) fn run_command_stdout_bounded(
     }
 }
 
+/// Spawns `cmd` with piped stdin and null stdout/stderr, writes `stdin_bytes`, closes stdin,
+/// and waits up to `timeout` for the child to exit.
+pub(crate) fn run_command_stdin_bounded(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<ExitStatus, BoundedCommandError> {
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(BoundedCommandError::Io)?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(stdin_bytes) {
+            kill_and_reap(&mut child);
+            return Err(BoundedCommandError::Io(err));
+        }
+    }
+
+    match wait_child_bounded(&mut child, deadline) {
+        Some(status) => Ok(status),
+        None => Err(BoundedCommandError::TimedOut),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -169,6 +197,30 @@ mod tests {
         let mut cmd = sh_command("exec sleep 30");
         let err = run_command_stdout_bounded(&mut cmd, Duration::from_millis(50), 64).unwrap_err();
 
+        assert!(matches!(err, BoundedCommandError::TimedOut));
+    }
+
+    #[test]
+    fn delivers_stdin_and_enforces_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("captured.txt");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat > \"$1\"", "_", out_path.to_str().unwrap()]);
+        let status = run_command_stdin_bounded(
+            &mut cmd,
+            b"8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&out_path).unwrap(),
+            "8d0371e1-5a05-423b-a8bc-ed75995f9a8b"
+        );
+
+        let mut slow_cmd = sh_command("exec sleep 30");
+        let err = run_command_stdin_bounded(&mut slow_cmd, b"hello", Duration::from_millis(50))
+            .unwrap_err();
         assert!(matches!(err, BoundedCommandError::TimedOut));
     }
 }

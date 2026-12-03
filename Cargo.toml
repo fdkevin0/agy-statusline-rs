@@ -18,6 +18,7 @@ bundled = ["rusqlite/bundled"]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 crossterm = "0.29"
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 nucleo-matcher = "0.3"
 prost = "0.14"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
