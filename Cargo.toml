@@ -1,6 +1,6 @@
 [package]
 name = "agy-statusline"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Safe Rust statusline and local usage analytics CLI/TUI for Antigravity CLI (agy) with quota pacing, scan cache, git worktree awareness, and a 3-pane configurator."
 license = "MIT"
