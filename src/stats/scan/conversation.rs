@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use super::{
     bfs_descendant_ids, db_file_fingerprint, deduplicate_parent_priority_turns,
-    discover_sqlite_db_targets, extract_sqlite_db_data, merge_raw_turn, table_columns,
-    valid_decode_speed, valid_ttft_secs, DbFileFingerprint, RawTurn, TurnPricer,
+    discover_sqlite_db_targets, extract_sqlite_db_data, merge_raw_turn,
+    scan_sqlite_targets_indexed, table_columns, valid_decode_speed, valid_ttft_secs,
+    DbFileFingerprint, RawTurn, ScanDiagnostics, ScannedDbData, TurnPricer, STATS_SCAN_CACHE_FILE,
 };
 use crate::agy::db::{
     compute_median, is_safe_sqlite_file, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
@@ -18,8 +19,8 @@ use crate::stats::metric::{cache_hit_pct, StatsMetric};
 use crate::stats::pricing::{round_usd_6, PricingCatalog};
 use crate::stats::{
     finalize_models, ConversationDiagnostics, ConversationListItem, ConversationStatsReport,
-    ConversationTurnStats, ModelAccumulator, PeriodSummary, SqliteStats, SubagentConversationStats,
-    UsageDelta,
+    ConversationStatus, ConversationTurnStats, ModelAccumulator, PeriodSummary, SqliteStats,
+    SubagentConversationStats, UsageDelta,
 };
 use crate::sys::fmt::sanitize_inline_text;
 use crate::sys::fs::modified_timestamp;
@@ -88,7 +89,7 @@ struct RootWatchFingerprint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::stats) struct ConversationsListFingerprint {
     roots: Vec<RootWatchFingerprint>,
-    dbs: Vec<(String, Option<i64>, u64)>,
+    dbs: Vec<(String, Option<DbFileFingerprint>)>,
 }
 
 /// Computes a zero-SQLite-open change fingerprint across all AGY roots' conversation lists.
@@ -108,10 +109,9 @@ pub(in crate::stats) fn conversations_list_fingerprint(
             }
         })
         .collect();
-    // `list_conversations` reads only `conversation_summaries.db` plus each DB's mtime & size.
-    let mut dbs: Vec<(String, Option<i64>, u64)> = discover_sqlite_db_targets(roots)
+    let mut dbs: Vec<(String, Option<DbFileFingerprint>)> = discover_sqlite_db_targets(roots)
         .into_iter()
-        .map(|t| (t.conversation_id, t.db_mtime_secs, t.db_size_bytes))
+        .map(|t| (t.conversation_id, db_file_fingerprint(&t.path)))
         .collect();
     dbs.sort_by(|a, b| a.0.cmp(&b.0));
     ConversationsListFingerprint {
@@ -221,9 +221,12 @@ struct IndexedSummaryRow {
     title: Option<String>,
     preview: Option<String>,
     workspace: Option<String>,
+    workspace_paths: Vec<String>,
     agent_name: Option<String>,
     parent_conversation_id: Option<String>,
+    nesting_depth: Option<u32>,
     step_count: Option<u64>,
+    status: Option<ConversationStatus>,
     last_modified_secs: Option<i64>,
 }
 
@@ -244,20 +247,52 @@ fn parse_summary_timestamp_secs(raw: Option<String>) -> Option<i64> {
     }
 }
 
-fn extract_workspace_basename(raw_uris: Option<String>) -> Option<String> {
-    let raw = raw_uris?;
-    let uris = serde_json::from_str::<Vec<String>>(&raw).ok()?;
+fn extract_workspace_info(raw_uris: Option<String>) -> (Option<String>, Vec<String>) {
+    let Some(raw) = raw_uris else {
+        return (None, Vec::new());
+    };
+    let Ok(uris) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return (None, Vec::new());
+    };
+    let mut primary_name: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
     for uri in uris {
         let trimmed = uri.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             continue;
         }
         let path_part = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        if let Some(name) = path_part.rsplit('/').find(|seg| !seg.is_empty()) {
-            return sanitize_summary_text(Some(name.to_string()));
+        let Some(clean_path) = sanitize_summary_text(Some(path_part.to_string())) else {
+            continue;
+        };
+        if primary_name.is_none() {
+            if let Some(name) = path_part.rsplit('/').find(|seg| !seg.is_empty()) {
+                primary_name = sanitize_summary_text(Some(name.to_string()));
+            }
+        }
+        if !paths.contains(&clean_path) {
+            paths.push(clean_path);
         }
     }
-    None
+    (primary_name, paths)
+}
+
+fn normalize_conversation_status(
+    raw_status: Option<String>,
+    not_fully_idle: bool,
+    killed: bool,
+) -> Option<ConversationStatus> {
+    let is_running = not_fully_idle
+        || raw_status
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("CASCADE_RUN_STATUS_RUNNING"));
+    if is_running {
+        Some(ConversationStatus::Running)
+    } else if killed {
+        Some(ConversationStatus::Killed)
+    } else {
+        None
+    }
 }
 
 fn load_conversation_summaries(
@@ -287,7 +322,7 @@ fn load_conversation_summaries(
         }
     };
     let sql = format!(
-        "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
+        "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
         col_or("title", "''"),
         col_or("preview", "''"),
         col_or("workspace_uris", "''"),
@@ -295,6 +330,10 @@ fn load_conversation_summaries(
         col_or("parent_conversation_id", "''"),
         col_or("step_count", "NULL"),
         col_or("last_modified_time", "''"),
+        col_or("status", "''"),
+        col_or("not_fully_idle", "0"),
+        col_or("killed", "0"),
+        col_or("nesting_depth", "0"),
     );
 
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -320,21 +359,37 @@ fn load_conversation_summaries(
             .flatten()
             .filter(|&v| v > 0)
             .map(|v| v as u64);
+        let (workspace, workspace_paths) =
+            extract_workspace_info(row.get::<_, Option<String>>(3).ok().flatten());
+        let not_fully_idle = row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0) != 0;
+        let killed = row.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0) != 0;
+        let status = normalize_conversation_status(
+            row.get::<_, Option<String>>(8).ok().flatten(),
+            not_fully_idle,
+            killed,
+        );
+        let nesting_depth = row
+            .get::<_, Option<i64>>(11)
+            .ok()
+            .flatten()
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok());
         out.insert(
             lower_id,
             IndexedSummaryRow {
                 title: sanitize_summary_text(row.get::<_, Option<String>>(1).ok().flatten()),
                 preview: sanitize_summary_text(row.get::<_, Option<String>>(2).ok().flatten()),
-                workspace: extract_workspace_basename(
-                    row.get::<_, Option<String>>(3).ok().flatten(),
-                ),
+                workspace,
+                workspace_paths,
                 agent_name: sanitize_summary_text(row.get::<_, Option<String>>(4).ok().flatten()),
                 parent_conversation_id: sanitize_summary_text(
                     row.get::<_, Option<String>>(5).ok().flatten(),
                 )
                 .filter(|p| is_valid_uuid(p))
                 .map(|p| p.to_ascii_lowercase()),
+                nesting_depth,
                 step_count,
+                status,
                 last_modified_secs: parse_summary_timestamp_secs(
                     row.get::<_, Option<String>>(7).ok().flatten(),
                 ),
@@ -344,18 +399,167 @@ fn load_conversation_summaries(
     out
 }
 
+#[derive(Default)]
+struct RolledUpConversationUsage {
+    model: Option<String>,
+    models: Vec<String>,
+    turns: u64,
+    total_tokens: u64,
+    peak_context_tokens: Option<u64>,
+    cache_hit_pct: Option<f64>,
+    priced_usd: Option<f64>,
+    unpriced_requests: u64,
+    duration_secs: Option<u64>,
+    diagnostics: ScanDiagnostics,
+}
+
+fn rollup_conversation_usage(
+    main_idx: usize,
+    descendant_indices: &[usize],
+    scanned_slots: &[Option<ScannedDbData>],
+    pricer: &TurnPricer<'_, '_>,
+) -> RolledUpConversationUsage {
+    let mut diagnostics = scanned_slots[main_idx]
+        .as_ref()
+        .map(|d| d.diagnostics)
+        .unwrap_or_default();
+
+    let owned_deduped: Vec<RawTurn>;
+    let turns_slice: &[RawTurn] = if descendant_indices.is_empty() {
+        scanned_slots[main_idx]
+            .as_ref()
+            .map_or(&[], |d| d.turns.as_slice())
+    } else {
+        let mut combined: Vec<(bool, RawTurn)> = Vec::new();
+        if let Some(main_data) = scanned_slots[main_idx].as_ref() {
+            combined.extend(main_data.turns.iter().cloned().map(|t| (false, t)));
+        }
+        for &desc_idx in descendant_indices {
+            if let Some(desc_data) = scanned_slots[desc_idx].as_ref() {
+                diagnostics.merge(&desc_data.diagnostics);
+                combined.extend(desc_data.turns.iter().cloned().map(|t| (true, t)));
+            }
+        }
+        owned_deduped = deduplicate_parent_priority_turns(
+            combined,
+            |(_, turn)| turn,
+            |(is_sub, _)| *is_sub,
+            |existing, (_, turn)| merge_raw_turn(&mut existing.1, turn),
+        )
+        .into_iter()
+        .map(|(_, turn)| turn)
+        .collect();
+        &owned_deduped
+    };
+
+    let mut turns = 0u64;
+    let mut input_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_write_tokens = 0u64;
+    let mut total_tokens = 0u64;
+    let mut peak_context_tokens: Option<u64> = None;
+    let mut priced_usd = 0.0f64;
+    let mut priced_requests = 0u64;
+    let mut unpriced_requests = 0u64;
+    let mut first_ts: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+    let mut model_totals: HashMap<String, (u64, i64)> = HashMap::new();
+
+    for turn in turns_slice {
+        if !turn.has_billable_usage() {
+            continue;
+        }
+        turns += 1;
+        if let Some(ts) = turn.ts_secs {
+            first_ts = Some(first_ts.map_or(ts, |prev| prev.min(ts)));
+            last_ts = Some(last_ts.map_or(ts, |prev| prev.max(ts)));
+        }
+        let prompt_tokens = turn
+            .input_tokens
+            .saturating_add(turn.cache_read_tokens)
+            .saturating_add(turn.cache_write_tokens);
+        if prompt_tokens > 0 {
+            peak_context_tokens =
+                Some(peak_context_tokens.map_or(prompt_tokens, |prev| prev.max(prompt_tokens)));
+        }
+        let turn_total = prompt_tokens.saturating_add(turn.output_tokens);
+        input_tokens = input_tokens.saturating_add(turn.input_tokens);
+        cache_read_tokens = cache_read_tokens.saturating_add(turn.cache_read_tokens);
+        cache_write_tokens = cache_write_tokens.saturating_add(turn.cache_write_tokens);
+        total_tokens = total_tokens.saturating_add(turn_total);
+
+        let resolved = pricer.price_turn(turn);
+        match resolved.cost_usd {
+            Some(usd) => {
+                priced_usd += usd;
+                priced_requests += 1;
+            }
+            None => unpriced_requests += 1,
+        }
+        let entry = model_totals.entry(resolved.model_group).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(turn_total);
+        if let Some(ts) = turn.ts_secs {
+            entry.1 = entry.1.max(ts);
+        }
+    }
+
+    let mut ranked_models: Vec<(String, u64, i64)> = model_totals
+        .into_iter()
+        .map(|(name, (tok, ts))| (name, tok, ts))
+        .collect();
+    ranked_models.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let models: Vec<String> = ranked_models.into_iter().map(|(name, _, _)| name).collect();
+    let model = models.first().cloned();
+    let duration_secs = match (first_ts, last_ts) {
+        (Some(a), Some(b)) if b >= a => Some((b - a) as u64),
+        _ => None,
+    };
+
+    RolledUpConversationUsage {
+        model,
+        models,
+        turns,
+        total_tokens,
+        peak_context_tokens,
+        cache_hit_pct: cache_hit_pct(input_tokens, cache_read_tokens, cache_write_tokens),
+        priced_usd: (priced_requests > 0).then(|| round_usd_6(priced_usd)),
+        unpriced_requests,
+        duration_secs,
+        diagnostics,
+    }
+}
+
 /// Lists all discoverable historical conversations across `roots`, enriched from
-/// `conversation_summaries.db` and sorted newest first (without opening individual turn DBs).
+/// `conversation_summaries.db` and `stats_scan_cache.json` (incrementally scanning
+/// missing/stale DBs and rolling up main + descendant subagent usage), sorted newest first.
 pub(in crate::stats) fn list_conversations(
     roots: &[(&'static str, PathBuf)],
     tz: &TimeZoneSpec,
+    cache_dir: Option<&Path>,
+    pricing: &PricingCatalog,
 ) -> Vec<ConversationListItem> {
+    let targets = discover_sqlite_db_targets(roots);
+    let cache_path = cache_dir.map(|d| d.join(STATS_SCAN_CACHE_FILE));
+    let (scanned_slots, _, _) = scan_sqlite_targets_indexed(&targets, cache_path.as_deref());
+    let pricer = TurnPricer::build(
+        pricing,
+        scanned_slots
+            .iter()
+            .flatten()
+            .flat_map(|data| data.turns.iter()),
+    );
+
     let mut summaries_by_root: HashMap<PathBuf, HashMap<String, IndexedSummaryRow>> =
         HashMap::new();
+    let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(targets.len());
     let mut parent_links: HashMap<String, String> = HashMap::new();
-    let mut items = Vec::new();
+    let mut items: Vec<ConversationListItem> = Vec::with_capacity(targets.len());
 
-    for target in discover_sqlite_db_targets(roots) {
+    for (idx, target) in targets.iter().enumerate() {
         let summaries = summaries_by_root
             .entry(target.root.clone())
             .or_insert_with(|| load_conversation_summaries(&target.root, None));
@@ -376,24 +580,31 @@ pub(in crate::stats) fn list_conversations(
             String::new()
         };
 
+        id_to_idx.insert(target.conversation_id.clone(), idx);
         items.push(ConversationListItem {
-            conversation_id: target.conversation_id,
+            conversation_id: target.conversation_id.clone(),
             source: target.source.to_string(),
             title,
             workspace: indexed.and_then(|s| s.workspace.clone()),
+            workspace_paths: indexed.map_or_else(Vec::new, |s| s.workspace_paths.clone()),
             agent_name: indexed.and_then(|s| s.agent_name.clone()),
             parent_conversation_id: parent_id,
+            nesting_depth: indexed.and_then(|s| s.nesting_depth),
             subagent_count: 0,
             step_count: indexed.and_then(|s| s.step_count),
+            status: indexed.and_then(|s| s.status),
             last_modified_secs,
             last_modified_local,
             db_size_bytes: target.db_size_bytes,
+            ..Default::default()
         });
     }
 
-    // Attribute each child DB to every ancestor (depth <= 8, cycle-safe) so root rows display total subagent count.
-    let mut sub_counts: HashMap<String, usize> = HashMap::new();
-    for item in &items {
+    // Attribute each child DB to every ancestor (depth <= 8, cycle-safe) for both subagent count
+    // and main + descendant usage/diagnostic rollup, and inherit ancestor workspace info when empty.
+    let mut descendants_by_idx: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    let mut inherited_ws: Vec<Option<(Option<String>, Vec<String>)>> = vec![None; items.len()];
+    for (child_idx, item) in items.iter().enumerate() {
         let mut visited: HashSet<&str> = HashSet::from([item.conversation_id.as_str()]);
         let mut cursor = item.parent_conversation_id.as_deref();
         let mut depth = 0usize;
@@ -401,17 +612,47 @@ pub(in crate::stats) fn list_conversations(
             if depth >= 8 || !visited.insert(parent) {
                 break;
             }
-            *sub_counts.entry(parent.to_string()).or_insert(0) += 1;
+            if let Some(&ancestor_idx) = id_to_idx.get(parent) {
+                descendants_by_idx[ancestor_idx].push(child_idx);
+                if item.workspace_paths.is_empty()
+                    && inherited_ws[child_idx].is_none()
+                    && (!items[ancestor_idx].workspace_paths.is_empty()
+                        || items[ancestor_idx].workspace.is_some())
+                {
+                    inherited_ws[child_idx] = Some((
+                        items[ancestor_idx].workspace.clone(),
+                        items[ancestor_idx].workspace_paths.clone(),
+                    ));
+                }
+            }
             cursor = parent_links.get(parent).map(String::as_str);
             depth += 1;
         }
     }
-    for item in &mut items {
-        if let Some(&cnt) = sub_counts.get(&item.conversation_id) {
-            item.subagent_count = cnt;
+
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let Some((ws_name, ws_paths)) = inherited_ws[idx].take() {
+            if item.workspace.is_none() {
+                item.workspace = ws_name;
+            }
+            item.workspace_paths = ws_paths;
         }
+        let desc = &descendants_by_idx[idx];
+        item.subagent_count = desc.len();
+        let rolled = rollup_conversation_usage(idx, desc, &scanned_slots, &pricer);
+        item.model = rolled.model;
+        item.models = rolled.models;
+        item.turns = rolled.turns;
+        item.total_tokens = rolled.total_tokens;
+        item.peak_context_tokens = rolled.peak_context_tokens;
+        item.cache_hit_pct = rolled.cache_hit_pct;
+        item.priced_usd = rolled.priced_usd;
+        item.unpriced_requests = rolled.unpriced_requests;
+        item.duration_secs = rolled.duration_secs;
+        item.diagnostics = rolled.diagnostics;
     }
 
+    items.retain(|it| !it.is_empty_session());
     items.sort_by(|a, b| {
         b.last_modified_secs
             .cmp(&a.last_modified_secs)
@@ -1062,15 +1303,23 @@ mod tests {
             .unwrap();
         drop(sum_conn);
 
+        let pricing = PricingCatalog::load_effective_with(
+            None,
+            crate::stats::pricing::SyncMode::Offline,
+            0,
+            crate::stats::pricing::DEFAULT_PRICING_TTL_SECS,
+            |_| unreachable!(),
+        );
         let roots = [("cli", cli_root)];
         let tz = TimeZoneSpec::fixed_offset(8 * 3_600);
-        let items = list_conversations(&roots, &tz);
+        let items = list_conversations(&roots, &tz, None, &pricing);
 
         assert_eq!(items.len(), 3);
         // Sorted newest first: root_b (09:30Z -> 17:30+08) > child_a (08:01Z) > root_a (08:00Z).
         assert_eq!(items[0].conversation_id, root_b);
         assert_eq!(items[0].title.as_deref(), Some("Fallback Preview"));
         assert_eq!(items[0].workspace.as_deref(), Some("demo"));
+        assert_eq!(items[0].workspace_paths, vec!["/work/demo".to_string()]);
         assert_eq!(items[0].last_modified_local, "2026-11-24 17:30");
         assert_eq!(items[0].step_count, Some(10));
         assert_eq!(items[0].subagent_count, 0);
@@ -1086,13 +1335,6 @@ mod tests {
         assert_eq!(items[2].step_count, Some(42));
 
         // Single-conversation report shares the same `title -> preview` fallback as list_conversations.
-        let pricing = PricingCatalog::load_effective_with(
-            None,
-            crate::stats::pricing::SyncMode::Offline,
-            0,
-            crate::stats::pricing::DEFAULT_PRICING_TTL_SECS,
-            |_| unreachable!(),
-        );
         let root_b_report = collect_conversation_stats_report(
             &roots,
             "33333333",
@@ -1124,7 +1366,7 @@ mod tests {
             )
             .unwrap();
         drop(min_sum);
-        let min_items = list_conversations(&[("cli", min_root)], &tz);
+        let min_items = list_conversations(&[("cli", min_root)], &tz, None, &pricing);
         assert_eq!(min_items.len(), 1);
         assert_eq!(min_items[0].title.as_deref(), Some("Minimal Row"));
     }
@@ -1175,7 +1417,19 @@ mod tests {
             .unwrap();
         drop(sum_conn);
 
-        let items = list_conversations(&[("cli", cli_root)], &TimeZoneSpec::fixed_offset(0));
+        let pricing = PricingCatalog::load_effective_with(
+            None,
+            crate::stats::pricing::SyncMode::Offline,
+            0,
+            crate::stats::pricing::DEFAULT_PRICING_TTL_SECS,
+            |_| unreachable!(),
+        );
+        let items = list_conversations(
+            &[("cli", cli_root)],
+            &TimeZoneSpec::fixed_offset(0),
+            None,
+            &pricing,
+        );
         let counts: HashMap<&str, usize> = items
             .iter()
             .map(|i| (i.conversation_id.as_str(), i.subagent_count))
@@ -1297,5 +1551,248 @@ mod tests {
         assert_eq!(diag.total.compaction_steps, 1);
         assert_eq!(diag.main, diag.total);
         assert!(diag.subagents.is_empty());
+    }
+
+    #[test]
+    fn list_conversations_enriches_usage_status_diagnostics_and_rolls_up_subagents() {
+        use crate::agy::protobuf::{
+            encode_gen_blob, encode_step_blob, GenBlobSpec, RetrySpec, StepBlobSpec,
+        };
+        use crate::stats::pricing::{PricingCatalog, SyncMode, DEFAULT_PRICING_TTL_SECS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli_root = dir.path().join(".gemini/antigravity-cli");
+        let cache_dir = dir.path().join(".cache/agy-statusline");
+        let conv_dir = cli_root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let root_id = "11111111-1111-4111-8111-111111111111";
+        let sub_id = "22222222-2222-4222-8222-222222222222";
+        let killed_id = "33333333-3333-4333-8333-333333333333";
+        let empty_draft_id = "44444444-4444-4444-8444-444444444444";
+        let fresh_running_id = "55555555-5555-4555-8555-555555555555";
+        let t0 = parse_rfc3339_unix_secs("2026-11-24T08:00:00Z").unwrap();
+        let t1 = t0 + 180;
+
+        // Parent DB: 1 turn (with shared dedup id "shared-1") + compaction step.
+        let root_conn = Connection::open(conv_dir.join(format!("{root_id}.db"))).unwrap();
+        root_conn
+            .execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        root_conn
+            .execute(
+                "INSERT INTO steps (idx, step_type, metadata) VALUES (1, 23, ?1)",
+                [encode_step_blob(StepBlobSpec {
+                    created_at_secs: Some(t0),
+                    origin_cascade_id: Some(root_id),
+                    ..Default::default()
+                })],
+            )
+            .unwrap();
+        root_conn
+            .execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+                [encode_gen_blob(GenBlobSpec {
+                    step_indices: vec![1],
+                    origin_cascade_id: Some(root_id),
+                    model_enum: 1532,
+                    resp_model: Some("gemini-4-neon"),
+                    disp_name: Some("Gemini 4 Neon (Medium)"),
+                    input_tok: 2_000,
+                    cache_read_tok: 8_000,
+                    output_tok: 500,
+                    model_cost: Some(0.15),
+                    dur_secs: 2,
+                    id_11: Some("shared-1"),
+                    ..Default::default()
+                })],
+            )
+            .unwrap();
+        drop(root_conn);
+
+        // Subagent DB: duplicate turn ("shared-1", should dedup to parent) + unique turn + 429 retry.
+        let sub_conn = Connection::open(conv_dir.join(format!("{sub_id}.db"))).unwrap();
+        sub_conn
+            .execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        sub_conn
+            .execute(
+                "INSERT INTO steps (idx, step_type, metadata) VALUES (1, 0, ?1), (2, 0, ?2)",
+                [
+                    encode_step_blob(StepBlobSpec {
+                        created_at_secs: Some(t0),
+                        origin_cascade_id: Some(sub_id),
+                        ..Default::default()
+                    }),
+                    encode_step_blob(StepBlobSpec {
+                        created_at_secs: Some(t1),
+                        origin_cascade_id: Some(sub_id),
+                        ..Default::default()
+                    }),
+                ],
+            )
+            .unwrap();
+        sub_conn
+            .execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1), (2, ?2)",
+                [
+                    encode_gen_blob(GenBlobSpec {
+                        step_indices: vec![1],
+                        origin_cascade_id: Some(sub_id),
+                        model_enum: 1532,
+                        resp_model: Some("gemini-4-neon"),
+                        disp_name: Some("Gemini 4 Neon (Medium)"),
+                        input_tok: 2_000,
+                        cache_read_tok: 8_000,
+                        output_tok: 500,
+                        model_cost: Some(0.15),
+                        dur_secs: 2,
+                        id_11: Some("shared-1"),
+                        ..Default::default()
+                    }),
+                    encode_gen_blob(GenBlobSpec {
+                        step_indices: vec![2],
+                        origin_cascade_id: Some(sub_id),
+                        model_enum: 1533,
+                        resp_model: Some("claude-sonnet"),
+                        disp_name: Some("Claude Sonnet"),
+                        input_tok: 1_000,
+                        cache_read_tok: 4_000,
+                        output_tok: 200,
+                        model_cost: Some(0.05),
+                        dur_secs: 1,
+                        id_11: Some("sub-only-2"),
+                        retry_records: vec![RetrySpec {
+                            error: Some("HTTP 429"),
+                            reason_code: 429,
+                            delay_secs: 3,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                ],
+            )
+            .unwrap();
+        drop(sub_conn);
+
+        let _ = Connection::open(conv_dir.join(format!("{killed_id}.db"))).unwrap();
+        let _ = Connection::open(conv_dir.join(format!("{empty_draft_id}.db"))).unwrap();
+        let _ = Connection::open(conv_dir.join(format!("{fresh_running_id}.db"))).unwrap();
+
+        let sum_conn = Connection::open(cli_root.join("conversation_summaries.db")).unwrap();
+        sum_conn
+            .execute(
+                "CREATE TABLE conversation_summaries (\
+                    conversation_id TEXT PRIMARY KEY,\
+                    title TEXT NOT NULL DEFAULT '',\
+                    preview TEXT NOT NULL DEFAULT '',\
+                    step_count INTEGER NOT NULL DEFAULT 0,\
+                    last_modified_time TEXT NOT NULL DEFAULT '',\
+                    workspace_uris TEXT NOT NULL DEFAULT '',\
+                    agent_name TEXT NOT NULL DEFAULT '',\
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',\
+                    status TEXT NOT NULL DEFAULT '',\
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,\
+                    killed INTEGER NOT NULL DEFAULT 0,\
+                    nesting_depth INTEGER NOT NULL DEFAULT 0\
+                )",
+                [],
+            )
+            .unwrap();
+        sum_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Active Root', '', 12, '2026-11-24 08:03:00+00:00', '[\"file:///work/agy\"]', '', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0)",
+                [root_id],
+            )
+            .unwrap();
+        sum_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Sub Worker', '', 4, '2026-11-24 08:02:00+00:00', '', 'research', ?2, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1)",
+                [sub_id, root_id],
+            )
+            .unwrap();
+        sum_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Killed Run', '', 2, '2026-11-24 07:00:00+00:00', '', '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 1, 0)",
+                [killed_id],
+            )
+            .unwrap();
+        sum_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', 0, '2026-11-24 08:04:00+00:00', '[\"file:///work/agy\"]', '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 0)",
+                [empty_draft_id],
+            )
+            .unwrap();
+        sum_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', 0, '2026-11-24 08:05:00+00:00', '[\"file:///work/agy\"]', '', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0)",
+                [fresh_running_id],
+            )
+            .unwrap();
+        drop(sum_conn);
+
+        let pricing = PricingCatalog::load_effective_with(
+            None,
+            SyncMode::Offline,
+            t1 as u64,
+            DEFAULT_PRICING_TTL_SECS,
+            |_| unreachable!(),
+        );
+        let items = list_conversations(
+            &[("cli", cli_root)],
+            &TimeZoneSpec::utc(),
+            Some(&cache_dir),
+            &pricing,
+        );
+
+        // Idle empty draft is filtered out; fresh running session without turns/title is preserved.
+        assert_eq!(items.len(), 4);
+        let fresh_running = &items[0];
+        assert_eq!(fresh_running.conversation_id, fresh_running_id);
+        assert_eq!(fresh_running.status, Some(ConversationStatus::Running));
+        assert_eq!(fresh_running.turns, 0);
+
+        // Root row rolls up parent + subagent (2 deduplicated turns, primary model Gemini 4 Neon).
+        let root = &items[1];
+        assert_eq!(root.conversation_id, root_id);
+        assert_eq!(root.status, Some(ConversationStatus::Running));
+        assert_eq!(root.workspace.as_deref(), Some("agy"));
+        assert_eq!(root.workspace_paths, vec!["/work/agy".to_string()]);
+        assert_eq!(root.subagent_count, 1);
+        assert_eq!(root.model.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(
+            root.models,
+            vec!["Gemini 4 Neon".to_string(), "Claude Sonnet".to_string()]
+        );
+        assert_eq!(root.turns, 2);
+        assert_eq!(root.total_tokens, 15_700);
+        assert_eq!(root.peak_context_tokens, Some(10_000));
+        assert!((root.cache_hit_pct.unwrap() - 80.0).abs() < 1e-6);
+        assert!((root.priced_usd.unwrap() - 0.20).abs() < 1e-6);
+        assert_eq!(root.duration_secs, Some(180));
+        assert_eq!(root.diagnostics.compaction_steps, 1);
+        assert_eq!(root.diagnostics.retries_429, 1);
+
+        let sub = &items[2];
+        assert_eq!(sub.conversation_id, sub_id);
+        assert_eq!(sub.nesting_depth, Some(1));
+        assert_eq!(sub.status, None);
+        assert_eq!(sub.workspace.as_deref(), Some("agy"));
+        assert_eq!(sub.workspace_paths, vec!["/work/agy".to_string()]);
+
+        let killed = &items[3];
+        assert_eq!(killed.conversation_id, killed_id);
+        assert_eq!(killed.status, Some(ConversationStatus::Killed));
+        assert_eq!(killed.turns, 0);
+
+        // Scan cache was written atomically for fast warm reloads.
+        assert!(cache_dir.join(STATS_SCAN_CACHE_FILE).is_file());
     }
 }

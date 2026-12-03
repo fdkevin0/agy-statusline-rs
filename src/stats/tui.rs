@@ -10,9 +10,11 @@ mod picker;
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
+use notify::{RecursiveMode, Watcher};
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -30,9 +32,11 @@ use super::pricing::{
 use super::scan::{
     collect_conversation_stats_report, conversation_watch_fingerprint,
     conversations_list_fingerprint, list_conversations, ConversationWatchFingerprint,
-    ConversationsListFingerprint,
 };
-use super::{ConversationStatsReport, PeriodSummary};
+use super::{
+    ConversationListItem, ConversationStatsReport, ConversationsViewOptions, PeriodSummary,
+};
+use crate::sys::clipboard::{copy_to_clipboard, ClipboardOutcome};
 use crate::sys::fmt::format_tokens_string as fmt_tok;
 use crate::sys::terminal::enter_tui;
 use crate::sys::time::TimeZoneSpec;
@@ -727,8 +731,141 @@ enum Screen {
     Detail,
 }
 
-/// Interval between lightweight metadata-only live watch checks on Conversations / Detail screens.
+/// Interval between lightweight metadata-only live watch checks on Detail screen.
 const LIVE_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+/// Debounce window for OS filesystem watcher events on Conversations screen.
+const FS_WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Fallback background polling interval if OS filesystem watching is unavailable.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn is_relevant_conv_fs_event(event: &notify::Event) -> bool {
+    event.paths.iter().any(|p| {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        name == "conversation_summaries.db"
+            || name == "conversation_summaries.db-wal"
+            || name.ends_with(".db")
+            || name.ends_with(".db-wal")
+    })
+}
+
+/// Non-blocking background OS filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`)
+/// for the Conversations picker so the UI thread never stalls on `stat` loops or cache reloads.
+struct PickerWatcher {
+    rx: mpsc::Receiver<Vec<ConversationListItem>>,
+    _stop_tx: mpsc::Sender<()>,
+}
+
+impl PickerWatcher {
+    fn start(
+        roots: Vec<(&'static str, PathBuf)>,
+        tz: TimeZoneSpec,
+        cache_dir: Option<PathBuf>,
+        pricing: PricingCatalog,
+    ) -> Self {
+        let (update_tx, update_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        std::thread::spawn(move || {
+            let (fs_tx, fs_rx) = mpsc::channel::<()>();
+            let mut watcher =
+                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(evt) = res {
+                        if is_relevant_conv_fs_event(&evt) {
+                            let _ = fs_tx.send(());
+                        }
+                    }
+                })
+                .ok();
+
+            let mut watched_any = false;
+            if let Some(w) = watcher.as_mut() {
+                for (_, root) in &roots {
+                    if root.is_dir() && w.watch(root, RecursiveMode::NonRecursive).is_ok() {
+                        watched_any = true;
+                    }
+                    let conv_dir = root.join("conversations");
+                    if conv_dir.is_dir() && w.watch(&conv_dir, RecursiveMode::NonRecursive).is_ok()
+                    {
+                        watched_any = true;
+                    }
+                }
+            }
+
+            if watched_any {
+                loop {
+                    match fs_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(()) => {
+                            // Trailing debounce to coalesce streaming WAL write bursts.
+                            let deadline = Instant::now() + FS_WATCH_DEBOUNCE;
+                            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                                if fs_rx.recv_timeout(rem).is_err() {
+                                    break;
+                                }
+                            }
+                            if matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                                break;
+                            }
+                            let refreshed =
+                                list_conversations(&roots, &tz, cache_dir.as_deref(), &pricing);
+                            if update_tx.send(refreshed).is_err() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            } else {
+                // Graceful fallback if OS watcher cannot be initialized (e.g. inotify limit).
+                let mut last_fp = conversations_list_fingerprint(&roots);
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stop_rx.recv_timeout(FALLBACK_POLL_INTERVAL)
+                {
+                    let fp = conversations_list_fingerprint(&roots);
+                    if fp != last_fp {
+                        let refreshed =
+                            list_conversations(&roots, &tz, cache_dir.as_deref(), &pricing);
+                        if update_tx.send(refreshed).is_err() {
+                            break;
+                        }
+                        last_fp = fp;
+                    }
+                }
+            }
+        });
+
+        Self {
+            rx: update_rx,
+            _stop_tx: stop_tx,
+        }
+    }
+
+    fn try_recv_latest(&self) -> Option<Vec<ConversationListItem>> {
+        let mut latest = None;
+        while let Ok(items) = self.rx.try_recv() {
+            latest = Some(items);
+        }
+        latest
+    }
+}
+
+fn is_noop_event(evt: &Event) -> bool {
+    match evt {
+        Event::Key(key) => key.kind != KeyEventKind::Press,
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+        ),
+        Event::FocusGained | Event::FocusLost => true,
+        _ => false,
+    }
+}
 
 type PrefsChangeCallback =
     Box<dyn FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>)>;
@@ -737,6 +874,7 @@ struct StatsApp {
     roots: Vec<(&'static str, PathBuf)>,
     daemon_dirs: Vec<PathBuf>,
     cache_dir: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
     tz: TimeZoneSpec,
     timezone: String,
     prefs: StatsTuiPrefs,
@@ -750,7 +888,7 @@ struct StatsApp {
     detail: Option<DetailScreen>,
     last_watch_check: Instant,
     detail_watch_fp: Option<ConversationWatchFingerprint>,
-    picker_watch_fp: Option<ConversationsListFingerprint>,
+    picker_watcher: Option<PickerWatcher>,
 }
 
 impl StatsApp {
@@ -770,6 +908,7 @@ impl StatsApp {
             roots,
             daemon_dirs: opts.daemon_dirs.to_vec(),
             cache_dir: opts.cache_dir.map(Path::to_path_buf),
+            current_dir: std::env::current_dir().ok(),
             tz,
             timezone,
             prefs: StatsTuiPrefs {
@@ -786,8 +925,89 @@ impl StatsApp {
             detail: None,
             last_watch_check: Instant::now(),
             detail_watch_fp: None,
-            picker_watch_fp: None,
+            picker_watcher: None,
         }
+    }
+
+    fn for_dashboard<F>(
+        roots: Vec<(&'static str, PathBuf)>,
+        opts: &super::StatsOptions<'_>,
+        tz: TimeZoneSpec,
+        prefs: StatsTuiPrefs,
+        on_prefs_change: F,
+        dashboard: DashboardScreen,
+    ) -> Self
+    where
+        F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
+    {
+        let mut app = Self::new(roots, opts, tz, prefs, on_prefs_change, Screen::Dashboard);
+        app.dashboard = Some(dashboard);
+        app
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_detail<F>(
+        roots: Vec<(&'static str, PathBuf)>,
+        opts: &super::StatsOptions<'_>,
+        tz: TimeZoneSpec,
+        prefs: StatsTuiPrefs,
+        on_prefs_change: F,
+        pricing: PricingCatalog,
+        detail: DetailScreen,
+        detail_watch_fp: ConversationWatchFingerprint,
+    ) -> Self
+    where
+        F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
+    {
+        let mut app = Self::new(roots, opts, tz, prefs, on_prefs_change, Screen::Detail);
+        app.pricing = Some(pricing);
+        app.detail = Some(detail);
+        app.detail_watch_fp = Some(detail_watch_fp);
+        app
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_conversations<F>(
+        roots: Vec<(&'static str, PathBuf)>,
+        opts: &super::StatsOptions<'_>,
+        tz: TimeZoneSpec,
+        prefs: StatsTuiPrefs,
+        on_prefs_change: F,
+        current_dir: Option<PathBuf>,
+        pricing: PricingCatalog,
+        picker: PickerScreen,
+    ) -> Self
+    where
+        F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
+    {
+        let mut app = Self::new(
+            roots,
+            opts,
+            tz,
+            prefs,
+            on_prefs_change,
+            Screen::Conversations,
+        );
+        app.current_dir = current_dir;
+        app.pricing = Some(pricing);
+        app.picker = Some(picker);
+        app
+    }
+
+    fn ensure_picker_watcher(&mut self) {
+        if self.picker_watcher.is_none() && !self.roots.is_empty() {
+            let pricing = self.ensure_pricing().clone();
+            self.picker_watcher = Some(PickerWatcher::start(
+                self.roots.clone(),
+                self.tz.clone(),
+                self.cache_dir.clone(),
+                pricing,
+            ));
+        }
+    }
+
+    fn stop_picker_watcher(&mut self) {
+        self.picker_watcher = None;
     }
 
     fn active_metric(&self) -> StatsMetric {
@@ -838,28 +1058,36 @@ impl StatsApp {
         });
     }
 
-    fn refresh_picker_watch_fp(&mut self) {
-        self.picker_watch_fp = Some(conversations_list_fingerprint(&self.roots));
-    }
-
-    fn poll_live_watch(&mut self) {
-        if self.last_watch_check.elapsed() < LIVE_WATCH_INTERVAL {
-            return;
-        }
-        self.last_watch_check = Instant::now();
-
+    fn poll_live_watch(&mut self) -> bool {
         match self.screen {
+            Screen::Conversations => {
+                let Some(refreshed) = self
+                    .picker_watcher
+                    .as_ref()
+                    .and_then(PickerWatcher::try_recv_latest)
+                else {
+                    return false;
+                };
+                if let Some(p) = self.picker.as_mut() {
+                    p.refresh_items_live(refreshed);
+                }
+                true
+            }
             Screen::Detail => {
+                if self.last_watch_check.elapsed() < LIVE_WATCH_INTERVAL {
+                    return false;
+                }
+                self.last_watch_check = Instant::now();
                 let Some((conv_id, sub_ids)) = self
                     .detail
                     .as_ref()
                     .map(|d| (d.conversation_id().to_string(), d.subagent_ids()))
                 else {
-                    return;
+                    return false;
                 };
                 let fp = conversation_watch_fingerprint(&self.roots, &conv_id, &sub_ids);
                 if self.detail_watch_fp.as_ref() == Some(&fp) {
-                    return;
+                    return false;
                 }
                 if let Ok((updated, _)) = self.load_conversation_report(&conv_id) {
                     let mut subagents_changed = false;
@@ -874,20 +1102,11 @@ impl StatsApp {
                     } else {
                         self.detail_watch_fp = Some(fp);
                     }
+                    return true;
                 }
+                false
             }
-            Screen::Conversations => {
-                let fp = conversations_list_fingerprint(&self.roots);
-                if self.picker_watch_fp.as_ref() == Some(&fp) {
-                    return;
-                }
-                let refreshed = list_conversations(&self.roots, &self.tz);
-                if let Some(p) = self.picker.as_mut() {
-                    p.refresh_items_live(refreshed);
-                }
-                self.picker_watch_fp = Some(fp);
-            }
-            Screen::Dashboard => {}
+            Screen::Dashboard => false,
         }
     }
 
@@ -906,15 +1125,10 @@ impl StatsApp {
         }
     }
 
-    fn load_conversation_report(
-        &mut self,
-        conv_id: &str,
-    ) -> io::Result<(ConversationStatsReport, Duration)> {
-        let start = Instant::now();
+    fn ensure_pricing(&mut self) -> &PricingCatalog {
         let now = crate::sys::time::unix_now_secs();
-        let metric = self.active_metric();
         let cache = self.cache_dir.as_deref();
-        let pricing = self.pricing.get_or_insert_with(|| {
+        self.pricing.get_or_insert_with(|| {
             PricingCatalog::load_effective_with(
                 cache,
                 SyncMode::BlockingIfStale,
@@ -922,7 +1136,24 @@ impl StatsApp {
                 DEFAULT_PRICING_TTL_SECS,
                 fetch_models_dev_via_curl,
             )
-        });
+        })
+    }
+
+    fn list_conversations_now(&mut self) -> Vec<ConversationListItem> {
+        let _ = self.ensure_pricing();
+        let pricing = self.pricing.as_ref().expect("pricing initialized");
+        list_conversations(&self.roots, &self.tz, self.cache_dir.as_deref(), pricing)
+    }
+
+    fn load_conversation_report(
+        &mut self,
+        conv_id: &str,
+    ) -> io::Result<(ConversationStatsReport, Duration)> {
+        let start = Instant::now();
+        let now = crate::sys::time::unix_now_secs();
+        let metric = self.active_metric();
+        let _ = self.ensure_pricing();
+        let pricing = self.pricing.as_ref().expect("pricing initialized");
         let report = collect_conversation_stats_report(
             &self.roots,
             conv_id,
@@ -939,20 +1170,23 @@ impl StatsApp {
             .detail
             .as_ref()
             .map(|d| d.conversation_id().to_string());
-        let items = list_conversations(&self.roots, &self.tz);
+        let items = self.list_conversations_now();
         match self.picker.as_mut() {
             Some(p) => p.replace_items(items, active_id.as_deref()),
             None => {
+                let view = ConversationsViewOptions {
+                    current_dir: self.current_dir.as_deref(),
+                    ..Default::default()
+                };
                 self.picker = Some(PickerScreen::new(
                     items,
                     active_id.as_deref(),
-                    None,
-                    false,
+                    &view,
                     self.prefs.conv_sort,
                 ))
             }
         }
-        self.refresh_picker_watch_fp();
+        self.ensure_picker_watcher();
         self.last_watch_check = Instant::now();
         self.screen = Screen::Conversations;
     }
@@ -972,6 +1206,7 @@ impl StatsApp {
                 let mut detail = DetailScreen::new(report, self.prefs.turn_sort);
                 detail.set_status_msg(msg);
                 self.detail = Some(detail);
+                self.stop_picker_watcher();
                 self.refresh_detail_watch_fp();
                 self.last_watch_check = Instant::now();
                 self.opened_from_picker = true;
@@ -993,176 +1228,144 @@ impl StatsApp {
             if let (Some(p), Some(d)) = (self.picker.as_mut(), self.detail.as_ref()) {
                 p.set_active_id(Some(d.conversation_id()));
             }
-            self.refresh_picker_watch_fp();
-        } else if prev == Screen::Detail {
-            self.refresh_detail_watch_fp();
+            self.ensure_picker_watcher();
+        } else {
+            self.stop_picker_watcher();
+            if prev == Screen::Detail {
+                self.refresh_detail_watch_fp();
+            }
         }
         self.last_watch_check = Instant::now();
         self.screen = prev;
         false
     }
 
-    fn run(mut self, pal: &Palette) -> io::Result<StatsTuiPrefs> {
-        let (_guard, mut terminal) = enter_tui()?;
-
-        loop {
-            let scanning = self
-                .dashboard
-                .as_mut()
-                .is_some_and(DashboardScreen::poll_scan);
-            self.poll_live_watch();
-            let has_back = self.back_screen().is_some();
-
-            terminal.draw(|frame| match self.screen {
-                Screen::Dashboard => {
-                    if let Some(dash) = self.dashboard.as_mut() {
-                        dash.draw(frame, pal);
+    fn handle_event(&mut self, evt: Event, term_h: u16, has_back: bool) -> bool {
+        match self.screen {
+            Screen::Dashboard => {
+                let action = match evt {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        self.dashboard.as_mut().map_or(StatsAction::Quit, |d| {
+                            d.handle_key(key.code, key.modifiers, term_h)
+                        })
                     }
-                }
-                Screen::Conversations => {
-                    if let Some(picker) = self.picker.as_mut() {
-                        picker.draw(frame, frame.area(), &self.timezone, has_back, pal);
+                    Event::Mouse(mouse) => self
+                        .dashboard
+                        .as_mut()
+                        .map_or(StatsAction::Continue, |d| d.handle_mouse(mouse, term_h)),
+                    _ => StatsAction::Continue,
+                };
+                self.sync_prefs();
+                match action {
+                    StatsAction::Quit => return true,
+                    StatsAction::OpenConversations => self.open_conversations(),
+                    StatsAction::Refresh => {
+                        if let Some(d) = self.dashboard.as_mut() {
+                            d.trigger_refresh(
+                                &self.roots,
+                                &self.daemon_dirs,
+                                self.cache_dir.as_deref(),
+                            );
+                        }
                     }
-                }
-                Screen::Detail => {
-                    if let Some(detail) = self.detail.as_mut() {
-                        detail.draw(frame, has_back, pal);
-                    }
-                }
-            })?;
-
-            // Poll during background dashboard scans or active live-watch screens;
-            // block at 0% CPU when Dashboard is idle.
-            if scanning {
-                if !event::poll(Duration::from_millis(50))? {
-                    continue;
-                }
-            } else if matches!(self.screen, Screen::Conversations | Screen::Detail) {
-                let wait = LIVE_WATCH_INTERVAL
-                    .saturating_sub(self.last_watch_check.elapsed())
-                    .max(Duration::from_millis(20));
-                if !event::poll(wait)? {
-                    continue;
+                    StatsAction::Continue => {}
                 }
             }
-
-            let evt = event::read()?;
-            match self.screen {
-                Screen::Dashboard => {
-                    let term_h = terminal.size().map_or(30, |s| s.height);
-                    let action = match evt {
-                        Event::Key(key) if key.kind == KeyEventKind::Press => {
-                            self.dashboard.as_mut().map_or(StatsAction::Quit, |d| {
-                                d.handle_key(key.code, key.modifiers, term_h)
-                            })
+            Screen::Conversations => {
+                let action = match evt {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self
+                        .picker
+                        .as_mut()
+                        .map_or(PickerAction::Back, |p| p.handle_key(key)),
+                    Event::Mouse(mouse) => self
+                        .picker
+                        .as_mut()
+                        .map_or(PickerAction::Continue, |p| p.handle_mouse(mouse, has_back)),
+                    _ => PickerAction::Continue,
+                };
+                self.sync_prefs();
+                match action {
+                    PickerAction::Continue => {}
+                    PickerAction::Quit => return true,
+                    PickerAction::Back => {
+                        if self.pop_or_quit() {
+                            return true;
                         }
-                        Event::Mouse(mouse) => self
-                            .dashboard
-                            .as_mut()
-                            .map_or(StatsAction::Continue, |d| d.handle_mouse(mouse, term_h)),
-                        _ => StatsAction::Continue,
-                    };
-                    self.sync_prefs();
-                    match action {
-                        StatsAction::Quit => break,
-                        StatsAction::OpenConversations => self.open_conversations(),
-                        StatsAction::Refresh => {
-                            if let Some(d) = self.dashboard.as_mut() {
-                                d.trigger_refresh(
-                                    &self.roots,
-                                    &self.daemon_dirs,
-                                    self.cache_dir.as_deref(),
-                                );
-                            }
-                        }
-                        StatsAction::Continue => {}
                     }
-                }
-                Screen::Conversations => {
-                    let action = match evt {
-                        Event::Key(key) if key.kind == KeyEventKind::Press => self
-                            .picker
-                            .as_mut()
-                            .map_or(PickerAction::Back, |p| p.handle_key(key)),
-                        Event::Mouse(mouse) => self
-                            .picker
-                            .as_mut()
-                            .map_or(PickerAction::Continue, |p| p.handle_mouse(mouse, has_back)),
-                        _ => PickerAction::Continue,
-                    };
-                    self.sync_prefs();
-                    match action {
-                        PickerAction::Continue => {}
-                        PickerAction::Quit => break,
-                        PickerAction::Back => {
-                            if self.pop_or_quit() {
-                                break;
-                            }
+                    PickerAction::Reload => {
+                        let start = Instant::now();
+                        let refreshed = self.list_conversations_now();
+                        let count = refreshed.len();
+                        if let Some(p) = self.picker.as_mut() {
+                            let active = p.active_id().map(str::to_string);
+                            p.replace_items(refreshed, active.as_deref());
+                            p.set_status_msg(format!(
+                                "Reloaded {count} conversations in {:.0}ms",
+                                start.elapsed().as_secs_f64() * 1_000.0
+                            ));
                         }
-                        PickerAction::Reload => {
-                            let start = Instant::now();
-                            let refreshed = list_conversations(&self.roots, &self.tz);
-                            let count = refreshed.len();
-                            if let Some(p) = self.picker.as_mut() {
-                                let active = p.active_id().map(str::to_string);
-                                p.replace_items(refreshed, active.as_deref());
-                                p.set_status_msg(format!(
-                                    "Reloaded {count} conversations in {:.0}ms",
-                                    start.elapsed().as_secs_f64() * 1_000.0
-                                ));
-                            }
-                            self.refresh_picker_watch_fp();
-                            self.last_watch_check = Instant::now();
-                        }
-                        PickerAction::Select(conv_id) => self.open_conversation(&conv_id),
+                        self.last_watch_check = Instant::now();
                     }
-                }
-                Screen::Detail => {
-                    let action = match evt {
-                        Event::Key(key) if key.kind == KeyEventKind::Press => {
-                            self.detail.as_mut().map_or(DetailAction::Quit, |d| {
-                                d.handle_key(key.code, key.modifiers, has_back)
-                            })
+                    PickerAction::CopyId(conv_id) => {
+                        let outcome = copy_to_clipboard(&conv_id, &mut io::stdout().lock());
+                        if let Some(p) = self.picker.as_mut() {
+                            p.set_status_msg(format_copy_status(&conv_id, false, outcome));
                         }
-                        Event::Mouse(mouse) => self
+                    }
+                    PickerAction::Select(conv_id) => self.open_conversation(&conv_id),
+                }
+            }
+            Screen::Detail => {
+                let action = match evt {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        self.detail.as_mut().map_or(DetailAction::Quit, |d| {
+                            d.handle_key(key.code, key.modifiers, has_back)
+                        })
+                    }
+                    Event::Mouse(mouse) => self
+                        .detail
+                        .as_mut()
+                        .map_or(DetailAction::Continue, |d| d.handle_mouse(mouse, has_back)),
+                    _ => DetailAction::Continue,
+                };
+                self.sync_prefs();
+                match action {
+                    DetailAction::Continue => {}
+                    DetailAction::Quit => return true,
+                    DetailAction::Back => {
+                        if self.pop_or_quit() {
+                            return true;
+                        }
+                    }
+                    DetailAction::OpenConversations => self.open_conversations(),
+                    DetailAction::CopyId { id, is_subagent } => {
+                        let outcome = copy_to_clipboard(&id, &mut io::stdout().lock());
+                        if let Some(d) = self.detail.as_mut() {
+                            d.set_status_msg(format_copy_status(&id, is_subagent, outcome));
+                        }
+                    }
+                    DetailAction::Refresh => {
+                        if let Some(conv_id) = self
                             .detail
-                            .as_mut()
-                            .map_or(DetailAction::Continue, |d| d.handle_mouse(mouse, has_back)),
-                        _ => DetailAction::Continue,
-                    };
-                    self.sync_prefs();
-                    match action {
-                        DetailAction::Continue => {}
-                        DetailAction::Quit => break,
-                        DetailAction::Back => {
-                            if self.pop_or_quit() {
-                                break;
-                            }
-                        }
-                        DetailAction::OpenConversations => self.open_conversations(),
-                        DetailAction::Refresh => {
-                            if let Some(conv_id) = self
-                                .detail
-                                .as_ref()
-                                .map(|d| d.conversation_id().to_string())
-                            {
-                                match self.load_conversation_report(&conv_id) {
-                                    Ok((updated, elapsed)) => {
-                                        let turns = updated.turns.len();
-                                        if let Some(d) = self.detail.as_mut() {
-                                            d.apply_live_report(updated);
-                                            d.set_status_msg(format!(
-                                                "Refreshed {turns} turns in {:.0}ms",
-                                                elapsed.as_secs_f64() * 1_000.0
-                                            ));
-                                        }
-                                        self.refresh_detail_watch_fp();
-                                        self.last_watch_check = Instant::now();
+                            .as_ref()
+                            .map(|d| d.conversation_id().to_string())
+                        {
+                            match self.load_conversation_report(&conv_id) {
+                                Ok((updated, elapsed)) => {
+                                    let turns = updated.turns.len();
+                                    if let Some(d) = self.detail.as_mut() {
+                                        d.apply_live_report(updated);
+                                        d.set_status_msg(format!(
+                                            "Refreshed {turns} turns in {:.0}ms",
+                                            elapsed.as_secs_f64() * 1_000.0
+                                        ));
                                     }
-                                    Err(err) => {
-                                        if let Some(d) = self.detail.as_mut() {
-                                            d.set_status_msg(format!("Refresh failed: {err}"));
-                                        }
+                                    self.refresh_detail_watch_fp();
+                                    self.last_watch_check = Instant::now();
+                                }
+                                Err(err) => {
+                                    if let Some(d) = self.detail.as_mut() {
+                                        d.set_status_msg(format!("Refresh failed: {err}"));
                                     }
                                 }
                             }
@@ -1171,11 +1374,120 @@ impl StatsApp {
                 }
             }
         }
+        false
+    }
+
+    fn run(mut self, pal: &Palette) -> io::Result<StatsTuiPrefs> {
+        let (_guard, mut terminal) = enter_tui()?;
+        if self.screen == Screen::Conversations {
+            self.ensure_picker_watcher();
+        }
+        let mut dirty = true;
+        let mut was_scanning = false;
+
+        'main: loop {
+            let scanning = self
+                .dashboard
+                .as_mut()
+                .is_some_and(DashboardScreen::poll_scan);
+            if scanning || was_scanning {
+                dirty = true;
+            }
+            was_scanning = scanning;
+            if self.poll_live_watch() {
+                dirty = true;
+            }
+            let has_back = self.back_screen().is_some();
+
+            if dirty {
+                terminal.draw(|frame| match self.screen {
+                    Screen::Dashboard => {
+                        if let Some(dash) = self.dashboard.as_mut() {
+                            dash.draw(frame, pal);
+                        }
+                    }
+                    Screen::Conversations => {
+                        if let Some(picker) = self.picker.as_mut() {
+                            picker.draw(frame, frame.area(), &self.timezone, has_back, pal);
+                        }
+                    }
+                    Screen::Detail => {
+                        if let Some(detail) = self.detail.as_mut() {
+                            detail.draw(frame, has_back, pal);
+                        }
+                    }
+                })?;
+                dirty = false;
+            }
+
+            // Poll during background dashboard scans or active live-watch screens;
+            // block at 0% CPU when Dashboard is idle.
+            if scanning {
+                if !event::poll(Duration::from_millis(50))? {
+                    continue;
+                }
+            } else if self.screen == Screen::Conversations {
+                // Background OS FS watcher delivers updates via channel; short poll wakes
+                // promptly without running any filesystem syscalls on the UI thread.
+                if !event::poll(Duration::from_millis(100))? {
+                    continue;
+                }
+            } else if self.screen == Screen::Detail {
+                let wait = LIVE_WATCH_INTERVAL
+                    .saturating_sub(self.last_watch_check.elapsed())
+                    .max(Duration::from_millis(20));
+                if !event::poll(wait)? {
+                    continue;
+                }
+            }
+
+            // Read first event; drain no-op events and coalesce rapid scroll-wheel bursts
+            // on the same screen into a single frame, while always rendering screen transitions.
+            let prev_screen = self.screen;
+            let mut evt = event::read()?;
+            loop {
+                if !is_noop_event(&evt) {
+                    let is_scroll = matches!(
+                        evt,
+                        Event::Mouse(m)
+                            if matches!(
+                                m.kind,
+                                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                            )
+                    );
+                    let term_h = terminal.size().map_or(30, |s| s.height);
+                    let cur_has_back = self.back_screen().is_some();
+                    if self.handle_event(evt, term_h, cur_has_back) {
+                        break 'main;
+                    }
+                    dirty = true;
+                    if self.screen != prev_screen || !is_scroll {
+                        break;
+                    }
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+                evt = event::read()?;
+            }
+        }
 
         drop(terminal);
         drop(_guard);
         self.prefs.metric = self.active_metric();
         Ok(self.prefs)
+    }
+}
+
+fn format_copy_status(id: &str, is_subagent: bool, outcome: ClipboardOutcome) -> String {
+    if !outcome.any_succeeded() {
+        return "Failed to copy conversation ID".to_string();
+    }
+    let kind = if is_subagent { "subagent " } else { "" };
+    if outcome.native_backend.is_none() {
+        format!("Copied {kind}{id} (OSC 52)")
+    } else {
+        format!("Copied {kind}{id}")
     }
 }
 
@@ -1210,9 +1522,7 @@ where
         no_color: opts.no_color,
         ascii: opts.ascii,
     };
-    let mut app = StatsApp::new(roots, opts, tz, prefs, on_prefs_change, Screen::Dashboard);
-    app.dashboard = Some(dashboard);
-    app.run(&pal)
+    StatsApp::for_dashboard(roots, opts, tz, prefs, on_prefs_change, dashboard).run(&pal)
 }
 
 /// Launches the interactive single-conversation stats TUI (`agy-statusline stats <CONVERSATION_ID>`).
@@ -1252,25 +1562,23 @@ where
         no_color: opts.no_color,
         ascii: opts.ascii,
     };
-    let mut app = StatsApp::new(
+    StatsApp::for_detail(
         roots.to_vec(),
         opts,
         tz,
         prefs,
         on_prefs_change,
-        Screen::Detail,
-    );
-    app.pricing = Some(pricing);
-    app.detail = Some(detail);
-    app.detail_watch_fp = Some(detail_fp);
-    app.run(&pal)
+        pricing,
+        detail,
+        detail_fp,
+    )
+    .run(&pal)
 }
 
 /// Launches the full-screen historical conversation picker TUI (`agy-statusline conversations`).
 pub fn run_conversations_tui<F>(
     roots: &[(&'static str, PathBuf)],
-    initial_query: Option<&str>,
-    show_subagents: bool,
+    view: &ConversationsViewOptions<'_>,
     opts: &super::StatsOptions<'_>,
     prefs: StatsTuiPrefs,
     on_prefs_change: F,
@@ -1279,30 +1587,31 @@ where
     F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
 {
     require_tty("interactive conversations requires a TTY (use --plain or --json)")?;
+    let pricing = PricingCatalog::load_effective_with(
+        opts.cache_dir,
+        SyncMode::BlockingIfStale,
+        opts.now_unix_secs,
+        DEFAULT_PRICING_TTL_SECS,
+        fetch_models_dev_via_curl,
+    );
     let tz = TimeZoneSpec::local();
-    let items = list_conversations(roots, &tz);
-    let picker_fp = conversations_list_fingerprint(roots);
+    let items = list_conversations(roots, &tz, opts.cache_dir, &pricing);
     let pal = Palette {
         no_color: opts.no_color,
         ascii: opts.ascii,
     };
-    let mut app = StatsApp::new(
+    let picker = PickerScreen::new(items, None, view, prefs.conv_sort);
+    StatsApp::for_conversations(
         roots.to_vec(),
         opts,
         tz,
         prefs,
         on_prefs_change,
-        Screen::Conversations,
-    );
-    app.picker = Some(PickerScreen::new(
-        items,
-        None,
-        initial_query,
-        show_subagents,
-        prefs.conv_sort,
-    ));
-    app.picker_watch_fp = Some(picker_fp);
-    app.run(&pal)
+        view.current_dir.map(Path::to_path_buf),
+        pricing,
+        picker,
+    )
+    .run(&pal)
 }
 
 #[cfg(test)]
@@ -1324,6 +1633,7 @@ mod tests {
             roots: Vec::new(),
             daemon_dirs: Vec::new(),
             cache_dir: None,
+            current_dir: None,
             tz: TimeZoneSpec::utc(),
             timezone: "UTC".to_string(),
             prefs: StatsTuiPrefs::default(),
@@ -1337,7 +1647,7 @@ mod tests {
             detail: None,
             last_watch_check: Instant::now(),
             detail_watch_fp: None,
-            picker_watch_fp: None,
+            picker_watcher: None,
         }
     }
 

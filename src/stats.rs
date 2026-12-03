@@ -26,11 +26,11 @@ pub(crate) use pricing::{
     pricing_cache_fingerprint, DEFAULT_PRICING_TTL_SECS, MODELS_DEV_CACHE_FILE,
 };
 pub use pricing::{run_pricing_command, PricingCatalog, SyncMode};
+pub use scan::ScanBudget;
 pub(crate) use scan::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
     read_parent_session_snapshot_and_turns, CostCacheLookup,
 };
-pub use scan::{ScanBudget, ScanDiagnostics};
 pub use tui::{run_conversation_stats_tui, run_conversations_tui, run_stats_tui};
 
 use crate::agy::db::compute_median;
@@ -308,30 +308,53 @@ pub fn run_conversation_stats_command<W: Write>(
     )
 }
 
+/// Shared filter and presentation options for `agy-statusline conversations` (CLI and TUI).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConversationsViewOptions<'a> {
+    pub query: Option<&'a str>,
+    pub show_subagents: bool,
+    pub current_dir: Option<&'a Path>,
+    pub cwd_only: bool,
+    pub group_by_workspace: bool,
+    pub limit: Option<usize>,
+}
+
+impl<'a> ConversationsViewOptions<'a> {
+    pub(crate) fn effective_cwd_filter(&self) -> Option<&'a Path> {
+        self.cwd_only.then_some(self.current_dir).flatten()
+    }
+}
+
 /// Runs the non-interactive `agy-statusline conversations` listing (`--plain` / `--json` / piped).
 pub fn run_conversations_command<W: Write>(
     roots: &[(&'static str, PathBuf)],
-    query: Option<&str>,
-    show_subagents: bool,
-    limit: Option<usize>,
+    view: &ConversationsViewOptions<'_>,
     opts: &StatsOptions<'_>,
     json: bool,
     out: &mut W,
 ) -> io::Result<()> {
+    let pricing = PricingCatalog::load_effective_with(
+        opts.cache_dir,
+        SyncMode::BlockingIfStale,
+        opts.now_unix_secs,
+        DEFAULT_PRICING_TTL_SECS,
+        pricing::fetch_models_dev_via_curl,
+    );
     let tz = TimeZoneSpec::local();
     let timezone = tz.format_offset_at(opts.now_unix_secs as i64);
-    let all_items = list_conversations(roots, &tz);
+    let all_items = list_conversations(roots, &tz, opts.cache_dir, &pricing);
     let indices = filter_and_rank_conversations(
         &all_items,
-        query.unwrap_or(""),
-        show_subagents,
+        view.query.unwrap_or(""),
+        view.show_subagents,
         SourceFilter::All,
+        view.effective_cwd_filter(),
     );
     let mut matched: Vec<ConversationListItem> =
         indices.into_iter().map(|i| all_items[i].clone()).collect();
 
     if json {
-        if let Some(max_n) = limit {
+        if let Some(max_n) = view.limit {
             matched.truncate(max_n);
         }
         let formatted = serde_json::to_string_pretty(&matched).map_err(|e| {
@@ -341,7 +364,7 @@ pub fn run_conversations_command<W: Write>(
         return Ok(());
     }
 
-    render_conversations_list(&matched, &timezone, query, show_subagents, limit, opts, out)
+    render_conversations_list(&matched, &timezone, view, opts, out)
 }
 
 #[cfg(test)]

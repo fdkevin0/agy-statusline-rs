@@ -6,12 +6,12 @@ Safe Rust statusline and local usage analytics CLI/TUI for Antigravity CLI (`agy
 
 | Module | Ownership |
 | :--- | :--- |
-| `src/agy/` | AGY path discovery (`paths.rs`), read-only SQLite sniffing (`db.rs`), protobuf decoding (`protobuf.rs`), `settings.json` I/O (`settings.rs`), atomic `quota_snapshot.json` (`quota.rs`), loopback Hub RPC (`hub.rs`) |
-| `src/config/` | Multi-row `LayoutConfig`, 33 `WidgetId`s, 4 presets, and XDG `config.json` persistence |
-| `src/statusline/` | Stdin JSON pipeline (`statusline.rs`), pure-Rust `.git` probe (`git.rs`), quota/pace/cache metrics (`metrics.rs`), palettes/glyphs (`theme.rs`), responsive renderer (`render/`) |
-| `src/stats/` | Data models (`model.rs`), metrics/sorts (`metric.rs`), `models.dev` pricing (`pricing.rs`), parallel SQLite scanner & caches (`scan/`), in-memory query engine (`query.rs`), static renderer (`render.rs`), unified TUI (`tui/`) |
+| `src/agy/` | AGY path discovery (`paths.rs`), read-only SQLite sniffing (`db.rs`), protobuf decoding (`protobuf.rs`), `settings.json` I/O (`settings.rs`), `QuotaBucket` + `quota_snapshot.json` + quota views (`quota.rs`, `quota/view.rs`), loopback Hub RPC (`hub.rs`) |
+| `src/config/` | Multi-row `LayoutConfig`, 33 `WidgetId`s, 4 presets, persisted TUI preferences (`prefs.rs`), and XDG `config.json` persistence |
+| `src/statusline/` | Stdin JSON pipeline (`statusline.rs`), payload cache/context metrics (`metrics.rs`), palettes/glyphs (`theme.rs`), responsive renderer (`render/`) |
+| `src/stats/` | Data models & `ScanDiagnostics` (`model.rs`), metric projections (`metric.rs`), `models.dev` pricing (`pricing.rs`), parallel SQLite scanner & caches (`scan/`), in-memory query engine (`query.rs`), static renderer (`render.rs`), unified TUI (`tui/`) |
 | `src/cli/` | Subcommands: `apply`, 3-pane `config` TUI (`config/`), and `doctor` |
-| `src/sys/` | Atomic/symlink-safe bounded FS (`fs.rs`), formatting (`fmt.rs`), bounded subprocesses (`process.rs`), RAII terminal guard (`terminal.rs`), civil time (`time.rs`) |
+| `src/sys/` | Atomic/symlink-safe bounded FS (`fs.rs`), pure-Rust `.git` probe (`git.rs`), clipboard (`clipboard.rs`), formatting (`fmt.rs`), bounded subprocesses (`process.rs`), RAII terminal guard (`terminal.rs`), civil time (`time.rs`) |
 
 ## Verification & Local Autonomy
 

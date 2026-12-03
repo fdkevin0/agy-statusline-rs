@@ -10,12 +10,13 @@ use super::metric::{
     format_pct, format_usd_full, format_usd_short, heatmap_level_f64, MetricValue, StatsMetric,
     UsageCounters,
 };
-use super::query::{HeatmapWeek, WEEKDAY_NAMES};
+use super::query::{group_conversations_by_workspace, HeatmapWeek, WEEKDAY_NAMES};
 use super::{
-    ConversationListItem, ConversationStatsReport, DailyUsage, ModelStats, PeriodSummary,
-    QuotaWindowReport, ScanDiagnostics, StatsQuotaReport, StatsReport, ACTIVITY_WEEKS,
+    ConversationListItem, ConversationStatsReport, ConversationStatus, ConversationsViewOptions,
+    DailyUsage, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
+    StatsReport, ACTIVITY_WEEKS,
 };
-use crate::statusline::metrics::format_quota_pct;
+use crate::agy::quota::view::format_quota_pct;
 use crate::sys::fmt::{
     format_duration_compact, format_tokens_string as fmt_tok, sanitize_inline_text,
     truncate_to_width,
@@ -500,7 +501,7 @@ fn quota_window_ansi(win: &QuotaWindowReport) -> &'static str {
     if let Some(amt) = win.remaining_amount {
         if amt <= 0 {
             return "1;38;5;203";
-        } else if amt <= crate::statusline::metrics::LOW_CREDIT_WARN_THRESHOLD {
+        } else if amt <= crate::agy::quota::view::LOW_CREDIT_WARN_THRESHOLD {
             return "38;5;221";
         }
         return "38;5;78";
@@ -534,7 +535,7 @@ fn write_quota_section<W: Write>(
     if let Some(credits) = q.ai_credits {
         let tag = if credits <= 0 {
             " [empty]"
-        } else if credits <= crate::statusline::metrics::LOW_CREDIT_WARN_THRESHOLD {
+        } else if credits <= crate::agy::quota::view::LOW_CREDIT_WARN_THRESHOLD {
             " [low]"
         } else {
             ""
@@ -761,13 +762,32 @@ pub(super) fn format_subagent_short_label(id: &str, agent: Option<&str>) -> Stri
 
 pub(super) fn format_conversation_display_title(item: &ConversationListItem) -> String {
     let base = item.title.as_deref().unwrap_or("(untitled)");
-    match (
+    let with_sub = match (
         item.parent_conversation_id.is_some(),
         item.agent_name.as_deref(),
     ) {
         (true, Some(agent)) => format!("[{agent}] {base}"),
         (true, None) => format!("[sub] {base}"),
         (false, _) => base.to_string(),
+    };
+    match item.status {
+        Some(ConversationStatus::Running) => format!("[run] {with_sub}"),
+        Some(ConversationStatus::Killed) => format!("[kill] {with_sub}"),
+        None => with_sub,
+    }
+}
+
+pub(super) fn format_conversation_cost(item: &ConversationListItem) -> String {
+    match item.priced_usd {
+        Some(usd) => {
+            let base = format_usd_short(usd);
+            if item.unpriced_requests > 0 {
+                format!("{base}+")
+            } else {
+                base
+            }
+        }
+        None => "-".to_string(),
     }
 }
 
@@ -1290,9 +1310,7 @@ const DEFAULT_STATIC_CONVERSATION_LIMIT: usize = 30;
 pub(super) fn render_conversations_list<W: Write>(
     items: &[ConversationListItem],
     timezone: &str,
-    query: Option<&str>,
-    show_subagents: bool,
-    limit: Option<usize>,
+    view: &ConversationsViewOptions<'_>,
     opts: &super::StatsOptions<'_>,
     out: &mut W,
 ) -> io::Result<()> {
@@ -1302,10 +1320,17 @@ pub(super) fn render_conversations_list<W: Write>(
         "agy-statusline conversations {sep} {} found {sep} {timezone}",
         items.len()
     );
-    if show_subagents {
+    if view.show_subagents {
         header.push_str(&format!(" {sep} +Sub"));
     }
-    if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+    if let Some(dir) = view.effective_cwd_filter() {
+        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or(".");
+        header.push_str(&format!(" {sep} Cwd:{dir_name}"));
+    }
+    if view.group_by_workspace {
+        header.push_str(&format!(" {sep} Grouped"));
+    }
+    if let Some(q) = view.query.map(str::trim).filter(|q| !q.is_empty()) {
         header.push_str(&format!(" {sep} /{q}"));
     }
     writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
@@ -1319,33 +1344,48 @@ pub(super) fn render_conversations_list<W: Write>(
         return Ok(());
     }
 
-    let max_rows = limit.unwrap_or(DEFAULT_STATIC_CONVERSATION_LIMIT);
+    let max_rows = view.limit.unwrap_or(DEFAULT_STATIC_CONVERSATION_LIMIT);
     let shown = &items[..items.len().min(max_rows)];
     let has_cli = items.iter().any(|it| it.source == "cli");
     let has_desktop = items.iter().any(|it| it.source == "desktop");
     let show_src = has_cli && has_desktop;
+    let show_cost = shown.iter().any(|it| it.priced_usd.is_some());
+    let show_diag = shown.iter().any(|it| !it.diagnostics.is_empty());
 
     let title_w = shown
         .iter()
         .map(|it| format_conversation_display_title(it).width())
         .max()
         .unwrap_or(20)
-        .clamp(16, 48);
+        .clamp(16, 40);
+    let model_w = shown
+        .iter()
+        .filter_map(|it| it.model.as_deref().map(UnicodeWidthStr::width))
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 18);
     let ws_w = shown
         .iter()
         .filter_map(|it| it.workspace.as_deref().map(UnicodeWidthStr::width))
         .max()
-        .unwrap_or(10)
-        .clamp(9, 20);
+        .unwrap_or(9)
+        .clamp(9, 18);
 
+    let cost_hdr = if show_cost { "     Cost" } else { "" };
+    let diag_hdr = if show_diag { "  Diag" } else { "" };
     let src_hdr = if show_src { "  Src" } else { "" };
+    let ws_col_hdr = if view.group_by_workspace {
+        String::new()
+    } else {
+        format!("  {:<ws_w$}", "Workspace")
+    };
     let tbl_hdr = format!(
-        "  {:<16}  {:<8}  {:<title_w$}  {:<ws_w$}  {:>6}  {:>3}{src_hdr}",
-        "Modified", "ID", "Title", "Workspace", "Steps", "Sub"
+        "  {:<16}  {:<8}  {:<title_w$}  {:<model_w$}{ws_col_hdr}  {:>5}  {:>7}  {:>6}{cost_hdr}  {:>6}  {:>3}{diag_hdr}{src_hdr}",
+        "Modified", "ID", "Title", "Model", "Turns", "Tokens", "Hit%", "Dur", "Sub"
     );
     writeln!(out, "\n{}", style_wrap(no_color, "2", &tbl_hdr))?;
 
-    for it in shown {
+    let write_row = |out: &mut W, it: &ConversationListItem| -> io::Result<()> {
         let modified = if it.last_modified_local.is_empty() {
             "-"
         } else {
@@ -1355,18 +1395,34 @@ pub(super) fn render_conversations_list<W: Write>(
         let is_sub = it.parent_conversation_id.is_some();
         let raw_title = format_conversation_display_title(it);
         let title_cell = pad_model_cell(&raw_title, title_w, ascii);
-        let styled_title = if is_sub {
+        let styled_title = if it.status == Some(ConversationStatus::Running) {
+            style_wrap(no_color, "1;38;5;78", &title_cell)
+        } else if is_sub {
             style_wrap(no_color, "38;5;177", &title_cell)
-        } else if it.title.is_none() {
+        } else if it.title.is_none() || it.status == Some(ConversationStatus::Killed) {
             style_wrap(no_color, "2", &title_cell)
         } else {
             title_cell
         };
-        let ws_cell = pad_model_cell(it.workspace.as_deref().unwrap_or("-"), ws_w, ascii);
-        let info = match it.step_count {
-            Some(steps) => format!("{steps}st"),
-            None => fmt_tok(it.db_size_bytes),
+        let model_cell = pad_model_cell(it.model.as_deref().unwrap_or("-"), model_w, ascii);
+        let turns_str = if it.turns > 0 {
+            it.turns.to_string()
+        } else if let Some(steps) = it.step_count {
+            format!("{steps}st")
+        } else {
+            "-".to_string()
         };
+        let tok_str = if it.total_tokens > 0 {
+            fmt_tok(it.total_tokens)
+        } else {
+            "-".to_string()
+        };
+        let hit_str = format_pct(it.cache_hit_pct);
+        let dur_str = it
+            .duration_secs
+            .filter(|&s| s > 0)
+            .map(format_duration_compact)
+            .unwrap_or_else(|| "-".to_string());
         let sub_raw = if it.subagent_count > 0 {
             format!("+{}", it.subagent_count)
         } else {
@@ -1380,19 +1436,69 @@ pub(super) fn render_conversations_list<W: Write>(
         };
         write!(
             out,
-            "  {}  {}  {}  {}  {:>6}  {}",
+            "  {}  {}  {}  {}",
             style_wrap(no_color, "2", &format!("{modified:<16}")),
             style_wrap(no_color, "38;5;81", &short_id),
             styled_title,
-            style_wrap(no_color, "38;5;75", &ws_cell),
-            info,
-            sub_styled,
+            style_wrap(no_color, "38;5;117", &model_cell),
         )?;
+        if !view.group_by_workspace {
+            let ws_cell = pad_model_cell(it.workspace.as_deref().unwrap_or("-"), ws_w, ascii);
+            write!(out, "  {}", style_wrap(no_color, "38;5;75", &ws_cell))?;
+        }
+        write!(out, "  {:>5}  {:>7}  {:>6}", turns_str, tok_str, hit_str)?;
+        if show_cost {
+            let cost_str = format_conversation_cost(it);
+            write!(out, "  {:>7}", cost_str)?;
+        }
+        write!(out, "  {:>6}  {}", dur_str, sub_styled)?;
+        if show_diag {
+            let diag_str = format_diagnostics_compact(&it.diagnostics, ascii)
+                .unwrap_or_else(|| "-".to_string());
+            let diag_style = if it.diagnostics.is_empty() {
+                "2"
+            } else {
+                "38;5;214"
+            };
+            write!(out, "  {}", style_wrap(no_color, diag_style, &diag_str))?;
+        }
         if show_src {
             let tag = if it.source == "desktop" { "app" } else { "cli" };
             write!(out, "  {}", style_wrap(no_color, "2", tag))?;
         }
-        writeln!(out)?;
+        writeln!(out)
+    };
+
+    if view.group_by_workspace {
+        let indices: Vec<usize> = (0..shown.len()).collect();
+        let groups = group_conversations_by_workspace(shown, &indices);
+        let arrow = if ascii { ">" } else { "▸" };
+        for group in &groups {
+            let cost_part = if group.has_priced {
+                format!(" {sep} {}", format_usd_short(group.priced_usd))
+            } else {
+                String::new()
+            };
+            let path_part = group
+                .path
+                .as_deref()
+                .map(|p| format!("  {p}"))
+                .unwrap_or_default();
+            let grp_line = format!(
+                "{arrow} {} ({} convs {sep} {}{cost_part}){path_part}",
+                group.label,
+                group.indices.len(),
+                fmt_tok(group.total_tokens),
+            );
+            writeln!(out, "\n  {}", style_wrap(no_color, "1;38;5;75", &grp_line))?;
+            for &idx in &group.indices {
+                write_row(out, &shown[idx])?;
+            }
+        }
+    } else {
+        for it in shown {
+            write_row(out, it)?;
+        }
     }
 
     if shown.len() < items.len() {

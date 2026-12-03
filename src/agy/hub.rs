@@ -11,9 +11,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::agy::model::is_generic_model_noise_token;
-use crate::agy::quota::{load_quota_snapshot, save_quota_snapshot, QuotaSnapshot, QuotaSource};
-use crate::statusline::metrics::{parse_window_token, parse_window_tokens_at};
-use crate::statusline::QuotaBucket;
+use crate::agy::quota::view::{parse_window_token, parse_window_tokens_at};
+use crate::agy::quota::{
+    load_quota_snapshot, save_quota_snapshot, QuotaBucket, QuotaSnapshot, QuotaSource,
+};
 use crate::sys::fmt::{tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{is_real_dir, modified_timestamp, read_bounded_regular_file};
 use crate::sys::time::parse_rfc3339_unix_secs;

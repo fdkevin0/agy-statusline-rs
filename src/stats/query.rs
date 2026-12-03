@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
+use crate::sys::fs::canonical_or_self;
+use crate::sys::git::resolve_git_common_dir;
+
 use super::metric::{MetricValue, StatsMetric, UsageCounters};
 use super::pricing::{
     fetch_models_dev_via_curl, round_usd_6, PricingCatalog, SyncMode, DEFAULT_PRICING_TTL_SECS,
@@ -27,8 +30,8 @@ use super::{
 };
 use crate::agy::db::compute_median;
 use crate::agy::hub::{fetch_or_load_quota_snapshot, HubQuotaResult};
+use crate::agy::quota::view::{summarize_quota_pools_with_history, CreditSeverity, QuotaView};
 use crate::agy::quota::QuotaSource;
-use crate::statusline::metrics::{summarize_quota_pools_with_history, CreditSeverity, QuotaView};
 use crate::sys::time::{civil_date_from_unix_day, format_day, unix_secs_to_utc_date, TimeZoneSpec};
 
 pub(super) const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -294,6 +297,10 @@ impl StatsDataset {
         self.events.len()
     }
 
+    pub(super) fn quota(&self) -> Option<&StatsQuotaReport> {
+        self.quota.as_ref()
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::stats) fn for_tests(
@@ -393,6 +400,104 @@ struct DayAccumulator {
     ttfts: Vec<f64>,
 }
 
+/// Precomputed directory & Git worktree matcher for `--cwd` / TUI `w` filtering.
+#[derive(Debug, Clone)]
+pub(in crate::stats) struct CwdMatcher {
+    target_dir: PathBuf,
+    target_git_common: Option<PathBuf>,
+}
+
+impl CwdMatcher {
+    pub(in crate::stats) fn new(dir: &Path) -> Self {
+        let target_dir = canonical_or_self(dir);
+        let target_git_common = resolve_git_common_dir(&target_dir);
+        Self {
+            target_dir,
+            target_git_common,
+        }
+    }
+
+    pub(in crate::stats) fn matches_paths(
+        &self,
+        workspace_paths: &[String],
+        git_cache: &mut HashMap<String, Option<PathBuf>>,
+    ) -> bool {
+        for raw_ws in workspace_paths {
+            let norm_ws = canonical_or_self(Path::new(raw_ws));
+            if norm_ws.starts_with(&self.target_dir) {
+                return true;
+            }
+            if let Some(target_common) = self.target_git_common.as_ref() {
+                let ws_common = git_cache
+                    .entry(raw_ws.clone())
+                    .or_insert_with(|| resolve_git_common_dir(&norm_ws));
+                if ws_common.as_ref() == Some(target_common) {
+                    return true;
+                }
+            } else if self.target_dir.starts_with(&norm_ws) {
+                // Only match ancestor workspaces when not inside a Git repo so a session opened
+                // in a broad parent directory (e.g. `~`) does not match unrelated nested repos.
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One workspace group for grouped conversation listing (`--group` / TUI `W`).
+#[derive(Debug, Clone)]
+pub(in crate::stats) struct WorkspaceConversationGroup {
+    pub(in crate::stats) label: String,
+    pub(in crate::stats) path: Option<String>,
+    pub(in crate::stats) indices: Vec<usize>,
+    pub(in crate::stats) total_tokens: u64,
+    pub(in crate::stats) priced_usd: f64,
+    pub(in crate::stats) has_priced: bool,
+}
+
+/// Groups `ordered_indices` into workspace buckets ordered by each bucket's first appearing item.
+pub(in crate::stats) fn group_conversations_by_workspace(
+    items: &[ConversationListItem],
+    ordered_indices: &[usize],
+) -> Vec<WorkspaceConversationGroup> {
+    let mut group_pos: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<WorkspaceConversationGroup> = Vec::new();
+
+    for &idx in ordered_indices {
+        let it = &items[idx];
+        let (key, label, path) = if let Some(first_path) = it.workspace_paths.first() {
+            let lbl = it.workspace.clone().unwrap_or_else(|| first_path.clone());
+            (first_path.clone(), lbl, Some(first_path.clone()))
+        } else if let Some(ws) = it.workspace.as_deref() {
+            (format!("name:{ws}"), ws.to_string(), None)
+        } else {
+            (String::new(), "(no workspace)".to_string(), None)
+        };
+
+        let g_idx = *group_pos.entry(key).or_insert_with(|| {
+            let pos = groups.len();
+            groups.push(WorkspaceConversationGroup {
+                label,
+                path,
+                indices: Vec::new(),
+                total_tokens: 0,
+                priced_usd: 0.0,
+                has_priced: false,
+            });
+            pos
+        });
+        let g = &mut groups[g_idx];
+        g.indices.push(idx);
+        g.total_tokens = g.total_tokens.saturating_add(it.total_tokens);
+        if let Some(usd) = it.priced_usd {
+            g.priced_usd += usd;
+            g.has_priced = true;
+        }
+    }
+
+    groups
+}
+
 /// Filters and fuzzy-ranks historical conversations using `nucleo-matcher` (shared by TUI and CLI).
 ///
 /// Preserves chronological newest-first order when `query` is empty; ranks by fuzzy relevance
@@ -402,9 +507,12 @@ pub(in crate::stats) fn filter_and_rank_conversations(
     query: &str,
     show_subagents: bool,
     source_filter: SourceFilter,
+    cwd_filter: Option<&Path>,
 ) -> Vec<usize> {
     let trimmed = query.trim();
-    let candidates = items
+    let cwd_matcher = cwd_filter.map(CwdMatcher::new);
+    let mut git_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let candidates: Vec<(usize, &ConversationListItem)> = items
         .iter()
         .enumerate()
         .filter(|(_, it)| show_subagents || it.parent_conversation_id.is_none())
@@ -412,10 +520,16 @@ pub(in crate::stats) fn filter_and_rank_conversations(
             SourceFilter::All => true,
             SourceFilter::Cli => it.source == "cli",
             SourceFilter::Desktop => it.source == "desktop",
-        });
+        })
+        .filter(|(_, it)| {
+            cwd_matcher
+                .as_ref()
+                .is_none_or(|m| m.matches_paths(&it.workspace_paths, &mut git_cache))
+        })
+        .collect();
 
     if trimmed.is_empty() {
-        return candidates.map(|(idx, _)| idx).collect();
+        return candidates.into_iter().map(|(idx, _)| idx).collect();
     }
 
     let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
@@ -430,6 +544,10 @@ pub(in crate::stats) fn filter_and_rank_conversations(
             haystack.push(' ');
             haystack.push_str(title);
         }
+        if let Some(model) = it.model.as_deref() {
+            haystack.push(' ');
+            haystack.push_str(model);
+        }
         if let Some(ws) = it.workspace.as_deref() {
             haystack.push(' ');
             haystack.push_str(ws);
@@ -437,6 +555,10 @@ pub(in crate::stats) fn filter_and_rank_conversations(
         if let Some(agent) = it.agent_name.as_deref() {
             haystack.push(' ');
             haystack.push_str(agent);
+        }
+        if let Some(status) = it.status {
+            haystack.push(' ');
+            haystack.push_str(status.as_str());
         }
         haystack.push(' ');
         haystack.push_str(&it.source);
@@ -1080,5 +1202,73 @@ mod tests {
         assert_eq!(v_hit.daily_rows[2].date, "2026-11-18");
         assert_eq!(v_hit.daily_rows[3].summary.requests, 0);
         assert_eq!(v_hit.daily_rows[4].summary.requests, 0);
+    }
+
+    #[test]
+    fn cwd_matcher_matches_subdirs_git_worktrees_and_groups_by_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_repo = dir.path().join("repo-main");
+        let main_sub = main_repo.join("src/stats");
+        let main_git = main_repo.join(".git");
+        let wt_gitdir = main_git.join("worktrees/feat-x");
+        let wt_dir = dir.path().join("repo-wt-feat-x");
+        let sibling_dir = dir.path().join("repo-main-other");
+
+        std::fs::create_dir_all(&main_sub).unwrap();
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let items = vec![
+            ConversationListItem {
+                conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                source: "cli".to_string(),
+                workspace: Some("repo-main".to_string()),
+                workspace_paths: vec![main_repo.to_string_lossy().into_owned()],
+                total_tokens: 1_000,
+                priced_usd: Some(0.10),
+                ..Default::default()
+            },
+            ConversationListItem {
+                conversation_id: "22222222-2222-4222-8222-222222222222".to_string(),
+                source: "cli".to_string(),
+                workspace: Some("repo-wt-feat-x".to_string()),
+                workspace_paths: vec![wt_dir.to_string_lossy().into_owned()],
+                total_tokens: 2_000,
+                priced_usd: Some(0.25),
+                ..Default::default()
+            },
+            ConversationListItem {
+                conversation_id: "33333333-3333-4333-8333-333333333333".to_string(),
+                source: "cli".to_string(),
+                workspace: Some("repo-main-other".to_string()),
+                workspace_paths: vec![sibling_dir.to_string_lossy().into_owned()],
+                total_tokens: 500,
+                ..Default::default()
+            },
+        ];
+
+        // Running from a subdirectory of main_repo matches main_repo + linked worktree, never sibling prefix.
+        let matched =
+            filter_and_rank_conversations(&items, "", false, SourceFilter::All, Some(&main_sub));
+        assert_eq!(matched, vec![0, 1]);
+
+        // Running from linked worktree also matches main_repo + worktree.
+        let matched_wt =
+            filter_and_rank_conversations(&items, "", false, SourceFilter::All, Some(&wt_dir));
+        assert_eq!(matched_wt, vec![0, 1]);
+
+        let groups = group_conversations_by_workspace(&items, &[0, 1, 2]);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].label, "repo-main");
+        assert_eq!(groups[0].total_tokens, 1_000);
+        assert_eq!(groups[1].label, "repo-wt-feat-x");
+        assert_eq!(groups[2].label, "repo-main-other");
     }
 }

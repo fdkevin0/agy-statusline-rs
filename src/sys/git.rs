@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::sys::fs::{
-    atomic_write_cache, is_real_dir, is_safe_cache_target, modified_timestamp,
+    atomic_write_cache, canonical_or_self, is_real_dir, is_safe_cache_target, modified_timestamp,
     read_bounded_file_to_string, read_bounded_regular_file,
 };
 use crate::sys::process::run_command_stdout_bounded;
@@ -106,6 +106,33 @@ fn resolve_git_repo(dir: &Path) -> Option<(PathBuf, Option<String>)> {
         cur = d.parent();
     }
     None
+}
+
+/// Resolves the canonical shared Git common directory (`.git`) for `dir`, returning the same
+/// path for a main repository and all of its linked `git worktree` checkouts.
+pub(crate) fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let (gitdir, worktree) = resolve_git_repo(dir)?;
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file() {
+        if let Ok(raw) = read_bounded_file_to_string(&commondir_file, MAX_GIT_METADATA_FILE_BYTES) {
+            let rel = raw.trim();
+            if !rel.is_empty() {
+                let path = PathBuf::from(rel);
+                let resolved = if path.is_relative() {
+                    gitdir.join(path)
+                } else {
+                    path
+                };
+                return Some(canonical_or_self(&resolved));
+            }
+        }
+    }
+    if worktree.is_some() {
+        if let Some(common) = gitdir.parent().and_then(Path::parent) {
+            return Some(canonical_or_self(common));
+        }
+    }
+    Some(canonical_or_self(&gitdir))
 }
 
 fn extract_worktree_name(gitdir: &Path) -> Option<String> {

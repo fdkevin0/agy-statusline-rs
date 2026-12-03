@@ -1,18 +1,40 @@
 //! Atomic `quota_snapshot.json` persistence and ring-buffer quota burn-rate tracking.
 
+pub(crate) mod view;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::statusline::QuotaBucket;
 use crate::sys::fmt::{ascii_values_conflict, trimmed_non_empty};
 use crate::sys::fs::{
     atomic_write_cache_preserving_mode, is_safe_cache_target, read_bounded_regular_file,
     BoundedReadError,
 };
 use crate::sys::time::parse_rfc3339_unix_secs;
+
+/// Rolling rate-limit bucket from AGY `quota`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuotaBucket {
+    /// Fraction of quota remaining (`0.0..=1.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+    /// Remaining credit amount when the bucket reports discrete units instead of a fraction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_amount: Option<i64>,
+    /// Countdown in seconds until the bucket resets (may be negative right after reset).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_in_seconds: Option<i64>,
+    /// ISO-8601 reset timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    /// Whether this bucket is disabled by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+}
 
 /// Filename stored under `$XDG_CACHE_HOME/agy-statusline/`.
 pub const QUOTA_SNAPSHOT_FILE: &str = "quota_snapshot.json";
