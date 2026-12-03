@@ -17,7 +17,8 @@ use super::{
 };
 use crate::agy::db::{
     is_valid_uuid, query_session_snapshot_for_id, read_db_with_seqlock,
-    resolve_conversation_db_path, ActiveOrchestratorTurn, SessionMetadata,
+    resolve_conversation_db_path, resolve_conversation_db_status, ActiveOrchestratorTurn,
+    ConversationDbResolution, SessionMetadata,
 };
 use crate::stats::pricing::{
     round_usd_6, ModelPricingRate, PricingCatalog, PricingFileFingerprint,
@@ -785,6 +786,19 @@ fn should_skip_topology_recheck_header(
         || shard.descendants.len() >= payload_total_subagents
 }
 
+fn is_canonical_descendant_uuid(id: &str, conv_id_lower: &str) -> bool {
+    is_valid_uuid(id) && !id.bytes().any(|b| b.is_ascii_uppercase()) && id != conv_id_lower
+}
+
+fn is_valid_cached_db_state(state: &Option<CachedDbState>) -> bool {
+    match state {
+        Some(CachedDbState::Verified { turns_pb, .. }) => {
+            PbDbTurns::decode(turns_pb.as_slice()).is_ok()
+        }
+        Some(CachedDbState::Absent) | None => true,
+    }
+}
+
 fn decode_validated_shard(
     bytes: &[u8],
     cli_dir: &Path,
@@ -794,6 +808,12 @@ fn decode_validated_shard(
     if parsed.schema_version != CONV_COST_SHARD_SCHEMA_VERSION
         || parsed.cli_dir != cli_dir_key(cli_dir)
         || parsed.conversation_id != conv_id_lower
+        || !parsed
+            .descendants
+            .keys()
+            .all(|id| is_canonical_descendant_uuid(id, conv_id_lower))
+        || !is_valid_cached_db_state(&parsed.parent)
+        || !parsed.descendants.values().all(is_valid_cached_db_state)
     {
         return None;
     }
@@ -928,6 +948,10 @@ pub(crate) fn lookup_cached_conversation_cost(
     if header.schema_version != CONV_COST_SHARD_SCHEMA_VERSION
         || header.cli_dir != cli_dir_key(cli_dir)
         || header.conversation_id != conv_id_lower
+        || !header
+            .descendants
+            .iter()
+            .all(|entry| is_canonical_descendant_uuid(&entry.id, &conv_id_lower))
     {
         return CostCacheLookup::Miss(None);
     }
@@ -946,9 +970,6 @@ pub(crate) fn lookup_cached_conversation_cost(
         .map(PricingFileFingerprint::from)
         .unwrap_or_default();
     let cached_cost = header.cost.map(ConversationCost::from);
-    if !header.complete || cached_pricing_fp != pricing_fp || !is_valid_cost(cached_cost) {
-        return unverified_miss(raw_bytes, false);
-    }
 
     let conv_dir = cli_dir.join("conversations");
     let conv_dir_meta = fs::symlink_metadata(&conv_dir)
@@ -956,13 +977,18 @@ pub(crate) fn lookup_cached_conversation_cost(
         .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
     let conv_dir_mtime = conv_dir_meta.as_ref().map(modified_timestamp);
 
-    let parent_fp = resolve_conversation_db_path(cli_dir, conversation_id)
-        .as_deref()
-        .and_then(db_file_fingerprint);
+    let parent_fp = match resolve_conversation_db_status(cli_dir, conversation_id) {
+        ConversationDbResolution::Valid(path) => db_file_fingerprint(&path),
+        ConversationDbResolution::Missing => None,
+        ConversationDbResolution::Unsafe => return CostCacheLookup::Miss(None),
+    };
     let parent_matches = header
         .parent
         .as_ref()
         .is_some_and(|p| p.matches_stat(parent_fp));
+    if !header.complete || cached_pricing_fp != pricing_fp || !is_valid_cost(cached_cost) {
+        return unverified_miss(raw_bytes, parent_matches);
+    }
     if !parent_matches {
         return unverified_miss(raw_bytes, false);
     }
@@ -1258,13 +1284,17 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
     let mut ephemeral_parent: Option<Vec<CostTurn>> = None;
     let mut ephemeral_descendants: HashMap<String, Vec<CostTurn>> = HashMap::new();
 
-    // Step 1: Validate or scan parent DB via symlink-safe `resolve_conversation_db_path`.
+    // Step 1: Validate or scan parent DB via symlink-safe `resolve_conversation_db_status`.
     let conv_dir = cli_dir.join("conversations");
     let conv_dir_meta = fs::symlink_metadata(&conv_dir)
         .ok()
         .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
     let conv_dir_mtime = conv_dir_meta.as_ref().map(modified_timestamp);
-    let parent_db_path = resolve_conversation_db_path(cli_dir, conversation_id);
+    let parent_db_path = match resolve_conversation_db_status(cli_dir, conversation_id) {
+        ConversationDbResolution::Valid(path) => Some(path),
+        ConversationDbResolution::Missing => None,
+        ConversationDbResolution::Unsafe => return (None, stats),
+    };
     let parent_stat_fp = parent_db_path.as_deref().and_then(db_file_fingerprint);
     let parent_cached_ok = parent_cache
         .as_ref()
@@ -2267,6 +2297,22 @@ mod tests {
             )),
             None
         );
+        // Rejected symlink path must never persist an Absent shard under cost_<lower>.pb.
+        let fresh_cache = dir.path().join("fresh_cache");
+        fs::create_dir_all(&fresh_cache).unwrap();
+        let (unsafe_cost, _) = estimate_conversation_cost_detailed(
+            &cli_dir,
+            upper,
+            || Cow::Borrowed(&pricing),
+            None,
+            Some((&fresh_cache, pricing_fp)),
+            None,
+            1_002,
+            0,
+            ScanBudget::Unlimited,
+        );
+        assert_eq!(unsafe_cost, None);
+        assert!(!fresh_cache.join(shard_filename(lower)).exists());
         assert_eq!(
             estimate_conversation_cost_usd(&cli_dir, upper, &pricing),
             None
@@ -2450,6 +2496,161 @@ mod tests {
                 &cache_dir, &cli_dir, parent, pricing_fp, 1_001, 0,
             )),
             None
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_descendant_id_in_cost_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join(".gemini/antigravity-cli");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let parent = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let pricing = PricingCatalog::default();
+        let pricing_fp = PricingFileFingerprint::default();
+        seed_cost_db(
+            &cli_dir,
+            parent,
+            1,
+            build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(1.00)),
+        );
+        // Place a valid SQLite DB outside `conversations/` that `../outside_secret` would reach.
+        let outside_db = cli_dir.join("outside_secret.db");
+        let outside_conn = Connection::open(&outside_db).unwrap();
+        outside_conn
+            .execute(
+                "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+                [],
+            )
+            .unwrap();
+        outside_conn
+            .execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+                [build_gen_blob(
+                    None,
+                    10,
+                    "m-s",
+                    "",
+                    100,
+                    0,
+                    50,
+                    0,
+                    1,
+                    100,
+                    Some(7.00),
+                )],
+            )
+            .unwrap();
+        drop(outside_conn);
+
+        // Seed a valid shard, then tamper its descendants list with a traversal ID.
+        let (clean, _) = estimate_conversation_cost_detailed(
+            &cli_dir,
+            parent,
+            || Cow::Borrowed(&pricing),
+            None,
+            Some((&cache_dir, pricing_fp)),
+            None,
+            1_000,
+            0,
+            ScanBudget::Unlimited,
+        );
+        assert_eq!(clean.unwrap().usd, Some(1.00));
+
+        let shard_path = cache_dir.join(shard_filename(parent));
+        let mut pb = PbConvCostShard::decode(fs::read(&shard_path).unwrap().as_slice()).unwrap();
+        pb.complete = false;
+        pb.descendants.push(PbDbEntry {
+            id: "../outside_secret".to_string(),
+            state: PB_DB_STATE_PENDING,
+            fp: None,
+            turns_pb: Vec::new(),
+        });
+        fs::write(&shard_path, pb.encode_to_vec()).unwrap();
+
+        // Lookup must reject the tampered shard (Miss(None)), never carrying tampered bytes.
+        assert!(matches!(
+            lookup_cached_conversation_cost(&cache_dir, &cli_dir, parent, pricing_fp, 1_001, 0),
+            CostCacheLookup::Miss(None)
+        ));
+        assert!(read_cost_shard(&cache_dir, &cli_dir, parent).is_none());
+
+        // Full estimation must ignore the tampered shard and compute parent-only $1.00.
+        let (rebuilt, stats) = estimate_conversation_cost_detailed(
+            &cli_dir,
+            parent,
+            || Cow::Borrowed(&pricing),
+            None,
+            Some((&cache_dir, pricing_fp)),
+            None,
+            1_001,
+            0,
+            ScanBudget::Unlimited,
+        );
+        assert!(stats.complete);
+        assert_eq!(stats.descendants_opened, 0);
+        assert_eq!(rebuilt.unwrap().usd, Some(1.00));
+        assert_eq!(rebuilt.unwrap().subagent_usd, None);
+    }
+
+    #[test]
+    fn self_heals_corrupt_nested_turns_pb_in_incomplete_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join(".gemini/antigravity-cli");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let parent = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let pricing = PricingCatalog::default();
+        let pricing_fp = PricingFileFingerprint::default();
+        seed_cost_db(
+            &cli_dir,
+            parent,
+            1,
+            build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(1.25)),
+        );
+
+        let (clean, _) = estimate_conversation_cost_detailed(
+            &cli_dir,
+            parent,
+            || Cow::Borrowed(&pricing),
+            None,
+            Some((&cache_dir, pricing_fp)),
+            None,
+            1_000,
+            0,
+            ScanBudget::Unlimited,
+        );
+        assert_eq!(clean.unwrap().usd, Some(1.25));
+
+        // Corrupt nested `parent.turns_pb` while marking the shard incomplete.
+        let shard_path = cache_dir.join(shard_filename(parent));
+        let mut pb = PbConvCostShard::decode(fs::read(&shard_path).unwrap().as_slice()).unwrap();
+        pb.complete = false;
+        pb.parent.as_mut().unwrap().turns_pb = vec![0xff, 0xff, 0xff, 0xff, 0xff];
+        fs::write(&shard_path, pb.encode_to_vec()).unwrap();
+
+        assert!(read_cost_shard(&cache_dir, &cli_dir, parent).is_none());
+
+        let (healed, stats) = estimate_conversation_cost_detailed(
+            &cli_dir,
+            parent,
+            || Cow::Borrowed(&pricing),
+            None,
+            Some((&cache_dir, pricing_fp)),
+            None,
+            1_001,
+            0,
+            ScanBudget::Unlimited,
+        );
+        assert!(stats.complete);
+        assert!(stats.parent_opened);
+        assert_eq!(healed.unwrap().usd, Some(1.25));
+        assert!(
+            read_cost_shard(&cache_dir, &cli_dir, parent)
+                .unwrap()
+                .complete
         );
     }
 }

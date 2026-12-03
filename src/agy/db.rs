@@ -16,7 +16,7 @@ use crate::agy::protobuf::{
     extract_gen_metadata_summary, extract_step_payload_system_text, extract_step_phase_metadata,
     is_foreign_cascade_id, RetryAttemptRecord, RetryStatusClass, TurnMetrics,
 };
-use crate::sys::fs::{is_absent_or_real_file, is_real_dir, modified_timestamp};
+use crate::sys::fs::{is_absent_or_real_file, modified_timestamp};
 
 const SQLITE_HEADER_BYTES: usize = 100;
 const SQLITE_WAL_HEADER_BYTES: u64 = 32;
@@ -146,6 +146,59 @@ pub(crate) fn is_safe_sqlite_file(db_path: &Path) -> bool {
     safe_sqlite_metadata(db_path).is_some()
 }
 
+/// Resolution status for `<cli_dir>/conversations/<conversation_id>.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConversationDbResolution {
+    /// Regular non-symlink database file with safe sidecars.
+    Valid(PathBuf),
+    /// Database file is genuinely absent (and exact-case sidecars are absent/regular).
+    Missing,
+    /// Invalid UUID, symlinked `conversations/` dir, symlinked `.db`/sidecar, or unreadable metadata.
+    Unsafe,
+}
+
+/// Resolves `<cli_dir>/conversations/<conversation_id>.db`, distinguishing `Missing` from `Unsafe`
+/// so callers never treat rejected symlink paths as absent databases.
+pub(crate) fn resolve_conversation_db_status(
+    cli_dir: &Path,
+    conversation_id: &str,
+) -> ConversationDbResolution {
+    if !is_valid_uuid(conversation_id) {
+        return ConversationDbResolution::Unsafe;
+    }
+    let conv_dir = cli_dir.join("conversations");
+    match fs::symlink_metadata(&conv_dir) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                return ConversationDbResolution::Unsafe;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return ConversationDbResolution::Missing;
+        }
+        Err(_) => return ConversationDbResolution::Unsafe,
+    }
+    let exact = conv_dir.join(format!("{conversation_id}.db"));
+    match inspect_sqlite_path(&exact) {
+        SqlitePathStatus::Valid(_) => ConversationDbResolution::Valid(exact),
+        SqlitePathStatus::Unsafe => ConversationDbResolution::Unsafe,
+        SqlitePathStatus::Missing => {
+            let lower = conversation_id.to_ascii_lowercase();
+            if lower != conversation_id {
+                let candidate = conv_dir.join(format!("{lower}.db"));
+                match inspect_sqlite_path(&candidate) {
+                    SqlitePathStatus::Valid(_) => ConversationDbResolution::Valid(candidate),
+                    SqlitePathStatus::Missing => ConversationDbResolution::Missing,
+                    SqlitePathStatus::Unsafe => ConversationDbResolution::Unsafe,
+                }
+            } else {
+                ConversationDbResolution::Missing
+            }
+        }
+    }
+}
+
 /// Resolves `<cli_dir>/conversations/<conversation_id>.db`, falling back to lowercase
 /// `<conversation_id_lower>.db` on case-sensitive filesystems only when the exact-case
 /// file is absent.
@@ -156,26 +209,9 @@ pub(crate) fn resolve_conversation_db_path(
     cli_dir: &Path,
     conversation_id: &str,
 ) -> Option<PathBuf> {
-    if !is_valid_uuid(conversation_id) {
-        return None;
-    }
-    let conv_dir = cli_dir.join("conversations");
-    if !is_real_dir(&conv_dir) {
-        return None;
-    }
-    let exact = conv_dir.join(format!("{conversation_id}.db"));
-    match inspect_sqlite_path(&exact) {
-        SqlitePathStatus::Valid(_) => Some(exact),
-        SqlitePathStatus::Unsafe => None,
-        SqlitePathStatus::Missing => {
-            let lower = conversation_id.to_ascii_lowercase();
-            if lower != conversation_id {
-                let candidate = conv_dir.join(format!("{lower}.db"));
-                is_safe_sqlite_file(&candidate).then_some(candidate)
-            } else {
-                None
-            }
-        }
+    match resolve_conversation_db_status(cli_dir, conversation_id) {
+        ConversationDbResolution::Valid(path) => Some(path),
+        ConversationDbResolution::Missing | ConversationDbResolution::Unsafe => None,
     }
 }
 

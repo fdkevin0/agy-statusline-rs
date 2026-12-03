@@ -28,7 +28,7 @@ use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
 use super::SqliteStats;
 use crate::agy::db::{
     compute_median, db_file_fingerprint, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
-    safe_sqlite_metadata, DbFileFingerprint,
+    safe_sqlite_metadata, sidecar_path, DbFileFingerprint,
 };
 use crate::agy::protobuf::{
     extract_gen_metadata_record, extract_step_metadata_record, extract_trajectory_created_at_secs,
@@ -36,7 +36,7 @@ use crate::agy::protobuf::{
     MAX_TURN_SPEED_TPS,
 };
 use crate::sys::fmt::trimmed_non_empty;
-use crate::sys::fs::{canonical_or_self, is_real_dir, modified_timestamp};
+use crate::sys::fs::{canonical_or_self, is_absent_or_real_file, is_real_dir, modified_timestamp};
 use crate::sys::time::TimeZoneSpec;
 
 const STEP_TYPE_ERROR_MESSAGE: i64 = 17;
@@ -1545,19 +1545,6 @@ pub(super) fn bfs_descendant_ids<'a>(
     out
 }
 
-fn has_clean_missing_summaries_sidecars(summaries_path: &Path) -> bool {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut os = summaries_path.as_os_str().to_os_string();
-        os.push(suffix);
-        match fs::symlink_metadata(PathBuf::from(os)) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// Resolves all descendant conversation UUIDs rooted at `root_id` from `conversation_summaries.db`.
 ///
 /// Returns `Some(Vec::new())` only when `conversation_summaries.db` is genuinely absent (with clean
@@ -1571,7 +1558,10 @@ fn resolve_descendant_conversation_ids(cli_dir: &Path, root_id: &str) -> Option<
     let summaries_path = cli_dir.join("conversation_summaries.db");
     match fs::symlink_metadata(&summaries_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return has_clean_missing_summaries_sidecars(&summaries_path).then(Vec::new);
+            let clean_sidecars = ["-wal", "-shm", "-journal"]
+                .iter()
+                .all(|suffix| is_absent_or_real_file(&sidecar_path(&summaries_path, suffix)));
+            return clean_sidecars.then(Vec::new);
         }
         Err(_) => return None,
         Ok(meta) => {
