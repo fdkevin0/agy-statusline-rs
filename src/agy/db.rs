@@ -185,15 +185,15 @@ pub(crate) fn resolve_conversation_db_status(
         SqlitePathStatus::Unsafe => ConversationDbResolution::Unsafe,
         SqlitePathStatus::Missing => {
             let lower = conversation_id.to_ascii_lowercase();
-            if lower != conversation_id {
+            if lower == conversation_id {
+                ConversationDbResolution::Missing
+            } else {
                 let candidate = conv_dir.join(format!("{lower}.db"));
                 match inspect_sqlite_path(&candidate) {
                     SqlitePathStatus::Valid(_) => ConversationDbResolution::Valid(candidate),
                     SqlitePathStatus::Missing => ConversationDbResolution::Missing,
                     SqlitePathStatus::Unsafe => ConversationDbResolution::Unsafe,
                 }
-            } else {
-                ConversationDbResolution::Missing
             }
         }
     }
@@ -587,7 +587,7 @@ pub(crate) fn compute_median(values: &[f64]) -> Option<f64> {
     sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
     if sorted.len().is_multiple_of(2) {
-        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+        Some(f64::midpoint(sorted[mid - 1], sorted[mid]))
     } else {
         Some(sorted[mid])
     }
@@ -945,8 +945,7 @@ pub(crate) fn query_session_snapshot_in(
             needs_orchestrator_phase,
         ))
     })
-    .map(|(snap, _)| snap)
-    .unwrap_or_default()
+    .map_or_default(|(snap, _)| snap)
 }
 
 /// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata

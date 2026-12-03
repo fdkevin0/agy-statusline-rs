@@ -960,26 +960,23 @@ fn draw_heatmap_pane(
         let row_y = inner.y.saturating_add(2 + wd_idx as u16);
         let mut row_spans = vec![Span::styled(prefix, pal.dim())];
         for (w_idx, week) in visible_weeks.iter().enumerate() {
-            match &week.daily[wd_idx] {
-                Some((date, val)) => {
-                    let lvl = heatmap_level_f64(val.magnitude(), peak_mag);
-                    let is_sel = state.selected_date() == Some(date.as_str());
-                    let glyph = glyphs[lvl];
-                    let gw = glyph.width() as u16;
-                    if row_y < inner.bottom() && cur_x.saturating_add(gw) <= inner.right() {
-                        cell_hits.push(HeatmapCellHit {
-                            rect: Rect::new(cur_x, row_y, gw, 1),
-                            date: date.clone(),
-                            has_activity: val.is_positive(),
-                        });
-                    }
-                    cur_x = cur_x.saturating_add(gw);
-                    row_spans.push(Span::styled(glyph, pal.heatmap(lvl, is_sel)));
+            if let Some((date, val)) = &week.daily[wd_idx] {
+                let lvl = heatmap_level_f64(val.magnitude(), peak_mag);
+                let is_sel = state.selected_date() == Some(date.as_str());
+                let glyph = glyphs[lvl];
+                let gw = glyph.width() as u16;
+                if row_y < inner.bottom() && cur_x.saturating_add(gw) <= inner.right() {
+                    cell_hits.push(HeatmapCellHit {
+                        rect: Rect::new(cur_x, row_y, gw, 1),
+                        date: date.clone(),
+                        has_activity: val.is_positive(),
+                    });
                 }
-                None => {
-                    cur_x = cur_x.saturating_add(2);
-                    row_spans.push(Span::raw("  "));
-                }
+                cur_x = cur_x.saturating_add(gw);
+                row_spans.push(Span::styled(glyph, pal.heatmap(lvl, is_sel)));
+            } else {
+                cur_x = cur_x.saturating_add(2);
+                row_spans.push(Span::raw("  "));
             }
             if w_idx + 1 < visible_weeks.len() {
                 cur_x = cur_x.saturating_add(1);

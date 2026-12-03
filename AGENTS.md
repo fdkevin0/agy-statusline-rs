@@ -23,7 +23,7 @@ cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo
 
 ## Core Invariants
 
-- **Zero unsafe code**: `#![forbid(unsafe_code)]` across library, binary, and integration tests.
+- **Zero unsafe code**: `[lints.rust] unsafe_code = "forbid"` in `Cargo.toml` across library, binary, and integration tests.
 - **Symlink-safe bounded I/O**: Reject symlinks (`symlink_metadata`), cap file/response sizes, and use atomic writes (`sys::fs`) for all persisted state (`config.json`, `settings.json`, cache files).
 - **Statusline hot path**: Zero network I/O; stdin execution (`main.rs`) always exits `0` to avoid tripping AGY's 30-failure circuit breaker.
 - **Test hygiene**: Keep Tier 1 unit tests offline and Tier 2 CLI tests isolated (`HOME`, `XDG_*`, minimal `PATH`, explicit env). Never use control flow (`if`, `for`, `while`, `match`, ternaries) or `sleep` calls inside `#[test]` functions.

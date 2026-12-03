@@ -27,11 +27,17 @@ pub(super) struct CachedDbEntry {
     pub(super) data: ScannedDbData,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct StatsScanCacheFile {
     schema_version: u32,
     #[serde(default)]
     entries: BTreeMap<String, CachedDbEntry>,
+}
+
+#[derive(Serialize)]
+struct StatsScanCacheFileRef<'a> {
+    schema_version: u32,
+    entries: &'a BTreeMap<String, CachedDbEntry>,
 }
 
 /// In-memory view of `stats_scan_cache.json` tracking whether disk persistence is needed.
@@ -62,7 +68,7 @@ impl GlobalStatsCache {
     }
 
     /// Returns cached [`ScannedDbData`] when `canonical_key` exists and its fingerprint matches.
-    pub(super) fn get_matching(
+    pub(super) fn matching(
         &self,
         canonical_key: &str,
         fingerprint: DbFileFingerprint,
@@ -108,15 +114,14 @@ impl GlobalStatsCache {
         }
 
         while self.entries.len() > MAX_STATS_SCAN_CACHE_ENTRIES {
-            let Some(first_key) = self.entries.keys().next().cloned() else {
+            if self.entries.pop_first().is_none() {
                 break;
-            };
-            self.entries.remove(&first_key);
+            }
         }
 
-        let payload = StatsScanCacheFile {
+        let payload = StatsScanCacheFileRef {
             schema_version: STATS_SCAN_CACHE_SCHEMA_VERSION,
-            entries: self.entries.clone(),
+            entries: &self.entries,
         };
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return false;
@@ -206,19 +211,19 @@ mod tests {
 
         let mut reloaded = GlobalStatsCache::load(&cache_path);
         assert_eq!(
-            reloaded.get_matching("/db/a.db", fp_a).unwrap().turns[0].input_tokens,
+            reloaded.matching("/db/a.db", fp_a).unwrap().turns[0].input_tokens,
             1_000
         );
         assert_eq!(
             reloaded
-                .get_matching("/db/a.db", fp_a)
+                .matching("/db/a.db", fp_a)
                 .unwrap()
                 .diagnostics
                 .compaction_steps,
             2
         );
         assert!(reloaded
-            .get_matching("/db/a.db", sample_fp(4096, 64, 1_795_000_010))
+            .matching("/db/a.db", sample_fp(4096, 64, 1_795_000_010))
             .is_none());
 
         let live = HashSet::from(["/db/a.db".to_string()]);
@@ -226,8 +231,8 @@ mod tests {
         assert!(reloaded.save_if_dirty(&cache_path));
 
         let pruned = GlobalStatsCache::load(&cache_path);
-        assert!(pruned.get_matching("/db/a.db", fp_a).is_some());
-        assert!(pruned.get_matching("/db/b.db", fp_b).is_none());
+        assert!(pruned.matching("/db/a.db", fp_a).is_some());
+        assert!(pruned.matching("/db/b.db", fp_b).is_none());
     }
 
     #[cfg(unix)]
@@ -266,9 +271,7 @@ mod tests {
         symlink(&real_dir, &sym_dir).unwrap();
         let via_sym_parent = sym_dir.join("stats_scan_cache.json");
         let loaded = GlobalStatsCache::load(&via_sym_parent);
-        assert!(loaded
-            .get_matching("/db/a.db", sample_fp(4096, 0, 0))
-            .is_none());
+        assert!(loaded.matching("/db/a.db", sample_fp(4096, 0, 0)).is_none());
         let mut writer = GlobalStatsCache::default();
         writer.upsert(
             "/db/c.db".to_string(),

@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Real-SQLite integration tests for Phase 1B optimizations:
 //! - Zero-lock 100-byte SQLite header readiness check (0-byte, journal, uninitialized, WAL, non-WAL)
 //! - Fork / side-question `origin_cascade_id` exclusion across statusline, cost, single-conv, and global stats
@@ -83,6 +82,7 @@ struct TestChatModel {
 }
 
 #[derive(Clone, PartialEq, Message)]
+#[expect(clippy::struct_field_names, reason = "mirrors protobuf field names")]
 struct TestUsage {
     #[prost(uint64, tag = "2")]
     input_tokens: u64,
@@ -147,7 +147,10 @@ fn encode_step(ts_secs: i64, origin_cid: Option<&str>, retries: Vec<TestRetryAtt
     .encode_to_vec()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder for prost GenMetadataBlob"
+)]
 fn encode_gen(
     step_idx: u64,
     origin_cid: Option<&str>,
@@ -159,14 +162,12 @@ fn encode_gen(
     model_cost: Option<f32>,
     retries: Vec<TestRetryAttempt>,
 ) -> Vec<u8> {
-    let extra_meta = origin_cid
-        .map(|cid| {
-            vec![TestMapEntry {
-                key: "cascade_id".to_string(),
-                value: cid.to_string(),
-            }]
-        })
-        .unwrap_or_default();
+    let extra_meta = origin_cid.map_or_default(|cid| {
+        vec![TestMapEntry {
+            key: "cascade_id".to_string(),
+            value: cid.to_string(),
+        }]
+    });
     TestGenBlob {
         chat_model: Some(TestChatModel {
             model: 1669,

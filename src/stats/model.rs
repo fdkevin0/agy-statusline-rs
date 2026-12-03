@@ -521,6 +521,10 @@ pub struct ConversationStatsReport {
     pub diagnostics: ConversationDiagnostics,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }

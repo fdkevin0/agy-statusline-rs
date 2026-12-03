@@ -336,7 +336,7 @@ impl TuiEditorState {
                 KeyCode::Right | KeyCode::Char('l') => self.swap_canvas_right(),
                 KeyCode::Up | KeyCode::Char('k') => self.move_grabbed_row(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.move_grabbed_row(1),
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('m') => {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ' | 'm') => {
                     self.grabbed = false;
                 }
                 _ => {}
@@ -370,7 +370,7 @@ impl TuiEditorState {
                     self.grabbed = true;
                 }
             }
-            KeyCode::Char(' ') | KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('x') => {
+            KeyCode::Char(' ' | 'x') | KeyCode::Backspace | KeyCode::Delete => {
                 if self.config.rows[self.canvas_row].is_empty() {
                     if matches!(code, KeyCode::Char(' ')) {
                         self.active_pane = ActivePane::Catalog;
@@ -419,7 +419,7 @@ impl TuiEditorState {
                 self.settings_idx += 1;
             }
             KeyCode::Left | KeyCode::Char('h') => self.adjust_setting(-1),
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Enter => {
+            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => {
                 self.adjust_setting(1);
             }
             _ => {}

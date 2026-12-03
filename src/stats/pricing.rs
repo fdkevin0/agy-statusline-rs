@@ -305,14 +305,13 @@ impl PricingCatalog {
                     SyncMode::BlockingIfStale => {
                         if !is_safe_pricing_cache_dir(dir) || in_retry_cooldown(dir, now_secs) {
                             cached
+                        } else if let Ok(fresh_file) =
+                            sync_models_dev_to_dir(dir, now_secs, fetcher)
+                        {
+                            Some(fresh_file)
                         } else {
-                            match sync_models_dev_to_dir(dir, now_secs, fetcher) {
-                                Ok(fresh_file) => Some(fresh_file),
-                                Err(_) => {
-                                    record_retry_cooldown(dir, now_secs);
-                                    cached
-                                }
-                            }
+                            record_retry_cooldown(dir, now_secs);
+                            cached
                         }
                     }
                     SyncMode::SpawnIfStale => {
@@ -608,6 +607,13 @@ fn load_cached_file(path: &Path) -> Option<CachedPricingFile> {
 
 /// Inspects `models_dev_pricing.json` under `cache_dir` and returns a concise diagnostic status.
 pub(crate) fn inspect_pricing_cache(cache_dir: &Path, now_unix_secs: u64) -> String {
+    #[derive(Deserialize)]
+    struct Summary {
+        fetched_at: u64,
+        #[serde(default)]
+        models: BTreeMap<String, Value>,
+    }
+
     let path = cache_dir.join(MODELS_DEV_CACHE_FILE);
     let (bytes, _) = match read_bounded_regular_file(&path, MAX_PRICING_JSON_BYTES) {
         Ok(read) => read,
@@ -619,12 +625,6 @@ pub(crate) fn inspect_pricing_cache(cache_dir: &Path, now_unix_secs: u64) -> Str
         }
         Err(BoundedReadError::Io(e)) => return format!("unreadable ({e})"),
     };
-    #[derive(Deserialize)]
-    struct Summary {
-        fetched_at: u64,
-        #[serde(default)]
-        models: BTreeMap<String, Value>,
-    }
     let parsed: Summary = match serde_json::from_slice(&bytes) {
         Ok(p) => p,
         Err(e) => {
@@ -970,54 +970,68 @@ fn pricing_cache_status(cache_dir: &Path, now_secs: u64) -> PricingCacheStatus {
     }
 }
 
+/// Action requested for `agy-statusline pricing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PricingAction {
+    /// Display current pricing cache status without network I/O.
+    Status,
+    /// Force-refresh pricing from `models.dev`.
+    Sync,
+    /// Refresh pricing only if the cache is missing or stale.
+    SyncIfStale,
+}
+
 /// Runs the `agy-statusline pricing` subcommand (`status` or `sync [--if-stale]`).
 pub fn run_pricing_command<W: io::Write>(
     cache_dir: &Path,
-    sync: bool,
-    if_stale: bool,
+    action: PricingAction,
     out: &mut W,
 ) -> io::Result<()> {
     let now_secs = unix_now_secs();
 
-    if sync {
-        let (status, did_fetch) = sync_models_dev_pricing_with(
-            cache_dir,
-            if_stale,
-            now_secs,
-            DEFAULT_PRICING_TTL_SECS,
-            fetch_models_dev_via_curl,
-        )?;
-        if did_fetch {
-            writeln!(
-                out,
-                "Synced {} models from models.dev -> {}",
-                status.cached_models,
-                status.cache_path.display()
+    match action {
+        PricingAction::Sync | PricingAction::SyncIfStale => {
+            let if_stale = action == PricingAction::SyncIfStale;
+            let (status, did_fetch) = sync_models_dev_pricing_with(
+                cache_dir,
+                if_stale,
+                now_secs,
+                DEFAULT_PRICING_TTL_SECS,
+                fetch_models_dev_via_curl,
             )?;
-        } else {
-            writeln!(
-                out,
-                "Pricing cache is fresh ({} models, ttl {}h): {}",
-                status.cached_models,
-                status.ttl_secs / 3_600,
-                status.cache_path.display()
-            )?;
+            if did_fetch {
+                writeln!(
+                    out,
+                    "Synced {} models from models.dev -> {}",
+                    status.cached_models,
+                    status.cache_path.display()
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Pricing cache is fresh ({} models, ttl {}h): {}",
+                    status.cached_models,
+                    status.ttl_secs / 3_600,
+                    status.cache_path.display()
+                )?;
+            }
+            Ok(())
         }
-        return Ok(());
+        PricingAction::Status => {
+            let status = pricing_cache_status(cache_dir, now_secs);
+            let age_desc = match status.fetched_at {
+                Some(ts) => {
+                    let age = now_secs.saturating_sub(ts);
+                    let state = if status.fresh { "fresh" } else { "stale" };
+                    format!("{age}s ago ({state}, ttl {}h)", status.ttl_secs / 3_600)
+                }
+                None => "not cached".to_string(),
+            };
+            writeln!(out, "Pricing cache: {}", status.cache_path.display())?;
+            writeln!(out, "Models cached: {} ({age_desc})", status.cached_models)?;
+            Ok(())
+        }
     }
-
-    let status = pricing_cache_status(cache_dir, now_secs);
-    let age_desc = match status.fetched_at {
-        Some(ts) => {
-            let age = now_secs.saturating_sub(ts);
-            let state = if status.fresh { "fresh" } else { "stale" };
-            format!("{age}s ago ({state}, ttl {}h)", status.ttl_secs / 3_600)
-        }
-        None => "not cached".to_string(),
-    };
-    writeln!(out, "Pricing cache: {}", status.cache_path.display())?;
-    writeln!(out, "Models cached: {} ({age_desc})", status.cached_models)?;
-    Ok(())
 }
 
 pub(super) fn round_usd_6(v: f64) -> f64 {
@@ -1655,7 +1669,7 @@ mod tests {
         let (_, openai_above_threshold) = catalog
             .estimate_cost(&["gpt-5.4"], 172_001, 100_000, 0, 100_000)
             .unwrap();
-        assert!((openai_above_threshold - 3.160005).abs() < 1e-6);
+        assert!((openai_above_threshold - 3.160_005).abs() < 1e-6);
 
         let (_, openai_inherited_cache_write) = catalog
             .estimate_cost(&["gpt-5.4"], 200_000, 0, 100_000, 0)
@@ -1671,7 +1685,7 @@ mod tests {
         let (_, haiku_above_100k) = catalog
             .estimate_cost(&["claude-haiku-next"], 100_001, 0, 0, 0)
             .unwrap();
-        assert!((haiku_above_100k - 0.200002).abs() < 1e-6);
+        assert!((haiku_above_100k - 0.200_002).abs() < 1e-6);
 
         let (_, haiku_at_200k) = catalog
             .estimate_cost(&["claude-haiku-next"], 200_000, 0, 0, 0)
@@ -1681,7 +1695,7 @@ mod tests {
         let (_, haiku_above_200k) = catalog
             .estimate_cost(&["claude-haiku-next"], 200_001, 0, 0, 0)
             .unwrap();
-        assert!((haiku_above_200k - 0.600003).abs() < 1e-6);
+        assert!((haiku_above_200k - 0.600_003).abs() < 1e-6);
 
         // Legacy `context_over_200k` fallback when `tiers` is absent.
         let (_, legacy_at_200k) = catalog
@@ -1692,7 +1706,7 @@ mod tests {
         let (_, legacy_above_200k) = catalog
             .estimate_cost(&["claude-sonnet-legacy"], 100_001, 50_000, 50_000, 0)
             .unwrap();
-        assert!((legacy_above_200k - 0.817506).abs() < 1e-6);
+        assert!((legacy_above_200k - 0.817_506).abs() < 1e-6);
     }
 
     #[cfg(unix)]

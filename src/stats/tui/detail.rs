@@ -285,13 +285,7 @@ impl DetailScreen {
     }
 
     fn cycle_sort_field(&mut self) {
-        let fields: Vec<TurnSortField> = if !self.turns_header_hits.cols.is_empty() {
-            self.turns_header_hits
-                .cols
-                .iter()
-                .map(|c| c.col.sort_field())
-                .collect()
-        } else {
+        let fields: Vec<TurnSortField> = if self.turns_header_hits.cols.is_empty() {
             let mut all = vec![
                 TurnSortField::Turn,
                 TurnSortField::Time,
@@ -312,6 +306,12 @@ impl DetailScreen {
                 all.retain(|&f| f != TurnSortField::Cost);
             }
             all
+        } else {
+            self.turns_header_hits
+                .cols
+                .iter()
+                .map(|c| c.col.sort_field())
+                .collect()
         };
         let next_field = fields
             .iter()

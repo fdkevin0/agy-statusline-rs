@@ -18,7 +18,7 @@ use crate::agy::quota::view::{
 };
 use crate::agy::quota::{inspect_quota_snapshot_file, SnapshotFileState};
 use crate::agy::settings::read_settings_object;
-use crate::config::layout::try_load_layout_config;
+use crate::config::layout::{try_load_layout_config, LayoutConfig};
 use crate::stats::{inspect_pricing_cache, MODELS_DEV_CACHE_FILE};
 use crate::statusline::render::write_statusline;
 use crate::statusline::{sample_preview_git, sample_preview_metadata, sample_preview_payload};
@@ -246,7 +246,7 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
             Some(SnapshotFileState::Invalid(msg)) => {
                 format!("snapshot invalid: {}", sanitize_inline_text(&msg))
             }
-            Some(SnapshotFileState::Missing) | Some(SnapshotFileState::Loaded(_)) => {
+            Some(SnapshotFileState::Missing | SnapshotFileState::Loaded(_)) => {
                 "no active Hub daemon, no cached snapshot".to_string()
             }
             None => "no active Hub daemon, cache dir unavailable".to_string(),
@@ -257,14 +257,14 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
 
     let snap = &res.snapshot;
     let age_secs = env.now_unix_secs.saturating_sub(snap.updated_at);
-    let source_desc = if !res.from_cache {
-        "live Hub RPC (fresh)".to_string()
-    } else {
+    let source_desc = if res.from_cache {
         format!(
             "cached {} ({} ago)",
             snap.source.label(),
             format_duration_compact(age_secs)
         )
+    } else {
+        "live Hub RPC (fresh)".to_string()
     };
 
     let mut header_parts = vec![source_desc];
@@ -357,7 +357,7 @@ fn run_doctor_with<W: Write>(
                 }
                 _ => format!("unreadable config: {e} (using built-in defaults)"),
             };
-            (Default::default(), state)
+            (LayoutConfig::default(), state)
         }
     };
     cfg.no_color = env.no_color;

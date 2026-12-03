@@ -4,8 +4,6 @@ mod conversation;
 mod cost_cache;
 mod global_cache;
 
-#[allow(unused_imports)]
-pub(crate) use conversation::collect_conversation_stats_with_diagnostics;
 pub(in crate::stats) use conversation::{
     collect_conversation_stats_report, conversation_watch_fingerprint,
     conversations_list_fingerprint, list_conversations, ConversationWatchFingerprint,
@@ -58,9 +56,15 @@ pub(crate) struct GlobalScanResult {
     pub(crate) sqlite: SqliteStats,
     pub(crate) events: Vec<UsageEvent>,
     pub(crate) diagnostics: ScanDiagnostics,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read in tests to assert scan cache hit counts")
+    )]
     pub(crate) cache_hits: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read in tests to assert scan cache miss counts")
+    )]
     pub(crate) cache_misses: usize,
 }
 
@@ -137,10 +141,18 @@ const TS_QUALITY_TRAJECTORY: u8 = 2;
 const TS_QUALITY_SECONDARY: u8 = 3;
 const TS_QUALITY_STEP_PRIMARY: u8 = 4;
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
@@ -448,7 +460,7 @@ fn discover_sqlite_db_targets(roots: &[(&'static str, PathBuf)]) -> Vec<DbTarget
             continue;
         };
         let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
-        sorted.sort_by_key(|e| e.file_name());
+        sorted.sort_by_key(std::fs::DirEntry::file_name);
         for entry in sorted {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -818,7 +830,7 @@ type ScannedMissResult = (
 
 fn scan_missed_targets_parallel(misses: &[(usize, String, &DbTarget)]) -> Vec<ScannedMissResult> {
     let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
+        .map_or(4, std::num::NonZero::get)
         .clamp(1, 8);
     if misses.len() <= 8 || workers == 1 {
         misses
@@ -869,7 +881,7 @@ fn scan_sqlite_targets_indexed(
         live_keys.insert(key.clone());
         let fp = db_file_fingerprint(&target.path);
         if let (Some(c), Some(fp_val)) = (cache.as_ref(), fp) {
-            if let Some(hit) = c.get_matching(&key, fp_val) {
+            if let Some(hit) = c.matching(&key, fp_val) {
                 slots[idx] = Some(hit.clone());
                 cache_hits += 1;
                 continue;
@@ -1218,13 +1230,11 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
 
         let cached = self.resolution_cache.get(&(eff_resp, eff_disp, model_enum));
         let owned_fallback;
-        let (direct_entry_idx, has_specific_qualifier) = match cached {
-            Some(entry) => (entry.1, entry.2),
-            None => {
-                owned_fallback =
-                    Self::resolve_uncached(self.pricing, eff_resp, eff_disp, model_enum);
-                (owned_fallback.1, owned_fallback.2)
-            }
+        let (direct_entry_idx, has_specific_qualifier) = if let Some(entry) = cached {
+            (entry.1, entry.2)
+        } else {
+            owned_fallback = Self::resolve_uncached(self.pricing, eff_resp, eff_disp, model_enum);
+            (owned_fallback.1, owned_fallback.2)
         };
 
         let entry_idx = direct_entry_idx.or_else(|| {
@@ -1261,13 +1271,12 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
             .resolution_cache
             .get(&(eff_resp, eff_disp, turn.model_enum));
         let owned_fallback;
-        let (model_group, direct_entry_idx, has_specific_qualifier) = match cached {
-            Some(entry) => (&entry.0, entry.1, entry.2),
-            None => {
-                owned_fallback =
-                    Self::resolve_uncached(self.pricing, eff_resp, eff_disp, turn.model_enum);
-                (&owned_fallback.0, owned_fallback.1, owned_fallback.2)
-            }
+        let (model_group, direct_entry_idx, has_specific_qualifier) = if let Some(entry) = cached {
+            (&entry.0, entry.1, entry.2)
+        } else {
+            owned_fallback =
+                Self::resolve_uncached(self.pricing, eff_resp, eff_disp, turn.model_enum);
+            (&owned_fallback.0, owned_fallback.1, owned_fallback.2)
         };
 
         let (pricing_key, cost_usd) = if let Some(usd) = valid_native_cost(turn.native_cost_usd) {

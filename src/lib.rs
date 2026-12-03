@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Safe Rust statusline and local usage analytics for Antigravity CLI (`agy`).
 //!
 //! Architecture pillars:

@@ -1,5 +1,6 @@
 //! Terminal report and 20-week activity heatmap renderer for `agy-statusline stats`.
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use jiff::civil::Date;
@@ -342,10 +343,10 @@ fn write_daily_table<W: Write>(
 }
 
 pub(super) fn format_quota_source_age(q: &StatsQuotaReport) -> String {
-    if !q.from_cache {
-        "live".to_string()
-    } else {
+    if q.from_cache {
         format!("cached {}", format_duration_compact(q.age_secs))
+    } else {
+        "live".to_string()
     }
 }
 
@@ -414,7 +415,7 @@ pub(super) fn format_retry_compact(diag: &ScanDiagnostics, ascii: bool) -> Optio
     };
     if diag.total_retry_delay_secs.is_finite() && diag.total_retry_delay_secs >= 0.5 {
         let secs = diag.total_retry_delay_secs.round().max(1.0) as u64;
-        out.push_str(&format!(" ({})", format_duration_compact(secs)));
+        let _ = write!(out, " ({})", format_duration_compact(secs));
     }
     Some(out)
 }
@@ -666,13 +667,13 @@ pub(super) fn render_stats_report_with_metric<W: Write>(
         report.today_local, report.timezone
     );
     if let Some(d) = report.filter_days {
-        header.push_str(&format!(" {sep} Last {d}d"));
+        let _ = write!(header, " {sep} Last {d}d");
     }
     if metric != StatsMetric::Total {
-        header.push_str(&format!(" {sep} Metric {}", metric.label()));
+        let _ = write!(header, " {sep} Metric {}", metric.label());
     }
     if let Some(first) = &report.first_active_date {
-        header.push_str(&format!(" {sep} first {first}"));
+        let _ = write!(header, " {sep} first {first}");
     }
     writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
 
@@ -909,7 +910,7 @@ fn write_conv_summary_row<W: Write>(
             summary.priced_requests,
             summary.unpriced_requests,
         );
-        write!(out, "  {:>9}", cost)?;
+        write!(out, "  {cost:>9}")?;
     }
     writeln!(out)
 }
@@ -931,7 +932,7 @@ pub(super) fn render_conversation_stats_report<W: Write>(
         report.conversation_id, report.source, report.timezone
     );
     if metric != StatsMetric::Total {
-        header.push_str(&format!(" {sep} Metric {}", metric.label()));
+        let _ = write!(header, " {sep} Metric {}", metric.label());
     }
     writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
 
@@ -1321,17 +1322,17 @@ pub(super) fn render_conversations_list<W: Write>(
         items.len()
     );
     if view.show_subagents {
-        header.push_str(&format!(" {sep} +Sub"));
+        let _ = write!(header, " {sep} +Sub");
     }
     if let Some(dir) = view.effective_cwd_filter() {
         let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or(".");
-        header.push_str(&format!(" {sep} Cwd:{dir_name}"));
+        let _ = write!(header, " {sep} Cwd:{dir_name}");
     }
     if view.group_by_workspace {
-        header.push_str(&format!(" {sep} Grouped"));
+        let _ = write!(header, " {sep} Grouped");
     }
     if let Some(q) = view.query.map(str::trim).filter(|q| !q.is_empty()) {
-        header.push_str(&format!(" {sep} /{q}"));
+        let _ = write!(header, " {sep} /{q}");
     }
     writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
 
@@ -1421,8 +1422,7 @@ pub(super) fn render_conversations_list<W: Write>(
         let dur_str = it
             .duration_secs
             .filter(|&s| s > 0)
-            .map(format_duration_compact)
-            .unwrap_or_else(|| "-".to_string());
+            .map_or_else(|| "-".to_string(), format_duration_compact);
         let sub_raw = if it.subagent_count > 0 {
             format!("+{}", it.subagent_count)
         } else {
@@ -1446,12 +1446,12 @@ pub(super) fn render_conversations_list<W: Write>(
             let ws_cell = pad_model_cell(it.workspace.as_deref().unwrap_or("-"), ws_w, ascii);
             write!(out, "  {}", style_wrap(no_color, "38;5;75", &ws_cell))?;
         }
-        write!(out, "  {:>5}  {:>7}  {:>6}", turns_str, tok_str, hit_str)?;
+        write!(out, "  {turns_str:>5}  {tok_str:>7}  {hit_str:>6}")?;
         if show_cost {
             let cost_str = format_conversation_cost(it);
-            write!(out, "  {:>7}", cost_str)?;
+            write!(out, "  {cost_str:>7}")?;
         }
-        write!(out, "  {:>6}  {}", dur_str, sub_styled)?;
+        write!(out, "  {dur_str:>6}  {sub_styled}")?;
         if show_diag {
             let diag_str = format_diagnostics_compact(&it.diagnostics, ascii)
                 .unwrap_or_else(|| "-".to_string());
@@ -1479,11 +1479,7 @@ pub(super) fn render_conversations_list<W: Write>(
             } else {
                 String::new()
             };
-            let path_part = group
-                .path
-                .as_deref()
-                .map(|p| format!("  {p}"))
-                .unwrap_or_default();
+            let path_part = group.path.as_deref().map_or_default(|p| format!("  {p}"));
             let grp_line = format!(
                 "{arrow} {} ({} convs {sep} {}{cost_part}){path_part}",
                 group.label,
@@ -1699,7 +1695,7 @@ mod tests {
                 index: idx,
                 conversation_id: "a724a956-091b-4bc9-a168-c301b572b1ed".to_string(),
                 is_subagent: false,
-                timestamp_local: Some(format!("2026-11-24 17:{:02}:00", idx)),
+                timestamp_local: Some(format!("2026-11-24 17:{idx:02}:00")),
                 model: "Gemini 4 Neon".to_string(),
                 input_tokens: 5_000,
                 cache_read_tokens: 100_000,

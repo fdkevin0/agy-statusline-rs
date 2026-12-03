@@ -1,5 +1,6 @@
 //! Domain-grouped widget renderers and inline text sanitization.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use unicode_width::UnicodeWidthStr;
@@ -57,8 +58,10 @@ impl Renderer<'_> {
             | WidgetId::Ttft
             | WidgetId::Thinking
             | WidgetId::Cost => self.render_usage_widget(widget, payload, ctx),
-            WidgetId::Quota5h => self.render_quota_widget(widget, &ctx.quota_5h, "5h", ctx),
-            WidgetId::QuotaWeekly => self.render_quota_widget(widget, &ctx.quota_weekly, "7d", ctx),
+            WidgetId::Quota5h => self.render_quota_widget(widget, ctx.quota_5h.as_ref(), "5h", ctx),
+            WidgetId::QuotaWeekly => {
+                self.render_quota_widget(widget, ctx.quota_weekly.as_ref(), "7d", ctx)
+            }
             WidgetId::Artifacts
             | WidgetId::Subagents
             | WidgetId::Tasks
@@ -314,8 +317,7 @@ impl Renderer<'_> {
                     vcs.and_then(|v| v.vcs_type.as_deref())
                         .map(sanitize_inline_text)
                         .filter(|t| !t.is_empty())
-                        .map(|t| format!("{t}:"))
-                        .unwrap_or_else(|| glyphs.branch.to_string())
+                        .map_or_else(|| glyphs.branch.to_string(), |t| format!("{t}:"))
                 } else {
                     glyphs.branch.to_string()
                 };
@@ -628,7 +630,7 @@ impl Renderer<'_> {
     fn render_quota_widget(
         &self,
         widget: WidgetId,
-        view: &Option<QuotaView>,
+        view: Option<&QuotaView>,
         fallback_label: &str,
         ctx: &RenderContext<'_>,
     ) -> Option<Segment> {
@@ -695,7 +697,7 @@ impl Renderer<'_> {
                 .as_ref()
                 .filter(|c| c.severity != CreditSeverity::Ok)
             {
-                full.push_str(&format!(" cr:{}", credit.remaining_amount));
+                let _ = write!(full, " cr:{}", credit.remaining_amount);
                 if credit.severity == CreditSeverity::Critical {
                     fg = pal.ctx_crit;
                     bold = true;

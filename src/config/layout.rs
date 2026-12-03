@@ -80,15 +80,16 @@ macro_rules! impl_cycle_enum {
             $all_vis const ALL: &'static [Self] = &[$(Self::$variant),+];
 
             /// Cycles forward (`dir = 1`) or backward (`dir = -1`).
+            #[must_use]
             pub const fn step(self, dir: isize) -> Self {
-                #[allow(dead_code)]
                 enum Order {
                     $($variant),+
                 }
                 let idx = match self {
                     $(Self::$variant => Order::$variant as isize,)+
                 };
-                Self::ALL[(idx + dir).rem_euclid(Self::ALL.len() as isize) as usize]
+                let len = Self::ALL.len() as isize;
+                Self::ALL[(idx + dir.rem_euclid(len)).rem_euclid(len) as usize]
             }
         }
     };
@@ -382,6 +383,10 @@ impl Preset {
 /// Persistent user configuration for multi-row statusline layout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "persisted serde JSON layout configuration schema"
+)]
 pub struct LayoutConfig {
     /// Ordered rows of widgets (normalized to 3 rows).
     pub rows: Vec<Vec<WidgetId>>,
@@ -563,6 +568,7 @@ impl LayoutConfig {
     }
 
     /// Returns `preset`'s layout while preserving persisted `stats`/`conversations` TUI preferences.
+    #[must_use]
     pub fn with_preset_preserving_prefs(&self, preset: Preset) -> Self {
         let mut layout = preset.to_layout();
         layout.stats_metric = self.stats_metric;
@@ -636,8 +642,7 @@ pub(crate) fn try_load_layout_config(path: &Path) -> io::Result<LayoutConfig> {
 
 /// Atomically writes `config` to `path` as pretty-printed JSON.
 pub fn save_layout_config(path: &Path, config: &LayoutConfig) -> io::Result<()> {
-    let mut json = serde_json::to_string_pretty(config)
-        .map_err(|e| io::Error::other(format!("failed to serialize layout config: {e}")))?;
+    let mut json = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
     json.push('\n');
     atomic_write(path, json.as_bytes())
 }
@@ -789,10 +794,10 @@ mod tests {
         assert_eq!(cfg.bar_length, 8);
         assert_eq!(cfg.speed_warn_threshold, 35.0);
         assert_eq!(cfg.rows.len(), MAX_ROWS);
-        assert!(!cfg.rows[0].is_empty());
+        assert_ne!(cfg.rows[0], Vec::new());
         assert_eq!(cfg.rows[0].last(), Some(&WidgetId::Version));
-        assert!(!cfg.rows[1].is_empty());
-        assert!(cfg.rows[2].is_empty());
+        assert_ne!(cfg.rows[1], Vec::new());
+        assert_eq!(cfg.rows[2], Vec::new());
         assert_eq!(WidgetId::CacheHit.priority(), 3);
     }
 

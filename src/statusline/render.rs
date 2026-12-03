@@ -21,6 +21,8 @@ use crate::sys::time::unix_now_secs;
 
 use emit::{compute_geometry, StyleGeometry};
 
+const MAX_TERMINAL_WIDTH: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactStage {
     VcsDropDiff,
@@ -320,7 +322,7 @@ fn layout_statusline_rows<'a>(
     extras: &RenderExtras<'a>,
     now_unix_secs: u64,
     cfg: &'a LayoutConfig,
-) -> (Renderer<'a>, Vec<Vec<Vec<Segment>>>) {
+) -> (Renderer<'a>, Vec<Vec<Vec<Segment>>>, Option<usize>) {
     let fallback_model = extras
         .resolved_model
         .is_none()
@@ -359,7 +361,8 @@ fn layout_statusline_rows<'a>(
         extras,
         cfg,
     );
-    let max_width = cfg.responsive.then_some(payload.terminal_width).flatten();
+    let term_width = payload.terminal_width.map(|w| w.min(MAX_TERMINAL_WIDTH));
+    let max_width = cfg.responsive.then_some(term_width).flatten();
 
     let rows = cfg
         .rows
@@ -373,7 +376,7 @@ fn layout_statusline_rows<'a>(
             fit::fit_row_groups(groups, max_width, renderer.geom, renderer.glyphs.ellipsis)
         })
         .collect();
-    (renderer, rows)
+    (renderer, rows, term_width)
 }
 
 /// Renders all non-empty configured rows using explicit snapshot/cache enrichments and timestamp.
@@ -386,9 +389,10 @@ pub(crate) fn write_statusline_with<W: IoWrite>(
     cfg: &LayoutConfig,
     out: &mut W,
 ) -> io::Result<()> {
-    let (renderer, rows) = layout_statusline_rows(payload, meta, git, extras, now_unix_secs, cfg);
+    let (renderer, rows, term_width) =
+        layout_statusline_rows(payload, meta, git, extras, now_unix_secs, cfg);
     for fitted in &rows {
-        renderer.write_row_groups(fitted, payload.terminal_width, out)?;
+        renderer.write_row_groups(fitted, term_width, out)?;
     }
     Ok(())
 }
@@ -401,12 +405,63 @@ pub(crate) fn render_statusline_lines(
     cfg: &LayoutConfig,
 ) -> Vec<ratatui::text::Line<'static>> {
     let extras = RenderExtras::default();
-    let (renderer, rows) =
+    let (renderer, rows, term_width) =
         layout_statusline_rows(payload, meta, git, &extras, unix_now_secs(), cfg);
     rows.iter()
-        .filter_map(|fitted| renderer.render_row_groups_line(fitted, payload.terminal_width))
+        .filter_map(|fitted| renderer.render_row_groups_line(fitted, term_width))
         .collect()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod clamp_tests {
+    use unicode_width::UnicodeWidthStr;
+
+    use super::*;
+
+    #[test]
+    fn spacer_clamps_huge_terminal_width() {
+        let payload = StatuslinePayload {
+            agent_state: Some("idle".to_string()),
+            terminal_width: Some(usize::MAX),
+            ..Default::default()
+        };
+        let cfg = LayoutConfig {
+            no_color: true,
+            rows: vec![vec![WidgetId::State, WidgetId::Spacer, WidgetId::State]],
+            ..LayoutConfig::default()
+        };
+
+        let mut out = Vec::new();
+        write_statusline(
+            &payload,
+            &SessionMetadata::default(),
+            &GitInfo::default(),
+            &cfg,
+            &mut out,
+        )
+        .expect("writing clamped statusline should succeed");
+        let rendered = String::from_utf8(out).expect("statusline output should be UTF-8");
+        let line = rendered.trim_end_matches('\n');
+        assert_eq!(
+            line.width(),
+            MAX_TERMINAL_WIDTH,
+            "spacer row width should clamp to MAX_TERMINAL_WIDTH"
+        );
+
+        let lines = render_statusline_lines(
+            &payload,
+            &SessionMetadata::default(),
+            &GitInfo::default(),
+            &cfg,
+        );
+        assert_eq!(lines.len(), 1, "expected a single rendered ratatui line");
+        assert_eq!(
+            lines[0].width(),
+            MAX_TERMINAL_WIDTH,
+            "ratatui spacer line width should clamp to MAX_TERMINAL_WIDTH"
+        );
+    }
+}

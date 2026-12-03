@@ -167,10 +167,10 @@ pub fn resolve_agy_daemon_dirs() -> Vec<PathBuf> {
 }
 
 fn resolve_agy_cli_dir_from(
-    antigravity_cli_home: Option<OsString>,
+    antigravity_cli_home: Option<&OsStr>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    expand_tilde_os(antigravity_cli_home.as_deref(), home.as_deref())
+    expand_tilde_os(antigravity_cli_home, home.as_deref())
         .or_else(|| home.map(|h| h.join(".gemini").join("antigravity-cli")))
 }
 
@@ -215,7 +215,8 @@ fn resolve_home_dir() -> Option<PathBuf> {
 /// Resolves the AGY CLI data directory (`ANTIGRAVITY_CLI_HOME`
 /// or `<home>/.gemini/antigravity-cli`).
 pub fn resolve_agy_cli_dir() -> Option<PathBuf> {
-    resolve_agy_cli_dir_from(env::var_os("ANTIGRAVITY_CLI_HOME"), resolve_home_dir())
+    let cli_home = env::var_os("ANTIGRAVITY_CLI_HOME");
+    resolve_agy_cli_dir_from(cli_home.as_deref(), resolve_home_dir())
 }
 
 /// Resolves `$XDG_CONFIG_HOME/agy-statusline` or `<home>/.config/agy-statusline`.
@@ -248,21 +249,21 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn os(s: &str) -> Option<OsString> {
-        Some(OsString::from(s))
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
     }
 
     #[test]
     fn resolves_home_with_fallback_and_ignores_empty() {
         assert_eq!(
-            resolve_home_dir_from(os("/home/alice"), os("/Users/alice")),
+            resolve_home_dir_from(Some(os("/home/alice")), Some(os("/Users/alice"))),
             Some(PathBuf::from("/home/alice"))
         );
         assert_eq!(
-            resolve_home_dir_from(os(""), os("/Users/alice")),
+            resolve_home_dir_from(Some(os("")), Some(os("/Users/alice"))),
             Some(PathBuf::from("/Users/alice"))
         );
-        assert_eq!(resolve_home_dir_from(os(""), os("")), None);
+        assert_eq!(resolve_home_dir_from(Some(os("")), Some(os(""))), None);
         assert_eq!(resolve_home_dir_from(None, None), None);
     }
 
@@ -270,15 +271,15 @@ mod tests {
     fn resolves_agy_cli_dir_precedence() {
         let home = Some(PathBuf::from("/home/alice"));
         assert_eq!(
-            resolve_agy_cli_dir_from(os("/custom/cli"), home.clone()),
+            resolve_agy_cli_dir_from(Some(OsStr::new("/custom/cli")), home.clone()),
             Some(PathBuf::from("/custom/cli"))
         );
         assert_eq!(
-            resolve_agy_cli_dir_from(os("~/custom-cli"), home.clone()),
+            resolve_agy_cli_dir_from(Some(OsStr::new("~/custom-cli")), home.clone()),
             Some(PathBuf::from("/home/alice/custom-cli"))
         );
         assert_eq!(
-            resolve_agy_cli_dir_from(os(""), home),
+            resolve_agy_cli_dir_from(Some(OsStr::new("")), home),
             Some(PathBuf::from("/home/alice/.gemini/antigravity-cli"))
         );
         assert_eq!(resolve_agy_cli_dir_from(None, None), None);
@@ -288,11 +289,11 @@ mod tests {
     fn resolves_xdg_config_and_cache_dirs() {
         let home = Some(PathBuf::from("/home/alice"));
         assert_eq!(
-            xdg_config_dir_from(os("/xdg/cfg"), home.clone()).unwrap(),
+            xdg_config_dir_from(Some(os("/xdg/cfg")), home.clone()).unwrap(),
             PathBuf::from("/xdg/cfg/agy-statusline")
         );
         assert_eq!(
-            xdg_config_dir_from(os(""), home.clone()).unwrap(),
+            xdg_config_dir_from(Some(os("")), home.clone()).unwrap(),
             PathBuf::from("/home/alice/.config/agy-statusline")
         );
         assert_eq!(
@@ -301,11 +302,11 @@ mod tests {
         );
 
         assert_eq!(
-            xdg_cache_dir_from(os("/xdg/cache"), home.clone()),
+            xdg_cache_dir_from(Some(os("/xdg/cache")), home.clone()),
             Some(PathBuf::from("/xdg/cache/agy-statusline"))
         );
         assert_eq!(
-            xdg_cache_dir_from(os(""), home),
+            xdg_cache_dir_from(Some(os("")), home),
             Some(PathBuf::from("/home/alice/.cache/agy-statusline"))
         );
         assert_eq!(xdg_cache_dir_from(None, None), None);
@@ -347,8 +348,8 @@ mod tests {
         assert_eq!(
             roots,
             vec![
-                ("cli", data_cli.clone()),
-                ("desktop", data_desk.clone()),
+                ("cli", data_cli),
+                ("desktop", data_desk),
                 ("cli", home.join(".gemini").join("antigravity-cli")),
                 ("desktop", home.join(".gemini").join("antigravity")),
             ]

@@ -120,6 +120,9 @@ pub(crate) fn run_command_stdout_bounded(
 
 /// Spawns `cmd` with piped stdin and null stdout/stderr, writes `stdin_bytes`, closes stdin,
 /// and waits up to `timeout` for the child to exit.
+///
+/// Note: `stdin_bytes` is written synchronously before the timeout loop and is intended for
+/// small payloads well below the OS pipe buffer.
 pub(crate) fn run_command_stdin_bounded(
     cmd: &mut Command,
     stdin_bytes: &[u8],

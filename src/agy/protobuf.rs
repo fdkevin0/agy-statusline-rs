@@ -401,7 +401,7 @@ pub fn classify_retry_attempt(
     error: Option<&str>,
     reason_code: u32,
 ) -> (RetryStatusClass, Option<u16>) {
-    let lower = error.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let lower = error.map_or("", str::trim).to_ascii_lowercase();
 
     if lower.contains("context canceled by user")
         || (lower.contains("stream reading error:") && lower.contains("context canceled"))
@@ -766,22 +766,22 @@ pub(crate) fn extract_step_payload_system_text(data: &[u8]) -> Option<String> {
 /// # Examples
 ///
 /// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use agy_statusline::agy::protobuf::extract_gen_metadata_record;
 ///
 /// // chat(1) -> { usage(4) -> { output(3)=100 }, duration(12) -> { seconds(1)=2 } }
 /// let blob = [0x0a, 0x08, 0x22, 0x02, 0x18, 0x64, 0x62, 0x02, 0x08, 0x02];
-/// let rec = extract_gen_metadata_record(&blob).unwrap();
+/// let rec = extract_gen_metadata_record(&blob).ok_or("missing record")?;
 /// assert_eq!(rec.decode_speed_tps(), Some(50.0));
+/// # Ok(())
+/// # }
 /// ```
 pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
     let blob = GenMetadataBlob::decode(data).ok()?;
     let step_indices = blob.step_indices;
     let chat = blob.chat_model?;
     let origin_cascade_id = extract_origin_cascade_id(&chat.extra_meta);
-    let usage = chat
-        .usage
-        .map(ModelUsage::into_attempt_record)
-        .unwrap_or_default();
+    let usage = chat.usage.map_or_default(ModelUsage::into_attempt_record);
     let model_enum = if usage.model_enum != 0 {
         usage.model_enum
     } else {
@@ -984,15 +984,12 @@ fn encode_test_retries(usages: &[UsageSpec<'_>], records: &[RetrySpec<'_>]) -> V
 pub(crate) fn encode_gen_blob(spec: GenBlobSpec<'_>) -> Vec<u8> {
     let retries = encode_test_retries(&spec.retries, &spec.retry_records);
 
-    let extra_meta = spec
-        .origin_cascade_id
-        .map(|cid| {
-            vec![ProtoStringMapEntry {
-                key: "cascade_id".to_string(),
-                value: cid.to_string(),
-            }]
-        })
-        .unwrap_or_default();
+    let extra_meta = spec.origin_cascade_id.map_or_else(Vec::new, |cid| {
+        vec![ProtoStringMapEntry {
+            key: "cascade_id".to_string(),
+            value: cid.to_string(),
+        }]
+    });
 
     GenMetadataBlob {
         chat_model: Some(ChatModelMetadata {
@@ -1345,7 +1342,7 @@ mod tests {
             Some("Model Alpha (Medium)")
         );
         assert!(rec.identity.is_empty());
-        assert!(rec.retry_usages.is_empty());
+        assert_eq!(rec.retry_usages, Vec::new());
 
         // Wire-compatibility: unpacked repeated step_indices = [14, 15] (prost emits packed by default).
         // chat(1) -> { model(3)=1 }, step_indices(2)=14, step_indices(2)=15

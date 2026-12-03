@@ -1,5 +1,7 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared test helpers; not every integration test binary uses all items"
+)]
 //! Shared test fixtures and isolated CLI runners for integration tests.
 
 use std::fs;
@@ -10,14 +12,14 @@ use std::process::{Command, Stdio};
 use prost::Message;
 use unicode_width::UnicodeWidthStr;
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_agy-statusline");
+pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_agy-statusline");
 
-pub use agy_statusline::unix_now_secs;
+pub(crate) use agy_statusline::unix_now_secs;
 
 /// Seeds a fresh empty `models_dev_pricing.json` under `cache_dir/agy-statusline` when absent
 /// so offline CLI tests never trigger detached background `pricing sync` child processes while
 /// preserving existing fixtures.
-pub fn seed_offline_cache_stamps_if_missing(cache_dir: &Path) {
+pub(crate) fn seed_offline_cache_stamps_if_missing(cache_dir: &Path) {
     let app_cache = cache_dir.join("agy-statusline");
     fs::create_dir_all(&app_cache).unwrap();
     let now_secs = unix_now_secs();
@@ -33,7 +35,7 @@ pub fn seed_offline_cache_stamps_if_missing(cache_dir: &Path) {
 /// `XDG_CONFIG_HOME = dir/config`, `XDG_CACHE_HOME = dir/cache`,
 /// `ANTIGRAVITY_CLI_HOME = dir/.gemini/antigravity-cli`, `TZ = UTC`,
 /// and an offline pricing cache pre-seeded if missing.
-pub fn isolated_cmd(program: impl AsRef<Path>, dir: &Path) -> Command {
+pub(crate) fn isolated_cmd(program: impl AsRef<Path>, dir: &Path) -> Command {
     let xdg_cache = dir.join("cache");
     seed_offline_cache_stamps_if_missing(&xdg_cache);
 
@@ -50,12 +52,12 @@ pub fn isolated_cmd(program: impl AsRef<Path>, dir: &Path) -> Command {
 }
 
 /// Returns an isolated `Command` for the compiled `agy-statusline` binary inside `dir`.
-pub fn isolated_agy_cmd(dir: &Path) -> Command {
+pub(crate) fn isolated_agy_cmd(dir: &Path) -> Command {
     isolated_cmd(BIN, dir)
 }
 
 /// Runs `agy-statusline` with `NO_COLOR=1` and `payload` piped to stdin, returning stdout.
-pub fn run_statusline_stdin(dir: &Path, args: &[&str], payload: &str) -> String {
+pub(crate) fn run_statusline_stdin(dir: &Path, args: &[&str], payload: &str) -> String {
     let mut child = isolated_agy_cmd(dir)
         .args(args)
         .env("NO_COLOR", "1")
@@ -76,7 +78,7 @@ pub fn run_statusline_stdin(dir: &Path, args: &[&str], payload: &str) -> String 
 }
 
 /// Returns the visible terminal width of the first line of `rendered` after stripping ANSI escapes.
-pub fn visible_line_width(rendered: &str) -> usize {
+pub(crate) fn visible_line_width(rendered: &str) -> usize {
     rendered
         .lines()
         .next()
@@ -122,6 +124,7 @@ struct ChatModelMetadata {
 }
 
 #[derive(Clone, PartialEq, Message)]
+#[expect(clippy::struct_field_names, reason = "mirrors protobuf field names")]
 struct ModelUsage {
     #[prost(uint64, tag = "2")]
     input_tokens: u64,
@@ -189,7 +192,7 @@ struct StepMetadataBlob {
     tool_call: Option<StepToolCall>,
 }
 
-pub fn build_step_meta_blob(secs: u64) -> Vec<u8> {
+pub(crate) fn build_step_meta_blob(secs: u64) -> Vec<u8> {
     StepMetadataBlob {
         created_at: Some(ProtoTimestamp {
             seconds: secs as i64,
@@ -199,7 +202,7 @@ pub fn build_step_meta_blob(secs: u64) -> Vec<u8> {
     .encode_to_vec()
 }
 
-pub fn build_step_tool_call_meta_blob(tool_name: &str) -> Vec<u8> {
+pub(crate) fn build_step_tool_call_meta_blob(tool_name: &str) -> Vec<u8> {
     StepMetadataBlob {
         created_at: None,
         tool_call: Some(StepToolCall {
@@ -209,7 +212,7 @@ pub fn build_step_tool_call_meta_blob(tool_name: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-pub fn build_step_system_payload_blob(text: &str) -> Vec<u8> {
+pub(crate) fn build_step_system_payload_blob(text: &str) -> Vec<u8> {
     StepPayloadBlob {
         system_message: Some(StepSystemMessage {
             text: Some(text.to_string()),
@@ -219,7 +222,7 @@ pub fn build_step_system_payload_blob(text: &str) -> Vec<u8> {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct TestGenSpec<'a> {
+pub(crate) struct TestGenSpec<'a> {
     pub step_idx: u64,
     pub model_enum: u64,
     pub resp_model: &'a str,
@@ -237,7 +240,7 @@ pub struct TestGenSpec<'a> {
     pub retry_delay_secs: i64,
 }
 
-pub fn build_gen_blob(spec: TestGenSpec<'_>) -> Vec<u8> {
+pub(crate) fn build_gen_blob(spec: TestGenSpec<'_>) -> Vec<u8> {
     let retries = spec
         .retry_error
         .map(|err| RetryAttempt {

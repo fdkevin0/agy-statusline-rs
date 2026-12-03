@@ -75,11 +75,9 @@ mod tests {
         now_unix_secs: u64,
     ) -> (Option<QuotaView>, Option<QuotaView>) {
         let model = payload.model.as_ref().and_then(ResolvedModel::from_payload);
-        payload
-            .quota
-            .as_ref()
-            .map(|q| resolve_quota_views_for_map(model.as_ref(), q, None, now_unix_secs))
-            .unwrap_or((None, None))
+        payload.quota.as_ref().map_or((None, None), |q| {
+            resolve_quota_views_for_map(model.as_ref(), q, None, now_unix_secs)
+        })
     }
 
     fn resolve_quota_5h_at(payload: &StatuslinePayload, now_unix_secs: u64) -> Option<QuotaView> {
