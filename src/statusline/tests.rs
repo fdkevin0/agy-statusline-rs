@@ -248,6 +248,7 @@ fn negative_payload_cost_triggers_fallback_estimation() {
         pricing: PricingSource::Catalog(&pricing),
         now_unix_secs: 0,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = crate::config::layout::ThemeStyle::Mono;
@@ -362,6 +363,7 @@ fn conversation_cost_cache_hits_skip_pricing_parse_and_invalidate_on_all_inputs(
         pricing: PricingSource::Effective(SyncMode::Offline),
         now_unix_secs: 1_700_000_000,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = crate::config::layout::ThemeStyle::Mono;
@@ -544,6 +546,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 600,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let idle_json =
         r#"{"plan_tier":"Pro","email":"dev@example.com","model":{"id":"gemini-4"},"quota":{}}"#;
@@ -563,6 +566,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 3_600,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let active_json = r#"{
         "plan_tier":"Pro",
@@ -589,6 +593,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 3_600 + MAX_QUOTA_FALLBACK_AGE_SECS + 60,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let empty_json = r#"{"email":"dev@example.com","model":{"id":"gemini-4"}}"#;
     let mut out3 = Vec::new();
@@ -785,6 +790,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 10,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut out1 = Vec::new();
     process_statusline(payload_json, &rt1, &cfg, &mut out1).unwrap();
@@ -804,6 +810,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 30,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut out2 = Vec::new();
     process_statusline(payload_json, &rt2, &cfg, &mut out2).unwrap();
@@ -825,6 +832,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 75,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut out3 = Vec::new();
     process_statusline(payload_json, &rt3, &cfg, &mut out3).unwrap();
@@ -851,6 +859,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 200,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut out4 = Vec::new();
     process_statusline(consumed_json, &rt4, &cfg, &mut out4).unwrap();
@@ -870,6 +879,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 260,
         cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
     };
     let mut out5 = Vec::new();
     process_statusline(stale_sibling_json, &rt5, &cfg, &mut out5).unwrap();

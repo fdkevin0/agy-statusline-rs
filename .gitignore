@@ -3,3 +3,4 @@
 *.profraw
 *.profdata
 .DS_Store
+.agents/skills/

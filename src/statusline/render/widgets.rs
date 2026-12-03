@@ -644,7 +644,7 @@ impl Renderer<'_> {
                 _ => false,
             };
             if allow_credit_fallback {
-                if let Some(credit) = ctx.primary_credit.as_ref() {
+                if let Some(credit) = ctx.visible_primary_credit() {
                     return Some(self.render_credit_segment(widget, credit));
                 }
             }
@@ -693,8 +693,7 @@ impl Renderer<'_> {
             && (!ctx.layout_has_quota_weekly || ctx.quota_weekly.is_some())
         {
             if let Some(credit) = ctx
-                .primary_credit
-                .as_ref()
+                .visible_primary_credit()
                 .filter(|c| c.severity != CreditSeverity::Ok)
             {
                 let _ = write!(full, " cr:{}", credit.remaining_amount);

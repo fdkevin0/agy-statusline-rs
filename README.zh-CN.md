@@ -12,7 +12,7 @@
 
 ## 环境要求
 
-- **Antigravity CLI `>= 1.5.15`**（如需合并聚合 `~/.gemini/antigravity` 桌面端会话，需 **Antigravity Desktop `>= 2.35.0`**）。
+- **Antigravity CLI `>= 1.5.23`**（如需合并聚合 `~/.gemini/antigravity` 桌面端会话，需 **Antigravity Desktop `>= 2.35.0`**）。
 
 ## 安装
 

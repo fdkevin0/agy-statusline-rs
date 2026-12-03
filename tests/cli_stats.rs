@@ -853,3 +853,76 @@ fn cli_stats_persists_global_scan_cache_and_surfaces_quota_and_diagnostics() {
     assert_eq!(conv_report.diagnostics.total.compaction_steps, 1);
     assert_eq!(conv_report.diagnostics.total.error_steps, 1);
 }
+
+#[test]
+fn cli_conversations_clean_empty_previews_refuses_non_tty_and_deletes_with_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cli_root = home.join(".gemini").join("antigravity-cli");
+    let conv_dir = cli_root.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let empty_id = "aaaaaaaa-1111-2222-3333-444444444444";
+    let non_empty_id = "bbbbbbbb-1111-2222-3333-444444444444";
+
+    let empty_conn = Connection::open(conv_dir.join(format!("{empty_id}.db"))).unwrap();
+    empty_conn
+        .execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+    drop(empty_conn);
+    fs::create_dir_all(cli_root.join("brain").join(empty_id).join("scratch")).unwrap();
+
+    let non_empty_conn = Connection::open(conv_dir.join(format!("{non_empty_id}.db"))).unwrap();
+    non_empty_conn
+        .execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+             INSERT INTO steps VALUES (0, 1, X'01');
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+    drop(non_empty_conn);
+
+    // 1) Non-TTY without --yes or --dry-run refuses safely.
+    let refused = isolated_agy_cmd(home)
+        .args(["conversations", "clean-empty", "--min-age", "0"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(conv_dir.join(format!("{empty_id}.db")).exists());
+
+    // 2) --dry-run --json previews without modifying disk.
+    let dry = isolated_agy_cmd(home)
+        .args([
+            "conv",
+            "clean-empty",
+            "--dry-run",
+            "--min-age",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{dry:?}");
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["matched"], 1);
+    assert_eq!(dry_json["deleted"], 0);
+    assert!(conv_dir.join(format!("{empty_id}.db")).exists());
+
+    // 3) --yes deletes the empty conversation DB and empty brain skeleton, preserving non-empty DB.
+    let cleaned = isolated_agy_cmd(home)
+        .args(["conv", "prune", "-y", "--min-age", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    let cleaned_json: serde_json::Value = serde_json::from_slice(&cleaned.stdout).unwrap();
+    assert_eq!(cleaned_json["dry_run"], false);
+    assert_eq!(cleaned_json["deleted"], 1);
+    assert_eq!(cleaned_json["removed_brain_dirs"], 1);
+    assert!(!conv_dir.join(format!("{empty_id}.db")).exists());
+    assert!(!cli_root.join("brain").join(empty_id).exists());
+    assert!(conv_dir.join(format!("{non_empty_id}.db")).exists());
+}

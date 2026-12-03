@@ -12,8 +12,9 @@ use crate::agy::quota::BucketHistory;
 use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, MIN_BAR_LENGTH};
 use crate::statusline::git::GitInfo;
 use crate::statusline::metrics::{
-    classify_credit_severity, current_context_tokens, resolve_primary_credit_from_map,
-    resolve_quota_views_for_map, valid_cache_usage, CreditView, QuotaView,
+    classify_credit_severity, current_context_tokens, resolve_effective_context_limit,
+    resolve_primary_credit_from_map, resolve_quota_views_for_map, valid_cache_usage, CreditView,
+    QuotaView,
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
@@ -143,6 +144,7 @@ pub(crate) struct RenderExtras<'a> {
     pub(crate) plan_tier_override: Option<&'a str>,
     pub(crate) ai_credits_fallback: Option<i64>,
     pub(crate) resolved_model: Option<&'a ResolvedModel>,
+    pub(crate) auto_compact_override: Option<&'a str>,
 }
 
 struct RenderContext<'a> {
@@ -165,6 +167,26 @@ struct RenderContext<'a> {
     git: &'a GitInfo,
 }
 
+impl RenderContext<'_> {
+    /// Returns the primary credit reserve when it should be surfaced in the statusline.
+    ///
+    /// Matches AGY `>= 1.5.14`: suppresses an empty (`<= 0`) credit balance while at least
+    /// one active windowed quota bucket exists and none of the active buckets are exhausted.
+    pub(super) fn visible_primary_credit(&self) -> Option<&CreditView> {
+        let credit = self.primary_credit.as_ref()?;
+        let has_available_window_quota = (self.quota_5h.is_some() || self.quota_weekly.is_some())
+            && self
+                .quota_5h
+                .as_ref()
+                .is_none_or(QuotaView::has_remaining_capacity)
+            && self
+                .quota_weekly
+                .as_ref()
+                .is_none_or(QuotaView::has_remaining_capacity);
+        (credit.remaining_amount > 0 || !has_available_window_quota).then_some(credit)
+    }
+}
+
 struct ResolvedQuotas {
     quota_5h: Option<QuotaView>,
     quota_weekly: Option<QuotaView>,
@@ -184,13 +206,15 @@ impl<'a> RenderContext<'a> {
         let cache = valid_cache_usage(payload);
         let cur_ctx = current_context_tokens(payload)
             .or_else(|| meta.estimated_context_tokens.filter(|&v| v > 0));
-        let eff_limit = meta.max_context_tokens.filter(|&v| v > 0).or_else(|| {
-            payload
-                .context_window
-                .as_ref()
-                .and_then(|c| c.context_window_size)
-                .filter(|&v| v > 0)
-        });
+        let window_size = payload
+            .context_window
+            .as_ref()
+            .and_then(|c| c.context_window_size);
+        let eff_limit = resolve_effective_context_limit(
+            window_size,
+            meta.max_context_tokens,
+            extras.auto_compact_override,
+        );
         let used_pct = match (cur_ctx, eff_limit) {
             (Some(cur), Some(lim)) => (cur as f64) * 100.0 / (lim as f64),
             _ => payload

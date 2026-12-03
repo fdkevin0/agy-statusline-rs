@@ -1,8 +1,14 @@
 //! Read-only SQLite `gen_metadata` and `steps.metadata` scanner.
 
+mod clean;
 mod conversation;
 mod cost_cache;
 mod global_cache;
+
+pub use clean::{
+    run_clean_empty_conversations_command, CleanEmptyMode, CleanEmptyOptions,
+    DEFAULT_CLEAN_EMPTY_MIN_AGE_SECS,
+};
 
 pub(in crate::stats) use conversation::{
     collect_conversation_stats_report, conversation_watch_fingerprint,
