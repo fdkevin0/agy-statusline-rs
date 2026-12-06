@@ -12,7 +12,7 @@ Safe Rust (`#![forbid(unsafe_code)]`) statusline and local usage analytics dashb
 
 ## Requirements
 
-- **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`** to include `~/.gemini/antigravity` desktop conversations).
+- **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`** to include `~/.gemini/antigravity` desktop conversations).
 
 ## Install
 
