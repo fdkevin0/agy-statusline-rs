@@ -9,16 +9,14 @@ use crossterm::event::{
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState,
-};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::{
-    compute_header_hits, render_footer_bar, right_cell, sort_header_cell, ClickRegions, HeaderHits,
-    Palette, SpanBar, TableChrome, TableHit,
+    cmp_opt_f64, compute_header_hits, render_footer_bar, render_table_with_scrollbar, right_cell,
+    sort_header_cell, ClickRegions, HeaderHits, Palette, SpanBar, TableChrome, TableHit,
 };
 use crate::stats::metric::{
     format_pct, format_usd_short, ConversationSort, ConversationSortField, SortDir,
@@ -27,12 +25,12 @@ use crate::stats::query::{
     filter_and_rank_conversations, group_conversations_by_workspace, SourceFilter,
 };
 use crate::stats::render::{
-    format_conversation_cost, format_conversation_display_title, format_diagnostics_compact,
+    format_conversation_cost, format_conversation_display_title, format_conversation_duration,
+    format_conversation_source_tag, format_conversation_subagents, format_conversation_tokens,
+    format_conversation_turns, format_diagnostics_compact,
 };
 use crate::stats::{ConversationListItem, ConversationStatus, ConversationsViewOptions};
-use crate::sys::fmt::{
-    format_duration_compact, format_tokens_string as fmt_tok, truncate_to_width,
-};
+use crate::sys::fmt::{format_tokens_string as fmt_tok, truncate_to_width};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PickerAction {
@@ -82,12 +80,68 @@ fn cmp_opt_str_ci(a: Option<&str>, b: Option<&str>, dir: SortDir) -> Ordering {
     }
 }
 
-fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, dir: SortDir) -> Ordering {
-    match (a, b) {
-        (Some(va), Some(vb)) => dir.apply(va.total_cmp(&vb)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerCol {
+    Sort(ConversationSortField),
+    Diag,
+}
+
+impl PickerCol {
+    const fn sort_field(self) -> Option<ConversationSortField> {
+        match self {
+            Self::Sort(field) => Some(field),
+            Self::Diag => None,
+        }
+    }
+
+    const fn is_right_aligned(self) -> bool {
+        matches!(
+            self,
+            Self::Sort(
+                ConversationSortField::Turns
+                    | ConversationSortField::Tokens
+                    | ConversationSortField::CacheHit
+                    | ConversationSortField::Cost
+                    | ConversationSortField::Duration
+                    | ConversationSortField::Subagents
+            )
+        )
+    }
+
+    fn constraint(self, show_full_time: bool) -> Constraint {
+        match self {
+            Self::Sort(ConversationSortField::Modified) => {
+                Constraint::Length(if show_full_time { 16 } else { 11 })
+            }
+            Self::Sort(ConversationSortField::Id) | Self::Diag => Constraint::Length(10),
+            Self::Sort(ConversationSortField::Title) => Constraint::Min(14),
+            Self::Sort(ConversationSortField::Model | ConversationSortField::Workspace) => {
+                Constraint::Length(14)
+            }
+            Self::Sort(ConversationSortField::Turns) => Constraint::Length(5),
+            Self::Sort(ConversationSortField::Tokens | ConversationSortField::Cost) => {
+                Constraint::Length(7)
+            }
+            Self::Sort(ConversationSortField::CacheHit | ConversationSortField::Duration) => {
+                Constraint::Length(6)
+            }
+            Self::Sort(ConversationSortField::Subagents | ConversationSortField::Source) => {
+                Constraint::Length(4)
+            }
+        }
+    }
+
+    fn header(self, sort: ConversationSort, pal: &Palette) -> Cell<'static> {
+        match self {
+            Self::Sort(field) => sort_header_cell(
+                field.header_label(),
+                sort.field == field,
+                sort.dir,
+                self.is_right_aligned(),
+                pal,
+            ),
+            Self::Diag => Cell::from("Diag").style(pal.dim()),
+        }
     }
 }
 
@@ -124,12 +178,6 @@ fn cmp_conversations(
         ConversationSortField::CacheHit => cmp_opt_f64(a.cache_hit_pct, b.cache_hit_pct, sort.dir),
         ConversationSortField::Cost => cmp_opt_f64(a.priced_usd, b.priced_usd, sort.dir),
         ConversationSortField::Duration => cmp_opt_u64(a.duration_secs, b.duration_secs, sort.dir),
-        ConversationSortField::Steps => match (a.step_count, b.step_count) {
-            (Some(sa), Some(sb)) => sort.dir.apply(sa.cmp(&sb)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => sort.dir.apply(a.db_size_bytes.cmp(&b.db_size_bytes)),
-        },
         ConversationSortField::Subagents => sort.dir.apply(a.subagent_count.cmp(&b.subagent_count)),
         ConversationSortField::Source => sort.dir.apply(a.source.cmp(&b.source)),
     };
@@ -166,6 +214,7 @@ pub(super) struct PickerScreen {
     footer_hits: ClickRegions<PickerClick>,
     table_hit: TableHit,
     header_hits: HeaderHits<Option<ConversationSortField>>,
+    last_list_width: Option<usize>,
 }
 
 impl PickerScreen {
@@ -201,6 +250,7 @@ impl PickerScreen {
             footer_hits: ClickRegions::default(),
             table_hit: TableHit::default(),
             header_hits: HeaderHits::default(),
+            last_list_width: None,
         };
         screen.replace_items(items, active_id);
         screen
@@ -402,28 +452,41 @@ impl PickerScreen {
         }
     }
 
+    fn visible_columns(&self, inner_w: usize) -> Vec<PickerCol> {
+        use ConversationSortField as F;
+        let candidates: &[(PickerCol, bool)] = &[
+            (PickerCol::Sort(F::Modified), true),
+            (PickerCol::Sort(F::Id), true),
+            (PickerCol::Sort(F::Title), true),
+            (PickerCol::Sort(F::Model), inner_w >= 88),
+            (
+                PickerCol::Sort(F::Workspace),
+                !self.grouped && inner_w >= 102,
+            ),
+            (PickerCol::Sort(F::Turns), inner_w >= 112),
+            (PickerCol::Sort(F::Tokens), inner_w >= 64),
+            (PickerCol::Sort(F::CacheHit), inner_w >= 120),
+            (PickerCol::Sort(F::Cost), self.has_cost && inner_w >= 74),
+            (PickerCol::Sort(F::Duration), inner_w >= 128),
+            (PickerCol::Sort(F::Subagents), inner_w >= 134),
+            (
+                PickerCol::Sort(F::Source),
+                self.has_cli && self.has_desktop && inner_w >= 140,
+            ),
+            (PickerCol::Diag, self.has_diag && inner_w >= 150),
+        ];
+        candidates
+            .iter()
+            .filter_map(|&(col, visible)| visible.then_some(col))
+            .collect()
+    }
+
     fn cycle_sort_field(&mut self) {
-        let fields: Vec<ConversationSortField> = if self.header_hits.cols.is_empty() {
-            let mut all = vec![
-                ConversationSortField::Modified,
-                ConversationSortField::Id,
-                ConversationSortField::Title,
-                ConversationSortField::Model,
-                ConversationSortField::Workspace,
-                ConversationSortField::Turns,
-                ConversationSortField::Tokens,
-                ConversationSortField::CacheHit,
-                ConversationSortField::Cost,
-                ConversationSortField::Duration,
-                ConversationSortField::Subagents,
-            ];
-            if self.has_cli && self.has_desktop {
-                all.push(ConversationSortField::Source);
-            }
-            all
-        } else {
-            self.header_hits.cols.iter().filter_map(|c| c.col).collect()
-        };
+        let fields: Vec<ConversationSortField> = self
+            .visible_columns(self.last_list_width.unwrap_or(usize::MAX))
+            .into_iter()
+            .filter_map(PickerCol::sort_field)
+            .collect();
         let next_field = fields
             .iter()
             .position(|&f| f == self.sort.field)
@@ -848,99 +911,27 @@ impl PickerScreen {
         }
 
         let inner_w = usize::from(list_area.width);
+        self.last_list_width = Some(inner_w);
         let show_full_time = inner_w >= 82;
-        let show_tokens = inner_w >= 64;
-        let show_cost = self.has_cost && inner_w >= 74;
-        let show_model = inner_w >= 88;
-        let show_ws = !self.grouped && inner_w >= 102;
-        let show_turns = inner_w >= 112;
-        let show_hit = inner_w >= 120;
-        let show_dur = inner_w >= 128;
-        let show_sub_col = inner_w >= 134;
-        let show_src_col = self.has_cli && self.has_desktop && inner_w >= 140;
-        let show_diag = self.has_diag && inner_w >= 150;
         let ellipsis = pal.ellipsis();
         let active_mark = if pal.ascii { "*" } else { "●" };
 
-        let mut cols: Vec<Option<ConversationSortField>> = vec![
-            Some(ConversationSortField::Modified),
-            Some(ConversationSortField::Id),
-            Some(ConversationSortField::Title),
-        ];
-        let mut widths = vec![
-            Constraint::Length(if show_full_time { 16 } else { 11 }),
-            Constraint::Length(10),
-            Constraint::Min(14),
-        ];
-        if show_model {
-            cols.push(Some(ConversationSortField::Model));
-            widths.push(Constraint::Length(14));
-        }
-        if show_ws {
-            cols.push(Some(ConversationSortField::Workspace));
-            widths.push(Constraint::Length(14));
-        }
-        if show_turns {
-            cols.push(Some(ConversationSortField::Turns));
-            widths.push(Constraint::Length(5));
-        }
-        if show_tokens {
-            cols.push(Some(ConversationSortField::Tokens));
-            widths.push(Constraint::Length(7));
-        }
-        if show_hit {
-            cols.push(Some(ConversationSortField::CacheHit));
-            widths.push(Constraint::Length(6));
-        }
-        if show_cost {
-            cols.push(Some(ConversationSortField::Cost));
-            widths.push(Constraint::Length(7));
-        }
-        if show_dur {
-            cols.push(Some(ConversationSortField::Duration));
-            widths.push(Constraint::Length(6));
-        }
-        if show_sub_col {
-            cols.push(Some(ConversationSortField::Subagents));
-            widths.push(Constraint::Length(4));
-        }
-        if show_src_col {
-            cols.push(Some(ConversationSortField::Source));
-            widths.push(Constraint::Length(4));
-        }
-        if show_diag {
-            cols.push(None);
-            widths.push(Constraint::Length(10));
-        }
-        let hdr_cells: Vec<Cell<'static>> = cols
+        let cols = self.visible_columns(inner_w);
+        let widths: Vec<Constraint> = cols
             .iter()
-            .map(|&col_opt| match col_opt {
-                Some(col) => sort_header_cell(
-                    col.header_label(),
-                    self.sort.field == col,
-                    self.sort.dir,
-                    matches!(
-                        col,
-                        ConversationSortField::Turns
-                            | ConversationSortField::Tokens
-                            | ConversationSortField::CacheHit
-                            | ConversationSortField::Cost
-                            | ConversationSortField::Duration
-                            | ConversationSortField::Steps
-                            | ConversationSortField::Subagents
-                    ),
-                    pal,
-                ),
-                None => Cell::from("Diag").style(pal.dim()),
-            })
+            .map(|&col| col.constraint(show_full_time))
             .collect();
+        let hdr_cells: Vec<Cell<'static>> =
+            cols.iter().map(|&col| col.header(self.sort, pal)).collect();
+        let hit_cols: Vec<Option<ConversationSortField>> =
+            cols.iter().map(|&col| col.sort_field()).collect();
         let chrome = TableChrome {
             highlight: true,
             header: true,
             footer: false,
             border: false,
         };
-        self.header_hits = compute_header_hits(list_area, &cols, &widths, chrome, 2);
+        self.header_hits = compute_header_hits(list_area, &hit_cols, &widths, chrome, 2);
 
         let total_rows = self.display_rows.len();
         let visible_rows = usize::from(list_area.height).saturating_sub(1).max(1);
@@ -1007,139 +998,120 @@ impl PickerScreen {
                     let is_running = it.status == Some(ConversationStatus::Running);
                     let is_killed = it.status == Some(ConversationStatus::Killed);
                     let is_sub = it.parent_conversation_id.is_some();
-                    let time_str = if it.last_modified_local.is_empty() {
-                        "-".to_string()
-                    } else if show_full_time {
-                        it.last_modified_local.clone()
-                    } else {
-                        it.last_modified_local
-                            .get(5..16)
-                            .unwrap_or(&it.last_modified_local)
-                            .to_string()
-                    };
-                    let short_id: String = it.conversation_id.chars().take(8).collect();
-                    let id_cell = if is_running {
-                        Cell::from(format!("{active_mark} {short_id}"))
-                            .style(pal.bold(Color::Green))
-                    } else if is_active {
-                        Cell::from(format!("{active_mark} {short_id}")).style(pal.bold(Color::Cyan))
-                    } else {
-                        Cell::from(format!("  {short_id}")).style(pal.dim())
-                    };
 
-                    let title_style = if is_running {
-                        pal.bold(Color::Green)
-                    } else if is_active {
-                        pal.bold(Color::White)
-                    } else if is_sub {
-                        pal.fg(Color::Magenta)
-                    } else if it.title.is_none() || is_killed {
-                        pal.dim()
-                    } else {
-                        Style::default()
-                    };
-
-                    let mut cells = vec![
-                        Cell::from(time_str).style(pal.dim()),
-                        id_cell,
-                        Cell::from(format_conversation_display_title(it)).style(title_style),
-                    ];
-                    if show_model {
-                        let model = it.model.as_deref().map_or_else(
-                            || "-".to_string(),
-                            |m| truncate_to_width(m, 14, ellipsis),
-                        );
-                        let style = if it.model.is_some() {
-                            pal.fg(Color::Cyan)
-                        } else {
-                            pal.dim()
-                        };
-                        cells.push(Cell::from(model).style(style));
-                    }
-                    if show_ws {
-                        let ws = it.workspace.as_deref().map_or_else(
-                            || "-".to_string(),
-                            |w| truncate_to_width(w, 14, ellipsis),
-                        );
-                        cells.push(Cell::from(ws).style(pal.fg(Color::Blue)));
-                    }
-                    if show_turns {
-                        let turns_str = if it.turns > 0 {
-                            it.turns.to_string()
-                        } else if let Some(steps) = it.step_count {
-                            format!("{steps}st")
-                        } else {
-                            "-".to_string()
-                        };
-                        cells.push(right_cell(turns_str, pal.dim()));
-                    }
-                    if show_tokens {
-                        let tok_str = if it.total_tokens > 0 {
-                            fmt_tok(it.total_tokens)
-                        } else {
-                            "-".to_string()
-                        };
-                        cells.push(right_cell(
-                            tok_str,
-                            if it.total_tokens > 0 {
-                                Style::default()
-                            } else {
-                                pal.dim()
-                            },
-                        ));
-                    }
-                    if show_hit {
-                        cells.push(right_cell(
-                            format_pct(it.cache_hit_pct),
-                            pal.cache_hit_style(it.cache_hit_pct),
-                        ));
-                    }
-                    if show_cost {
-                        let cost_str = format_conversation_cost(it);
-                        let cost_style = match it.priced_usd {
-                            Some(c) if c >= 1.0 => pal.fg(Color::Yellow),
-                            Some(_) => Style::default(),
-                            None => pal.dim(),
-                        };
-                        cells.push(right_cell(cost_str, cost_style));
-                    }
-                    if show_dur {
-                        let dur_str = it
-                            .duration_secs
-                            .filter(|&s| s > 0)
-                            .map_or_else(|| "-".to_string(), format_duration_compact);
-                        cells.push(right_cell(dur_str, pal.dim()));
-                    }
-                    if show_sub_col {
-                        let sub_str = if it.subagent_count > 0 {
-                            format!("+{}", it.subagent_count)
-                        } else {
-                            "-".to_string()
-                        };
-                        let sub_style = if it.subagent_count > 0 {
-                            pal.fg(Color::Magenta)
-                        } else {
-                            pal.dim()
-                        };
-                        cells.push(right_cell(sub_str, sub_style));
-                    }
-                    if show_src_col {
-                        let tag = if it.source == "desktop" { "app" } else { "cli" };
-                        cells.push(Cell::from(tag).style(pal.dim()));
-                    }
-                    if show_diag {
-                        let diag = format_diagnostics_compact(&it.diagnostics, pal.ascii)
-                            .map_or_else(
-                                || "-".to_string(),
-                                |d| truncate_to_width(&d, 10, ellipsis),
-                            );
-                        let diag_style = if it.diagnostics.is_empty() {
-                            pal.dim()
-                        } else {
-                            pal.fg(Color::Yellow)
-                        };
-                        cells.push(Cell::from(diag).style(diag_style));
-                    }
+                    let cells: Vec<Cell<'static>> = cols
+                        .iter()
+                        .map(|&col| match col {
+                            PickerCol::Sort(ConversationSortField::Modified) => {
+                                let time_str = if it.last_modified_local.is_empty() {
+                                    "-".to_string()
+                                } else if show_full_time {
+                                    it.last_modified_local.clone()
+                                } else {
+                                    it.last_modified_local
+                                        .get(5..16)
+                                        .unwrap_or(&it.last_modified_local)
+                                        .to_string()
+                                };
+                                Cell::from(time_str).style(pal.dim())
+                            }
+                            PickerCol::Sort(ConversationSortField::Id) => {
+                                let short_id: String = it.conversation_id.chars().take(8).collect();
+                                if is_running {
+                                    Cell::from(format!("{active_mark} {short_id}"))
+                                        .style(pal.bold(Color::Green))
+                                } else if is_active {
+                                    Cell::from(format!("{active_mark} {short_id}"))
+                                        .style(pal.bold(Color::Cyan))
+                                } else {
+                                    Cell::from(format!("  {short_id}")).style(pal.dim())
+                                }
+                            }
+                            PickerCol::Sort(ConversationSortField::Title) => {
+                                let title_style = if is_running {
+                                    pal.bold(Color::Green)
+                                } else if is_active {
+                                    pal.bold(Color::White)
+                                } else if is_sub {
+                                    pal.fg(Color::Magenta)
+                                } else if it.title.is_none() || is_killed {
+                                    pal.dim()
+                                } else {
+                                    Style::default()
+                                };
+                                Cell::from(format_conversation_display_title(it)).style(title_style)
+                            }
+                            PickerCol::Sort(ConversationSortField::Model) => {
+                                let model = it.model.as_deref().map_or_else(
+                                    || "-".to_string(),
+                                    |m| truncate_to_width(m, 14, ellipsis),
+                                );
+                                let style = if it.model.is_some() {
+                                    pal.fg(Color::Cyan)
+                                } else {
+                                    pal.dim()
+                                };
+                                Cell::from(model).style(style)
+                            }
+                            PickerCol::Sort(ConversationSortField::Workspace) => {
+                                let ws = it.workspace.as_deref().map_or_else(
+                                    || "-".to_string(),
+                                    |w| truncate_to_width(w, 14, ellipsis),
+                                );
+                                Cell::from(ws).style(pal.fg(Color::Blue))
+                            }
+                            PickerCol::Sort(ConversationSortField::Turns) => {
+                                right_cell(format_conversation_turns(it), pal.dim())
+                            }
+                            PickerCol::Sort(ConversationSortField::Tokens) => right_cell(
+                                format_conversation_tokens(it),
+                                if it.total_tokens > 0 {
+                                    Style::default()
+                                } else {
+                                    pal.dim()
+                                },
+                            ),
+                            PickerCol::Sort(ConversationSortField::CacheHit) => right_cell(
+                                format_pct(it.cache_hit_pct),
+                                pal.cache_hit_style(it.cache_hit_pct),
+                            ),
+                            PickerCol::Sort(ConversationSortField::Cost) => {
+                                let cost_style = match it.priced_usd {
+                                    Some(c) if c >= 1.0 => pal.fg(Color::Yellow),
+                                    Some(_) => Style::default(),
+                                    None => pal.dim(),
+                                };
+                                right_cell(format_conversation_cost(it), cost_style)
+                            }
+                            PickerCol::Sort(ConversationSortField::Duration) => {
+                                right_cell(format_conversation_duration(it), pal.dim())
+                            }
+                            PickerCol::Sort(ConversationSortField::Subagents) => {
+                                let sub_style = if it.subagent_count > 0 {
+                                    pal.fg(Color::Magenta)
+                                } else {
+                                    pal.dim()
+                                };
+                                right_cell(format_conversation_subagents(it), sub_style)
+                            }
+                            PickerCol::Sort(ConversationSortField::Source) => {
+                                Cell::from(format_conversation_source_tag(it)).style(pal.dim())
+                            }
+                            PickerCol::Diag => {
+                                let diag = format_diagnostics_compact(&it.diagnostics, pal.ascii)
+                                    .map_or_else(
+                                        || "-".to_string(),
+                                        |d| truncate_to_width(&d, 10, ellipsis),
+                                    );
+                                let diag_style = if it.diagnostics.is_empty() {
+                                    pal.dim()
+                                } else {
+                                    pal.fg(Color::Yellow)
+                                };
+                                Cell::from(diag).style(diag_style)
+                            }
+                        })
+                        .collect();
                     Row::new(cells)
                 }
             })
@@ -1151,39 +1123,23 @@ impl PickerScreen {
             .row_highlight_style(pal.selected_row(true))
             .highlight_symbol(pal.highlight_symbol());
 
-        let mut local_state = TableState::default();
-        if self.selected >= offset && self.selected < window_end {
-            local_state.select(Some(self.selected - offset));
-        }
-        frame.render_stateful_widget(table, list_area, &mut local_state);
-
         let sb_area = Rect::new(
             outer_area.x,
             list_area.y,
             outer_area.width,
             list_area.height,
         );
-        if total_rows > visible_rows && sb_area.height > 1 {
-            let mut sb = ScrollbarState::new(total_rows).position(self.selected);
-            let sb_rect = Rect::new(
-                sb_area.x,
-                sb_area.y.saturating_add(1),
-                sb_area.width,
-                sb_area.height.saturating_sub(1),
-            );
-            frame.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None),
-                sb_rect,
-                &mut sb,
-            );
-        }
-        self.table_hit = TableHit {
-            pane: list_area,
-            data_y0: list_area.y.saturating_add(1),
-            data_rows: visible_rows,
-        };
+        let mut local_state = TableState::default();
+        self.table_hit = render_table_with_scrollbar(
+            frame,
+            table,
+            (list_area, sb_area),
+            &mut local_state,
+            self.selected,
+            total_rows,
+            Some(offset),
+            chrome,
+        );
     }
 
     fn draw_footer(

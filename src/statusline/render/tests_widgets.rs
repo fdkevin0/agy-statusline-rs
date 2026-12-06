@@ -910,7 +910,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
 #[test]
 fn renders_custom_orchestrator_variants_and_compaction() {
     use crate::agy::db::OrchestratorPhase;
-    use crate::statusline::ResolvedModel;
+    use crate::statusline::{ModelEffort, ResolvedModel};
 
     let orch_placeholder = || {
         Some(ModelInfo {
@@ -952,7 +952,7 @@ fn renders_custom_orchestrator_variants_and_compaction() {
     let planner_model = ResolvedModel {
         phase: Some(OrchestratorPhase::Planner),
         display_name: Some("Gemini 4 Carbon".to_string()),
-        effort: Some("high".to_string()),
+        effort: Some(ModelEffort::Separate("high".to_string())),
         quota_id: None,
     };
     let wide_payload = StatuslinePayload {
@@ -990,7 +990,7 @@ fn renders_custom_orchestrator_variants_and_compaction() {
     let executor_model = ResolvedModel {
         phase: Some(OrchestratorPhase::Executor),
         display_name: Some("Claude Sonnet 5.5".to_string()),
-        effort: Some("medium".to_string()),
+        effort: Some(ModelEffort::Separate("medium".to_string())),
         quota_id: Some("claude-sonnet-5-5".to_string()),
     };
     assert_eq!(

@@ -1295,6 +1295,46 @@ pub(super) fn render_conversation_stats_report<W: Write>(
     Ok(())
 }
 
+pub(super) fn format_conversation_turns(it: &ConversationListItem) -> String {
+    if it.turns > 0 {
+        it.turns.to_string()
+    } else if let Some(steps) = it.step_count {
+        format!("{steps}st")
+    } else {
+        "-".to_string()
+    }
+}
+
+pub(super) fn format_conversation_tokens(it: &ConversationListItem) -> String {
+    if it.total_tokens > 0 {
+        fmt_tok(it.total_tokens)
+    } else {
+        "-".to_string()
+    }
+}
+
+pub(super) fn format_conversation_duration(it: &ConversationListItem) -> String {
+    it.duration_secs
+        .filter(|&s| s > 0)
+        .map_or_else(|| "-".to_string(), format_duration_compact)
+}
+
+pub(super) fn format_conversation_subagents(it: &ConversationListItem) -> String {
+    if it.subagent_count > 0 {
+        format!("+{}", it.subagent_count)
+    } else {
+        "-".to_string()
+    }
+}
+
+pub(super) fn format_conversation_source_tag(it: &ConversationListItem) -> &'static str {
+    if it.source == "desktop" {
+        "app"
+    } else {
+        "cli"
+    }
+}
+
 const DEFAULT_STATIC_CONVERSATION_LIMIT: usize = 30;
 
 /// Renders a static historical conversation table (`agy-statusline conversations --plain`).
@@ -1396,28 +1436,11 @@ pub(super) fn render_conversations_list<W: Write>(
             title_cell
         };
         let model_cell = pad_model_cell(it.model.as_deref().unwrap_or("-"), model_w, ascii);
-        let turns_str = if it.turns > 0 {
-            it.turns.to_string()
-        } else if let Some(steps) = it.step_count {
-            format!("{steps}st")
-        } else {
-            "-".to_string()
-        };
-        let tok_str = if it.total_tokens > 0 {
-            fmt_tok(it.total_tokens)
-        } else {
-            "-".to_string()
-        };
+        let turns_str = format_conversation_turns(it);
+        let tok_str = format_conversation_tokens(it);
         let hit_str = format_pct(it.cache_hit_pct);
-        let dur_str = it
-            .duration_secs
-            .filter(|&s| s > 0)
-            .map_or_else(|| "-".to_string(), format_duration_compact);
-        let sub_raw = if it.subagent_count > 0 {
-            format!("+{}", it.subagent_count)
-        } else {
-            "-".to_string()
-        };
+        let dur_str = format_conversation_duration(it);
+        let sub_raw = format_conversation_subagents(it);
         let sub_padded = format!("{sub_raw:>3}");
         let sub_styled = if it.subagent_count > 0 {
             style_wrap(no_color, "38;5;177", &sub_padded)
@@ -1453,8 +1476,11 @@ pub(super) fn render_conversations_list<W: Write>(
             write!(out, "  {}", style_wrap(no_color, diag_style, &diag_str))?;
         }
         if show_src {
-            let tag = if it.source == "desktop" { "app" } else { "cli" };
-            write!(out, "  {}", style_wrap(no_color, "2", tag))?;
+            write!(
+                out,
+                "  {}",
+                style_wrap(no_color, "2", format_conversation_source_tag(it))
+            )?;
         }
         writeln!(out)
     };

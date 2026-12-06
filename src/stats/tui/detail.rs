@@ -12,7 +12,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    compute_header_hits, render_footer_bar, render_table_with_scrollbar, right_cell,
+    cmp_opt_f64, compute_header_hits, render_footer_bar, render_table_with_scrollbar, right_cell,
     sort_header_cell, token_breakdown_lines, ClickRegions, HeaderHits, Palette, SpanBar,
     TableChrome, TableHit,
 };
@@ -88,16 +88,6 @@ fn turn_prompt_context(t: &ConversationTurnStats) -> u64 {
         .saturating_add(t.cache_write_tokens)
 }
 
-/// Compares optional floats with `None` always placed last regardless of direction.
-fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, dir: SortDir) -> Ordering {
-    match (a, b) {
-        (Some(va), Some(vb)) => dir.apply(va.total_cmp(&vb)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
 /// Compares optional strings with `None` always placed last regardless of direction.
 fn cmp_opt_str(a: Option<&str>, b: Option<&str>, dir: SortDir) -> Ordering {
     match (a, b) {
@@ -157,7 +147,8 @@ pub(super) struct DetailScreen {
     kpi_hits: ClickRegions<DetailClick>,
     footer_hits: ClickRegions<DetailClick>,
     turns_hit: TableHit,
-    turns_header_hits: HeaderHits<TurnCol>,
+    turns_header_hits: HeaderHits<TurnSortField>,
+    last_turns_inner_w: Option<usize>,
     breakdown_hit: TableHit,
 }
 
@@ -197,6 +188,7 @@ impl DetailScreen {
             footer_hits: ClickRegions::default(),
             turns_hit: TableHit::default(),
             turns_header_hits: HeaderHits::default(),
+            last_turns_inner_w: None,
             breakdown_hit: TableHit::default(),
         };
         screen.recompute_view();
@@ -284,35 +276,17 @@ impl DetailScreen {
         }
     }
 
+    fn visible_turn_columns(&self, inner_w: usize) -> Vec<TurnSortField> {
+        turn_columns(
+            inner_w,
+            self.view.show_model_col,
+            self.view.show_cost,
+            self.view.multi_day,
+        )
+    }
+
     fn cycle_sort_field(&mut self) {
-        let fields: Vec<TurnSortField> = if self.turns_header_hits.cols.is_empty() {
-            let mut all = vec![
-                TurnSortField::Turn,
-                TurnSortField::Time,
-                TurnSortField::Model,
-                TurnSortField::Context,
-                TurnSortField::Input,
-                TurnSortField::Cache,
-                TurnSortField::Output,
-                TurnSortField::CacheHit,
-                TurnSortField::Speed,
-                TurnSortField::Ttft,
-                TurnSortField::Cost,
-            ];
-            if !self.view.show_model_col {
-                all.retain(|&f| f != TurnSortField::Model);
-            }
-            if !self.view.show_cost {
-                all.retain(|&f| f != TurnSortField::Cost);
-            }
-            all
-        } else {
-            self.turns_header_hits
-                .cols
-                .iter()
-                .map(|c| c.col.sort_field())
-                .collect()
-        };
+        let fields = self.visible_turn_columns(self.last_turns_inner_w.unwrap_or(usize::MAX));
         let next_field = fields
             .iter()
             .position(|&f| f == self.sort.field)
@@ -657,7 +631,7 @@ impl DetailScreen {
                 if self.turns_hit.contains(pos) {
                     self.active_pane = DetailPane::Turns;
                     if let Some(col) = self.turns_header_hits.col_at(pos) {
-                        self.click_sort_field(col.sort_field());
+                        self.click_sort_field(col);
                     } else if let Some(target) = self.turns_hit.row_at(
                         pos,
                         self.turns_table.offset(),
@@ -1027,18 +1001,15 @@ impl DetailScreen {
         }
 
         let inner_w = usize::from(area.width.saturating_sub(2));
+        self.last_turns_inner_w = Some(inner_w);
         let has_footer = usize::from(area.height.saturating_sub(2)) >= 5;
-        let cols = turn_columns(
-            inner_w,
-            self.view.show_model_col,
-            self.view.show_cost,
-            self.view.multi_day,
-        );
+        let cols = self.visible_turn_columns(inner_w);
         let widths: Vec<Constraint> = cols
             .iter()
-            .map(|c| c.constraint(self.view.multi_day, self.sort.field == c.sort_field()))
+            .map(|&c| turn_col_constraint(c, self.view.multi_day, self.sort.field == c))
             .collect();
-        let header = Row::new(cols.iter().map(|c| c.header(self.sort, pal))).style(pal.dim());
+        let header =
+            Row::new(cols.iter().map(|&c| turn_col_header(c, self.sort, pal))).style(pal.dim());
         let chrome = TableChrome {
             highlight: true,
             header: true,
@@ -1057,38 +1028,42 @@ impl DetailScreen {
 
         let footer_opt = has_footer.then(|| {
             let cells = cols.iter().map(|col| match col {
-                TurnCol::Idx => right_cell("Tot", val_style),
-                TurnCol::Time => {
+                TurnSortField::Turn => right_cell("Tot", val_style),
+                TurnSortField::Time => {
                     Cell::from(format!("{}t", self.view.summary.requests)).style(val_style)
                 }
-                TurnCol::Model => Cell::from(""),
-                TurnCol::Ctx => right_cell(
+                TurnSortField::Model => Cell::from(""),
+                TurnSortField::Context => right_cell(
                     self.view
                         .peak_context_tokens
                         .map_or_else(|| "-".to_string(), fmt_tok),
                     val_style,
                 ),
-                TurnCol::Input => right_cell(fmt_tok(self.view.summary.input_tokens), val_style),
-                TurnCol::Cache => right_cell(fmt_tok(summary_cache), val_style),
-                TurnCol::Output => right_cell(fmt_tok(self.view.summary.output_tokens), val_style),
-                TurnCol::Hit => right_cell(
+                TurnSortField::Input => {
+                    right_cell(fmt_tok(self.view.summary.input_tokens), val_style)
+                }
+                TurnSortField::Cache => right_cell(fmt_tok(summary_cache), val_style),
+                TurnSortField::Output => {
+                    right_cell(fmt_tok(self.view.summary.output_tokens), val_style)
+                }
+                TurnSortField::CacheHit => right_cell(
                     format_pct(summary_hit),
                     pal.cache_hit_style(summary_hit)
                         .add_modifier(Modifier::BOLD),
                 ),
-                TurnCol::Speed => right_cell(
+                TurnSortField::Speed => right_cell(
                     self.view
                         .median_tok_per_sec
                         .map_or_else(|| "-".to_string(), |s| format!("{s:.0}")),
                     val_style,
                 ),
-                TurnCol::Ttft => right_cell(
+                TurnSortField::Ttft => right_cell(
                     self.view
                         .median_ttft_secs
                         .map_or_else(|| "-".to_string(), format_ttft_compact),
                     val_style,
                 ),
-                TurnCol::Cost => right_cell(
+                TurnSortField::Cost => right_cell(
                     if self.view.summary.priced_requests > 0 {
                         format_usd_short(self.view.summary.priced_usd)
                     } else {
@@ -1110,12 +1085,12 @@ impl DetailScreen {
                 let ctx = turn_prompt_context(t);
                 let cache_tot = t.cache_read_tokens.saturating_add(t.cache_write_tokens);
                 let cells = cols.iter().map(|col| match col {
-                    TurnCol::Idx => right_cell(format!("#{}", t.index), pal.dim()),
-                    TurnCol::Time => Cell::from(
+                    TurnSortField::Turn => right_cell(format!("#{}", t.index), pal.dim()),
+                    TurnSortField::Time => Cell::from(
                         format_turn_time(t.timestamp_local.as_deref(), self.view.multi_day)
                             .to_string(),
                     ),
-                    TurnCol::Model => {
+                    TurnSortField::Model => {
                         let raw = if t.is_subagent {
                             format!("sub:{}", t.model)
                         } else {
@@ -1128,15 +1103,15 @@ impl DetailScreen {
                         };
                         Cell::from(truncate_to_width(&raw, 18, ellipsis)).style(style)
                     }
-                    TurnCol::Ctx => right_cell(fmt_tok(ctx), Style::default()),
-                    TurnCol::Input => right_cell(fmt_tok(t.input_tokens), Style::default()),
-                    TurnCol::Cache => right_cell(fmt_tok(cache_tot), Style::default()),
-                    TurnCol::Output => right_cell(fmt_tok(t.output_tokens), Style::default()),
-                    TurnCol::Hit => right_cell(
+                    TurnSortField::Context => right_cell(fmt_tok(ctx), Style::default()),
+                    TurnSortField::Input => right_cell(fmt_tok(t.input_tokens), Style::default()),
+                    TurnSortField::Cache => right_cell(fmt_tok(cache_tot), Style::default()),
+                    TurnSortField::Output => right_cell(fmt_tok(t.output_tokens), Style::default()),
+                    TurnSortField::CacheHit => right_cell(
                         format_pct(t.cache_hit_pct),
                         pal.cache_hit_style(t.cache_hit_pct),
                     ),
-                    TurnCol::Speed => right_cell(
+                    TurnSortField::Speed => right_cell(
                         t.tok_per_sec
                             .map_or_else(|| "-".to_string(), |s| format!("{s:.0}")),
                         if t.tok_per_sec.is_some() {
@@ -1145,12 +1120,12 @@ impl DetailScreen {
                             pal.dim()
                         },
                     ),
-                    TurnCol::Ttft => right_cell(
+                    TurnSortField::Ttft => right_cell(
                         t.ttft_secs
                             .map_or_else(|| "-".to_string(), format_ttft_compact),
                         ttft_style(t.ttft_secs, pal),
                     ),
-                    TurnCol::Cost => right_cell(
+                    TurnSortField::Cost => right_cell(
                         t.priced_usd
                             .map_or_else(|| "-".to_string(), format_usd_short),
                         cost_style(t.priced_usd, pal),
@@ -1177,6 +1152,7 @@ impl DetailScreen {
             &mut self.turns_table,
             self.turn_idx,
             self.view.turn_indices.len(),
+            None,
             chrome,
         )
     }
@@ -1395,6 +1371,7 @@ impl DetailScreen {
             &mut self.breakdown_table,
             self.breakdown_idx,
             item_count,
+            None,
             TableChrome {
                 highlight: active,
                 header: false,
@@ -1497,65 +1474,35 @@ impl DetailScreen {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnCol {
-    Idx,
-    Time,
-    Model,
-    Ctx,
-    Input,
-    Cache,
-    Output,
-    Hit,
-    Speed,
-    Ttft,
-    Cost,
+const fn turn_col_right_aligned(col: TurnSortField) -> bool {
+    !matches!(col, TurnSortField::Time | TurnSortField::Model)
 }
 
-impl TurnCol {
-    const fn sort_field(self) -> TurnSortField {
-        match self {
-            Self::Idx => TurnSortField::Turn,
-            Self::Time => TurnSortField::Time,
-            Self::Model => TurnSortField::Model,
-            Self::Ctx => TurnSortField::Context,
-            Self::Input => TurnSortField::Input,
-            Self::Cache => TurnSortField::Cache,
-            Self::Output => TurnSortField::Output,
-            Self::Hit => TurnSortField::CacheHit,
-            Self::Speed => TurnSortField::Speed,
-            Self::Ttft => TurnSortField::Ttft,
-            Self::Cost => TurnSortField::Cost,
+fn turn_col_constraint(col: TurnSortField, multi_day: bool, active: bool) -> Constraint {
+    match col {
+        TurnSortField::Turn => Constraint::Length(4),
+        TurnSortField::Time => Constraint::Length(if multi_day { 11 } else { 8 }),
+        TurnSortField::Model => Constraint::Min(12),
+        TurnSortField::Context | TurnSortField::CacheHit | TurnSortField::Ttft => {
+            Constraint::Length(6)
         }
-    }
-
-    const fn is_right_aligned(self) -> bool {
-        !matches!(self, Self::Time | Self::Model)
-    }
-
-    fn constraint(self, multi_day: bool, active: bool) -> Constraint {
-        match self {
-            Self::Idx => Constraint::Length(4),
-            Self::Time => Constraint::Length(if multi_day { 11 } else { 8 }),
-            Self::Model => Constraint::Min(12),
-            Self::Ctx | Self::Hit | Self::Ttft => Constraint::Length(6),
-            Self::Input | Self::Cache => Constraint::Length(if active { 7 } else { 6 }),
-            Self::Output => Constraint::Length(5),
-            Self::Speed => Constraint::Length(if active { 7 } else { 5 }),
-            Self::Cost => Constraint::Length(7),
+        TurnSortField::Input | TurnSortField::Cache => {
+            Constraint::Length(if active { 7 } else { 6 })
         }
+        TurnSortField::Output => Constraint::Length(5),
+        TurnSortField::Speed => Constraint::Length(if active { 7 } else { 5 }),
+        TurnSortField::Cost => Constraint::Length(7),
     }
+}
 
-    fn header(self, sort: TurnSort, pal: &Palette) -> Cell<'static> {
-        let field = self.sort_field();
-        sort_header_cell(
-            field.header_label(),
-            sort.field == field,
-            sort.dir,
-            self.is_right_aligned(),
-            pal,
-        )
-    }
+fn turn_col_header(col: TurnSortField, sort: TurnSort, pal: &Palette) -> Cell<'static> {
+    sort_header_cell(
+        col.header_label(),
+        sort.field == col,
+        sort.dir,
+        turn_col_right_aligned(col),
+        pal,
+    )
 }
 
 fn turn_columns(
@@ -1563,27 +1510,26 @@ fn turn_columns(
     show_model: bool,
     show_cost: bool,
     multi_day: bool,
-) -> Vec<TurnCol> {
-    use TurnCol::*;
+) -> Vec<TurnSortField> {
+    use TurnSortField::*;
     let extra = usize::from(show_model) * 14 + usize::from(multi_day) * 3;
-    let mut cols: Vec<TurnCol> = if inner_w >= 72 + extra {
-        vec![
-            Idx, Time, Model, Ctx, Input, Cache, Output, Hit, Speed, Ttft, Cost,
+    let base: &[TurnSortField] = if inner_w >= 72 + extra {
+        &[
+            Turn, Time, Model, Context, Input, Cache, Output, CacheHit, Speed, Ttft, Cost,
         ]
     } else if inner_w >= 58 + extra {
-        vec![Idx, Time, Model, Ctx, Output, Hit, Speed, Ttft, Cost]
+        &[
+            Turn, Time, Model, Context, Output, CacheHit, Speed, Ttft, Cost,
+        ]
     } else if inner_w >= 46 + extra {
-        vec![Idx, Time, Model, Ctx, Hit, Ttft, Cost]
+        &[Turn, Time, Model, Context, CacheHit, Ttft, Cost]
     } else {
-        vec![Idx, Time, Ctx, Hit, Cost]
+        &[Turn, Time, Context, CacheHit, Cost]
     };
-    if !show_model {
-        cols.retain(|&c| c != Model);
-    }
-    if !show_cost {
-        cols.retain(|&c| c != Cost);
-    }
-    cols
+    base.iter()
+        .copied()
+        .filter(|&c| (show_model || c != Model) && (show_cost || c != Cost))
+        .collect()
 }
 
 fn ttft_style(ttft: Option<f64>, pal: &Palette) -> Style {

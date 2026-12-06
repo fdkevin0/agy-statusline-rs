@@ -6,7 +6,6 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::agy::settings::{apply_statusline_config, set_statusline_fields};
-pub use crate::agy::settings::{resolve_invoked_binary_path, set_statusline_enabled};
 
 /// Runs the `apply` CLI subcommand, prompting unless `assume_yes` is `true`.
 pub fn run_apply_command<R: BufRead, W: Write>(
@@ -54,6 +53,7 @@ mod tests {
 
     use super::*;
     use crate::agy::paths::agy_settings_path_for_home;
+    use crate::agy::settings::set_statusline_enabled;
 
     #[test]
     fn creates_new_settings_with_yes() {

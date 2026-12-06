@@ -587,6 +587,59 @@ impl LayoutConfig {
         None
     }
 
+    /// Finds `widget`, preferring `preferred_row` for multi-instance [`WidgetId::Spacer`] badges.
+    pub fn locate_widget_preferring_row(
+        &self,
+        widget: WidgetId,
+        preferred_row: usize,
+    ) -> Option<(usize, usize)> {
+        if widget == WidgetId::Spacer {
+            if let Some(c_idx) = self
+                .rows
+                .get(preferred_row)
+                .and_then(|row| row.iter().position(|&w| w == WidgetId::Spacer))
+            {
+                return Some((preferred_row, c_idx));
+            }
+        }
+        self.locate_widget(widget)
+    }
+
+    /// Toggles `widget` in `target_row`, returning `Some(col)` when inserted or `None` when removed.
+    ///
+    /// [`WidgetId::Spacer`] toggles independently per row; all other widgets are unique across rows.
+    pub fn toggle_widget_in_row(&mut self, widget: WidgetId, target_row: usize) -> Option<usize> {
+        let row = self.rows.get_mut(target_row)?;
+        if widget == WidgetId::Spacer {
+            if let Some(c) = row.iter().rposition(|&w| w == WidgetId::Spacer) {
+                row.remove(c);
+                return None;
+            }
+            row.push(WidgetId::Spacer);
+            return Some(row.len() - 1);
+        }
+        if let Some((r, c)) = self.locate_widget(widget) {
+            self.rows[r].remove(c);
+            None
+        } else {
+            let row = &mut self.rows[target_row];
+            row.push(widget);
+            Some(row.len() - 1)
+        }
+    }
+
+    /// Appends an additional [`WidgetId::Spacer`] to `target_row` (up to 2 per row for 3-group layout).
+    pub fn add_extra_spacer(&mut self, target_row: usize) -> Option<usize> {
+        const MAX_SPACERS_PER_ROW: usize = 2;
+        let row = self.rows.get_mut(target_row)?;
+        let count = row.iter().filter(|&&w| w == WidgetId::Spacer).count();
+        if count >= MAX_SPACERS_PER_ROW {
+            return None;
+        }
+        row.push(WidgetId::Spacer);
+        Some(row.len() - 1)
+    }
+
     /// Returns the matching built-in [`Preset`], ignoring runtime `no_color`.
     pub fn matching_preset(&self) -> Option<Preset> {
         let Self {
@@ -830,24 +883,25 @@ mod tests {
             field: TurnSortField::Cost,
             dir: SortDir::Desc,
         };
-        let steps_asc = ConversationSort {
-            field: ConversationSortField::Steps,
+        let turns_asc = ConversationSort {
+            field: ConversationSortField::Turns,
             dir: SortDir::Asc,
         };
         save_stats_tui_prefs(
             &path,
             Some(StatsMetric::Cost),
             Some(cost_desc),
-            Some(steps_asc),
+            Some(turns_asc),
         )
         .unwrap();
         let loaded = load_saved_stats_tui_prefs(&path);
-        assert_eq!(loaded.metric, StatsMetric::Cost);
-        assert_eq!(loaded.turn_sort, cost_desc);
-        assert_eq!(loaded.conv_sort, steps_asc);
+        assert_eq!(loaded.metric, StatsMetric::Cost, "saved metric");
+        assert_eq!(loaded.turn_sort, cost_desc, "saved turn sort");
+        assert_eq!(loaded.conv_sort, turns_asc, "saved conv sort");
         assert_eq!(
             load_layout_config(&path).matching_preset(),
-            Some(Preset::Full)
+            Some(Preset::Full),
+            "layout preset preserved"
         );
 
         // Preserves custom layout settings when updating preferences.
@@ -858,15 +912,35 @@ mod tests {
             &path,
             Some(StatsMetric::InputOutput),
             Some(cost_desc),
-            Some(steps_asc),
+            Some(turns_asc),
         )
         .unwrap();
         let reloaded = load_layout_config(&path);
-        assert_eq!(reloaded.style, VisualStyle::Powerline);
-        assert_eq!(reloaded.bar_length, 12);
-        assert_eq!(reloaded.stats_metric, Some(StatsMetric::InputOutput));
-        assert_eq!(reloaded.conv_turn_sort, Some(cost_desc));
-        assert_eq!(reloaded.conv_list_sort, Some(steps_asc));
+        assert_eq!(reloaded.style, VisualStyle::Powerline, "powerline style");
+        assert_eq!(reloaded.bar_length, 12, "custom bar length");
+        assert_eq!(
+            reloaded.stats_metric,
+            Some(StatsMetric::InputOutput),
+            "updated metric"
+        );
+        assert_eq!(reloaded.conv_turn_sort, Some(cost_desc), "turn sort kept");
+        assert_eq!(reloaded.conv_list_sort, Some(turns_asc), "conv sort kept");
+
+        // Legacy removed `"steps:asc"` sort in config.json degrades safely to default.
+        let legacy_steps = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"turns:asc\"", "\"steps:asc\"");
+        fs::write(&path, legacy_steps).unwrap();
+        let legacy_cfg = load_layout_config(&path);
+        assert_eq!(
+            legacy_cfg.conv_list_sort, None,
+            "legacy steps sort is ignored without invalidating config.json"
+        );
+        assert_eq!(
+            load_saved_stats_tui_prefs(&path).conv_sort,
+            ConversationSort::default(),
+            "legacy steps sort falls back to default"
+        );
 
         // Legacy/unknown persisted values degrade safely to defaults without discarding layout settings.
         let raw = fs::read_to_string(&path)

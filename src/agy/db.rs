@@ -203,8 +203,46 @@ pub(crate) fn safe_sqlite_metadata(db_path: &Path) -> Option<fs::Metadata> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn is_safe_sqlite_file(db_path: &Path) -> bool {
     safe_sqlite_metadata(db_path).is_some()
+}
+
+/// Validated non-symlink UUID session `.db` entry discovered in a `conversations/` directory.
+#[derive(Debug)]
+pub(crate) struct DiscoveredSessionDb {
+    pub(crate) conversation_id: String,
+    pub(crate) path: PathBuf,
+    pub(crate) metadata: fs::Metadata,
+}
+
+/// Enumerates all safe, non-symlink `<uuid>.db` session databases in `conv_dir` (sorted by name).
+pub(crate) fn list_safe_session_dbs_in_dir(
+    conv_dir: &Path,
+) -> io::Result<Vec<DiscoveredSessionDb>> {
+    let mut entries: Vec<_> = fs::read_dir(conv_dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    let mut dbs = Vec::new();
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(stem) = name_str.strip_suffix(".db") else {
+            continue;
+        };
+        if !is_valid_uuid(stem) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(metadata) = safe_sqlite_metadata(&path) else {
+            continue;
+        };
+        dbs.push(DiscoveredSessionDb {
+            conversation_id: stem.to_ascii_lowercase(),
+            path,
+            metadata,
+        });
+    }
+    Ok(dbs)
 }
 
 /// Resolution status for `<cli_dir>/conversations/<conversation_id>.db`.

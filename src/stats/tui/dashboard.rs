@@ -16,11 +16,13 @@ use unicode_width::UnicodeWidthStr;
 use super::dashboard_state::{StatsAction, StatsPane, StatsTuiState};
 use super::{
     compute_header_hits, render_footer_bar, render_table_with_scrollbar, right_cell,
-    token_breakdown_lines, ClickRegions, HeaderHits, Palette, SpanBar, TableChrome, TableHit,
+    sort_header_cell, token_breakdown_lines, ClickRegions, HeaderHits, Palette, SpanBar,
+    TableChrome, TableHit,
 };
 use crate::agy::quota::view::{classify_credit_severity, QuotaSeverity};
 use crate::stats::metric::{
-    format_grouped_u64, format_pct, format_usd_short, heatmap_level_f64, StatsMetric, UsageCounters,
+    format_grouped_u64, format_pct, format_usd_short, heatmap_level_f64, SortDir, StatsMetric,
+    UsageCounters,
 };
 use crate::stats::query::{
     DailySort, HeatmapWeek, RangePreset, SourceFilter, StatsDataset, StatsView, WEEKDAY_NAMES,
@@ -1022,45 +1024,41 @@ impl DailyCol {
     }
 
     fn header(self, metric_hdr: &'static str, sort: DailySort, pal: &Palette) -> Cell<'static> {
-        let active_style = pal.active_header();
-        let arrow = |asc: bool| match (asc, pal.ascii) {
-            (true, false) => "↑",
-            (true, true) => "^",
-            (false, false) => "↓",
-            (false, true) => "v",
+        let (label, active_dir, right_align) = match self {
+            Self::Date => (
+                "Date",
+                match sort {
+                    DailySort::DateDesc => Some(SortDir::Desc),
+                    DailySort::DateAsc => Some(SortDir::Asc),
+                    _ => None,
+                },
+                false,
+            ),
+            Self::Wd => ("Wd", None, false),
+            Self::Turns => ("Turns", None, true),
+            Self::Input => ("Input", None, true),
+            Self::Cache => ("Cache", None, true),
+            Self::Output => ("Output", None, true),
+            Self::CacheHit => (
+                "Cache%",
+                (sort == DailySort::CacheHitAsc).then_some(SortDir::Asc),
+                true,
+            ),
+            Self::Metric => (
+                metric_hdr,
+                (sort == DailySort::MetricDesc).then_some(SortDir::Desc),
+                true,
+            ),
+            Self::Share => ("Share", None, true),
+            Self::Bar => ("Bar", None, false),
         };
-        match self {
-            Self::Date => match sort {
-                DailySort::DateDesc => {
-                    Cell::from(format!("Date {}", arrow(false))).style(active_style)
-                }
-                DailySort::DateAsc => {
-                    Cell::from(format!("Date {}", arrow(true))).style(active_style)
-                }
-                _ => Cell::from("Date"),
-            },
-            Self::Wd => Cell::from("Wd"),
-            Self::Turns => right_cell("Turns", pal.dim()),
-            Self::Input => right_cell("Input", pal.dim()),
-            Self::Cache => right_cell("Cache", pal.dim()),
-            Self::Output => right_cell("Output", pal.dim()),
-            Self::CacheHit => {
-                if sort == DailySort::CacheHitAsc {
-                    right_cell(format!("Cache% {}", arrow(true)), active_style)
-                } else {
-                    right_cell("Cache%", pal.dim())
-                }
-            }
-            Self::Metric => {
-                if sort == DailySort::MetricDesc {
-                    right_cell(format!("{metric_hdr} {}", arrow(false)), active_style)
-                } else {
-                    right_cell(metric_hdr, pal.dim())
-                }
-            }
-            Self::Share => right_cell("Share", pal.dim()),
-            Self::Bar => Cell::from("Bar"),
-        }
+        sort_header_cell(
+            label,
+            active_dir.is_some(),
+            active_dir.unwrap_or(SortDir::Asc),
+            right_align,
+            pal,
+        )
     }
 }
 
@@ -1224,6 +1222,7 @@ fn draw_daily_pane(
         table_state,
         state.daily_idx(),
         view.daily_rows.len(),
+        None,
         chrome,
     );
     (table_hit, header_hits)
@@ -1358,6 +1357,7 @@ fn draw_models_pane(
         table_state,
         state.model_idx(),
         models.len(),
+        None,
         TableChrome {
             highlight: active,
             header: false,

@@ -13,11 +13,11 @@ use agy_statusline::agy::protobuf::{
     MAX_TURN_SPEED_TPS, MIN_TIMESTAMP_SECS,
 };
 use agy_statusline::config::layout::{GlyphMode, LayoutConfig, ThemeStyle, VisualStyle, WidgetId};
-use agy_statusline::statusline::git::GitInfo;
 use agy_statusline::statusline::render::{build_progress_bar, write_statusline};
 use agy_statusline::statusline::{
     ContextWindow, CostInfo, JsonUsage, ModelInfo, QuotaBucket, StatuslinePayload, WorkspaceInfo,
 };
+use agy_statusline::sys::git::GitInfo;
 
 use common::{build_gen_blob, build_step_meta_blob, TestGenSpec};
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::agy::db::{is_safe_sqlite_file, is_valid_uuid};
+use crate::agy::db::list_safe_session_dbs_in_dir;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
 use crate::agy::paths::{resolve_agy_daemon_dirs, resolve_agy_roots};
 use crate::agy::quota::view::{
@@ -26,6 +26,7 @@ use crate::stats::{inspect_pricing_cache, MODELS_DEV_CACHE_FILE};
 use crate::statusline::render::write_statusline;
 use crate::statusline::{sample_preview_git, sample_preview_metadata, sample_preview_payload};
 use crate::sys::fmt::{format_duration_compact, sanitize_inline_text};
+use crate::sys::fs::canonical_or_self;
 use crate::sys::process::{run_command_stdout_bounded, BoundedCommandError};
 use crate::sys::time::unix_now_secs;
 
@@ -161,29 +162,6 @@ fn probe_agy_version(path_env: Option<&OsStr>, timeout: Duration) -> String {
     }
 }
 
-fn count_safe_session_dbs(conv_dir: &Path) -> io::Result<usize> {
-    let mut count = 0usize;
-    for entry in fs::read_dir(conv_dir)?.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Some(stem) = name_str.strip_suffix(".db") else {
-            continue;
-        };
-        if !is_valid_uuid(stem) {
-            continue;
-        }
-        let path = entry.path();
-        if entry
-            .file_type()
-            .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
-            && is_safe_sqlite_file(&path)
-        {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 fn inspect_conversations_dir(conv_dir: &Path) -> String {
     let meta = match fs::symlink_metadata(conv_dir) {
         Ok(m) => m,
@@ -197,8 +175,8 @@ fn inspect_conversations_dir(conv_dir: &Path) -> String {
     if !ft.is_dir() {
         return "not a directory".to_string();
     }
-    let db_count = match count_safe_session_dbs(conv_dir) {
-        Ok(count) => count,
+    let db_count = match list_safe_session_dbs_in_dir(conv_dir) {
+        Ok(dbs) => dbs.len(),
         Err(e) => return format!("unreadable: {e}"),
     };
     let noun = if db_count == 1 { "file" } else { "files" };
@@ -339,15 +317,13 @@ fn collect_doctor_roots(settings_path: &Path) -> Vec<(&'static str, PathBuf)> {
 
     if let Some(parent) = settings_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let owned = parent.to_path_buf();
-        let key = fs::canonicalize(&owned).unwrap_or_else(|_| owned.clone());
-        if seen.insert(key) {
+        if seen.insert(canonical_or_self(&owned)) {
             roots.push(("cli", owned));
         }
     }
 
     for (source, root) in resolve_agy_roots() {
-        let key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if seen.insert(key) {
+        if seen.insert(canonical_or_self(&root)) {
             roots.push((source, root));
         }
     }

@@ -5,7 +5,8 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use agy_statusline::stats::{unix_secs_to_utc_date, ConversationStatsReport, StatsReport};
+use agy_statusline::stats::{ConversationStatsReport, StatsReport};
+use agy_statusline::sys::time::unix_secs_to_utc_date;
 use rusqlite::Connection;
 
 use common::{build_gen_blob, build_step_meta_blob, isolated_agy_cmd, unix_now_secs, TestGenSpec};
@@ -170,8 +171,8 @@ fn cli_stats_plain_lists_daily_usage_switches_metrics_and_rejects_tui_without_tt
     seed_sqlite_fixtures(&home.join(".gemini/antigravity-cli"), now_secs, old_secs);
     seed_alpha_rate(home);
 
-    let today_date = unix_secs_to_utc_date(now_secs);
-    let old_date = unix_secs_to_utc_date(old_secs);
+    let today_date = unix_secs_to_utc_date(i64::try_from(now_secs).unwrap_or(i64::MAX));
+    let old_date = unix_secs_to_utc_date(i64::try_from(old_secs).unwrap_or(i64::MAX));
 
     let io_out = isolated_agy_cmd(home)
         .env("NO_COLOR", "1")

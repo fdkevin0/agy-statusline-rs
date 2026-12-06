@@ -157,7 +157,7 @@ fn handle_mouse(state: &mut TuiEditorState, mouse: MouseEvent, map: &UiHitMap) -
                     }
                     ConfigFooterClick::SaveAndApply => return ExitOutcome::SaveAndApply,
                     ConfigFooterClick::Quit => return ExitOutcome::Quit,
-                    ConfigFooterClick::DropGrabbed => state.grabbed = false,
+                    ConfigFooterClick::DropGrabbed => state.drop_grabbed(),
                 }
                 return ExitOutcome::Continue;
             }
@@ -173,7 +173,7 @@ fn handle_mouse(state: &mut TuiEditorState, mouse: MouseEvent, map: &UiHitMap) -
                 } else if let Some(&(_, r)) = map.canvas_row_ys.iter().find(|&&(y, _)| y == row) {
                     state.click_canvas(r, None);
                 } else {
-                    state.focus_pane(ActivePane::Canvas);
+                    state.focus_pane(ActivePane::Canvas { grabbed: false });
                 }
             } else if map.catalog.contains(pos) {
                 if map.catalog_inner.contains(pos) {
@@ -243,12 +243,12 @@ fn draw_footer(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = block.inner(area);
-    let style = Style::default().fg(if state.grabbed {
+    let style = Style::default().fg(if state.is_grabbed() {
         Color::Yellow
     } else {
         Color::Gray
     });
-    let segments: &[(&str, Option<ConfigFooterClick>)] = if state.grabbed {
+    let segments: &[(&str, Option<ConfigFooterClick>)] = if state.is_grabbed() {
         &[
             (
                 "MOVE MODE:  ←/→ Swap on line  ·  ↑/↓ Move between Line 1–3  ·  ",
@@ -363,7 +363,7 @@ struct CanvasLayout {
 }
 
 fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
-    let active = state.active_pane == ActivePane::Canvas;
+    let active = state.active_pane.is_canvas();
     let mut lines = Vec::new();
     let mut row_ys = Vec::new();
     let mut pills = Vec::new();
@@ -400,7 +400,7 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
             let mut line_has_pill = false;
             for (c, w) in items.iter().enumerate() {
                 let is_cur = row_focused && c == state.canvas_col;
-                let (text, style) = if is_cur && state.grabbed {
+                let (text, style) = if is_cur && state.is_grabbed() {
                     (
                         format!(" ⇄ {} ", w.label()),
                         Style::default()
@@ -465,12 +465,12 @@ fn draw_canvas_pane(
     area: Rect,
     state: &TuiEditorState,
 ) -> (Vec<(u16, usize)>, Vec<PillHit>) {
-    let active = state.active_pane == ActivePane::Canvas;
+    let active = state.active_pane.is_canvas();
     let layout = layout_canvas_lines(area, state);
     let panel = Paragraph::new(layout.lines).block(pane_block(
         " 1. Layout Lines ".to_string(),
         active,
-        state.grabbed,
+        state.is_grabbed(),
     ));
     frame.render_widget(panel, area);
     (layout.row_ys, layout.pills)
@@ -485,15 +485,9 @@ fn draw_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiEditorState) 
     let offset = state.catalog_idx.saturating_sub(inner_h.saturating_sub(1));
     let mut lines = Vec::new();
     for (idx, &w) in WidgetId::ALL.iter().enumerate().skip(offset).take(inner_h) {
-        let placed = if w == WidgetId::Spacer {
-            if state.config.rows[state.canvas_row].contains(&WidgetId::Spacer) {
-                Some((state.canvas_row, 0))
-            } else {
-                state.config.locate_widget(w)
-            }
-        } else {
-            state.config.locate_widget(w)
-        };
+        let placed = state
+            .config
+            .locate_widget_preferring_row(w, state.canvas_row);
         let badge = match placed {
             Some((r, _)) => format!("[✓ L{}]", r + 1),
             None => "[    ]".to_string(),
@@ -674,7 +668,7 @@ mod tests {
             ),
             ExitOutcome::Continue
         );
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "clicking selected pill grabs it");
 
         terminal.draw(|frame| map = draw_ui(frame, &state)).unwrap();
         let drop_rect = map
@@ -692,7 +686,7 @@ mod tests {
             ),
             &map,
         );
-        assert!(!state.grabbed);
+        assert!(!state.is_grabbed(), "clicking footer drop releases grab");
 
         // Grab pill (0, 0) ("State") and click pill (0, 2) to reorder on the same line.
         terminal.draw(|frame| map = draw_ui(frame, &state)).unwrap();
@@ -703,14 +697,18 @@ mod tests {
             m(MouseEventKind::Down(MouseButton::Left), p0.x0 + 1, p0.y),
             &map,
         );
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "re-grabbing p0 enters Move Mode");
         handle_mouse(
             &mut state,
             m(MouseEventKind::Down(MouseButton::Left), p2.x0 + 1, p2.y),
             &map,
         );
-        assert!(!state.grabbed);
-        assert_eq!(state.config.rows[0][2], WidgetId::State);
+        assert!(!state.is_grabbed(), "dropping onto p2 exits Move Mode");
+        assert_eq!(
+            state.config.rows[0][2],
+            WidgetId::State,
+            "State moved to col 2"
+        );
 
         // Grab pill (0, 2) ("State") and click Line 3 to move it across rows.
         terminal.draw(|frame| map = draw_ui(frame, &state)).unwrap();
@@ -725,7 +723,7 @@ mod tests {
             ),
             &map,
         );
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "grabbing moved pill");
         handle_mouse(
             &mut state,
             m(
@@ -735,9 +733,13 @@ mod tests {
             ),
             &map,
         );
-        assert!(!state.grabbed);
-        assert_eq!(state.canvas_row, 2);
-        assert_eq!(state.config.rows[2], vec![WidgetId::State]);
+        assert!(!state.is_grabbed(), "dropping onto Line 3 exits Move Mode");
+        assert_eq!(state.canvas_row, 2, "selection follows pill to row 2");
+        assert_eq!(
+            state.config.rows[2],
+            vec![WidgetId::State],
+            "State moved to Line 3"
+        );
 
         // Leaving Canvas while grabbed (via Settings click, Catalog/Settings scroll, or blank Canvas click) always drops Move Mode.
         terminal.draw(|frame| map = draw_ui(frame, &state)).unwrap();
@@ -756,7 +758,7 @@ mod tests {
             ),
             &map,
         );
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "grabbed on Line 3");
         handle_mouse(
             &mut state,
             m(
@@ -766,12 +768,12 @@ mod tests {
             ),
             &map,
         );
-        assert_eq!(state.active_pane, ActivePane::Settings);
-        assert!(!state.grabbed);
+        assert_eq!(state.active_pane, ActivePane::Settings, "focused Settings");
+        assert!(!state.is_grabbed(), "Move Mode cleared on Settings focus");
 
         state.click_canvas(2, Some(0));
         state.click_canvas(2, Some(0));
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "re-grabbed on Line 3");
         handle_mouse(
             &mut state,
             m(
@@ -781,12 +783,12 @@ mod tests {
             ),
             &map,
         );
-        assert_eq!(state.active_pane, ActivePane::Catalog);
-        assert!(!state.grabbed);
+        assert_eq!(state.active_pane, ActivePane::Catalog, "focused Catalog");
+        assert!(!state.is_grabbed(), "Move Mode cleared on Catalog scroll");
 
         state.click_canvas(2, Some(0));
         state.click_canvas(2, Some(0));
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "re-grabbed before Settings scroll");
         handle_mouse(
             &mut state,
             m(
@@ -796,12 +798,12 @@ mod tests {
             ),
             &map,
         );
-        assert_eq!(state.active_pane, ActivePane::Settings);
-        assert!(!state.grabbed);
+        assert_eq!(state.active_pane, ActivePane::Settings, "focused Settings");
+        assert!(!state.is_grabbed(), "Move Mode cleared on Settings scroll");
 
         state.click_canvas(2, Some(0));
         state.click_canvas(2, Some(0));
-        assert!(state.grabbed);
+        assert!(state.is_grabbed(), "re-grabbed before blank Canvas click");
         handle_mouse(
             &mut state,
             m(
@@ -811,27 +813,39 @@ mod tests {
             ),
             &map,
         );
-        assert_eq!(state.active_pane, ActivePane::Canvas);
-        assert!(!state.grabbed);
+        assert_eq!(
+            state.active_pane,
+            ActivePane::Canvas { grabbed: false },
+            "blank Canvas click stays on Canvas and clears Move Mode"
+        );
+        assert!(!state.is_grabbed(), "grab cleared on blank Canvas click");
 
         // Settings pane: clicking '<' on active Style row steps backward; clicking right steps forward.
         state.active_pane = ActivePane::Settings;
         state.settings_idx = 1;
         terminal.draw(|frame| map = draw_ui(frame, &state)).unwrap();
         let dec = map.settings_dec_pos.unwrap();
-        assert_eq!(terminal.backend().buffer()[(dec.x, dec.y)].symbol(), "<");
+        assert_eq!(
+            terminal.backend().buffer()[(dec.x, dec.y)].symbol(),
+            "<",
+            "decrement control rendered"
+        );
         handle_mouse(
             &mut state,
             m(MouseEventKind::Down(MouseButton::Left), dec.x, dec.y),
             &map,
         );
-        assert_eq!(state.config.style, VisualStyle::Powerline);
+        assert_eq!(
+            state.config.style,
+            VisualStyle::Powerline,
+            "stepped backward"
+        );
         handle_mouse(
             &mut state,
             m(MouseEventKind::Down(MouseButton::Left), dec.x + 3, dec.y),
             &map,
         );
-        assert_eq!(state.config.style, VisualStyle::Plain);
+        assert_eq!(state.config.style, VisualStyle::Plain, "stepped forward");
 
         // Footer actions: NextPane, CycleWidth, CyclePreset, SaveAndApply, Quit.
         let pane_rect = map
@@ -849,7 +863,11 @@ mod tests {
             ),
             &map,
         );
-        assert_eq!(state.active_pane, ActivePane::Canvas);
+        assert_eq!(
+            state.active_pane,
+            ActivePane::Canvas { grabbed: false },
+            "NextPane wrapped back to Canvas"
+        );
 
         let width_rect = map
             .footer_hits

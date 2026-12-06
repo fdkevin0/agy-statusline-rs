@@ -110,21 +110,42 @@ fn canonical_effort_label(words: &[String]) -> String {
     }
 }
 
-/// Splits a trailing parenthetical effort tier (`(High)`, `(X-High)`, `(High Thinking)`, etc.)
-/// from a model display string while preserving non-effort qualifiers (`(Thinking)`, `(Extra)`).
-pub(crate) fn split_parenthetical_effort(raw: &str) -> (&str, Option<String>) {
+fn parse_standalone_effort(raw: &str) -> Option<String> {
+    let mut words = tokenize_alnum_lower(raw);
+    strip_trailing_thinking(&mut words);
+    let joined: String = words.iter().map(String::as_str).collect();
+    is_standalone_effort_token(&joined).then(|| canonical_effort_label(&words))
+}
+
+/// Canonicalizes a standalone thinking/reasoning effort label (`"Extra High"` -> `"extra high"`,
+/// `"X-High"` -> `"xhigh"`, `"High Thinking"` -> `"high"`), preserving novel effort strings as-is.
+pub(crate) fn canonicalize_effort_label(raw: &str) -> String {
+    parse_standalone_effort(raw).unwrap_or_else(|| raw.to_string())
+}
+
+fn split_parenthetical_effort_parts(raw: &str) -> (&str, Option<(&str, String)>) {
     let trimmed = raw.trim();
     let Some((base, inner)) = extract_trailing_parenthetical(trimmed) else {
         return (trimmed, None);
     };
-    let mut words = tokenize_alnum_lower(inner);
-    strip_trailing_thinking(&mut words);
-    let joined: String = words.iter().map(String::as_str).collect();
-    if is_standalone_effort_token(&joined) {
-        (base, Some(canonical_effort_label(&words)))
-    } else {
-        (trimmed, None)
+    match parse_standalone_effort(inner) {
+        Some(canonical) => (base, Some((&trimmed[base.len()..], canonical))),
+        None => (trimmed, None),
     }
+}
+
+/// Splits a trailing parenthetical effort tier (`(High)`, `(X-High)`, `(High Thinking)`, etc.)
+/// from a model display string while preserving non-effort qualifiers (`(Thinking)`, `(Extra)`).
+pub(crate) fn split_parenthetical_effort(raw: &str) -> (&str, Option<String>) {
+    let (base, parts) = split_parenthetical_effort_parts(raw);
+    (base, parts.map(|(_, canonical)| canonical))
+}
+
+/// Splits a trailing parenthetical effort tier from a model display string, returning the base
+/// name and the original raw parenthetical suffix (including leading spacing, e.g. `" (High)"`).
+pub(crate) fn split_parenthetical_effort_suffix(raw: &str) -> (&str, Option<&str>) {
+    let (base, parts) = split_parenthetical_effort_parts(raw);
+    (base, parts.map(|(suffix, _)| suffix))
 }
 
 /// Splits an already-sanitized model label or kebab-case slug into `(base, effort)`.

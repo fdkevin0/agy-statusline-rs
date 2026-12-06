@@ -637,14 +637,21 @@ fn orchestrator_placeholder_and_live_role_resolution() {
         Some(ResolvedModel {
             phase: None,
             display_name: Some("Orchestrator (Neon)".to_string()),
-            effort: Some("high".to_string()),
+            effort: Some(ModelEffort::Separate("high".to_string())),
             quota_id: Some("gemini-pro-orchestrator-neon".to_string()),
-        })
+        }),
+        "placeholder with explicit effort preserves wrapper quota_id"
     );
 
     let settings = OrchestratorSettings {
-        planner: Some("Gemini 4 Carbon (High)".to_string()),
-        executor: Some("Claude Sonnet 5.5 (Medium)".to_string()),
+        planner: Some(RoleSpec {
+            model: "Gemini 4 Carbon".to_string(),
+            effort: Some("high".to_string()),
+        }),
+        executor: Some(RoleSpec {
+            model: "Claude Sonnet 5.5".to_string(),
+            effort: Some("medium".to_string()),
+        }),
     };
 
     // Idle -> upcoming Planner from settings.
@@ -658,9 +665,10 @@ fn orchestrator_placeholder_and_live_role_resolution() {
         Some(ResolvedModel {
             phase: Some(OrchestratorPhase::Planner),
             display_name: Some("Gemini 4 Carbon".to_string()),
-            effort: Some("high".to_string()),
+            effort: Some(ModelEffort::Separate("high".to_string())),
             quota_id: None,
-        })
+        }),
+        "idle resolves to planner RoleSpec"
     );
 
     // Pending confirmation overrides idle so live Executor phase stays visible.
@@ -680,9 +688,10 @@ fn orchestrator_placeholder_and_live_role_resolution() {
         Some(ResolvedModel {
             phase: Some(OrchestratorPhase::Executor),
             display_name: Some("Claude Sonnet 5.5".to_string()),
-            effort: Some("medium".to_string()),
+            effort: Some(ModelEffort::Separate("medium".to_string())),
             quota_id: Some("claude-sonnet-5-5".to_string()),
-        })
+        }),
+        "pending confirmation preserves live executor turn"
     );
 
     // Active with DB phase=Executor before first gen_metadata row -> falls back to settings.executor.
@@ -701,12 +710,14 @@ fn orchestrator_placeholder_and_live_role_resolution() {
         Some(ResolvedModel {
             phase: Some(OrchestratorPhase::Executor),
             display_name: Some("Claude Sonnet 5.5".to_string()),
-            effort: Some("medium".to_string()),
+            effort: Some(ModelEffort::Separate("medium".to_string())),
             quota_id: None,
-        })
+        }),
+        "executor without gen_metadata falls back to settings.executor"
     );
 
-    // Active session with concrete payload ignores disk settings AND drops wrapper ID from quota tokens.
+    // Active session with concrete payload ignores disk settings, strips parenthetical effort
+    // into structured `ModelEffort`, and drops wrapper ID from quota tokens.
     let concrete_payload = StatuslinePayload {
         agent_state: Some("thinking".to_string()),
         model: Some(concrete_with_wrapper_id),
@@ -716,10 +727,14 @@ fn orchestrator_placeholder_and_live_role_resolution() {
         resolve_active_model(&concrete_payload, Some(&settings), Some(&exec_turn)),
         Some(ResolvedModel {
             phase: None,
-            display_name: Some("Claude Opus 5.5 (High)".to_string()),
-            effort: None,
+            display_name: Some("Claude Opus 5.5".to_string()),
+            effort: Some(ModelEffort::Parenthetical {
+                raw_suffix: " (High)".to_string(),
+                extra_effort: None,
+            }),
             quota_id: None,
-        })
+        }),
+        "concrete payload normalizes parenthetical effort and drops wrapper ID"
     );
 
     // Unknown-phase active turn with live DB model omits fabricated Orch·P prefix, while

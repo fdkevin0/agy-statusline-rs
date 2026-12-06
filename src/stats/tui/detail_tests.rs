@@ -207,7 +207,7 @@ fn detail_screen_handles_sort_filters_render_and_mouse() {
         .turns_header_hits
         .cols
         .iter()
-        .find(|c| c.col == TurnCol::Cost)
+        .find(|c| c.col == TurnSortField::Cost)
         .copied()
         .unwrap();
     let cost_header_text: String = (cost_hit.x0..cost_hit.x1)
@@ -263,7 +263,7 @@ fn detail_screen_handles_sort_filters_render_and_mouse() {
         .turns_header_hits
         .cols
         .iter()
-        .find(|c| c.col == TurnCol::Idx)
+        .find(|c| c.col == TurnSortField::Turn)
         .copied()
         .unwrap();
     screen.handle_mouse(

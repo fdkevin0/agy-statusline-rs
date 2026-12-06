@@ -762,33 +762,23 @@ pub fn inspect_quota_snapshot_file(cache_dir: &Path) -> SnapshotFileState {
 /// Loads `quota_snapshot.json` from `cache_dir`, returning `Ok(None)` if absent and rejecting
 /// symlinks, non-regular files, and files exceeding `64 KiB`.
 pub fn load_quota_snapshot(cache_dir: &Path) -> io::Result<Option<QuotaSnapshot>> {
-    let path = quota_snapshot_path(cache_dir);
-    let (bytes, _) = match read_bounded_regular_file(&path, MAX_QUOTA_SNAPSHOT_BYTES) {
-        Ok(read) => read,
-        Err(BoundedReadError::Missing) => return Ok(None),
-        Err(BoundedReadError::Symlink) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to read symlinked quota_snapshot.json",
-            ));
-        }
-        Err(BoundedReadError::NotAFile) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "quota_snapshot.json is not a regular file",
-            ));
-        }
-        Err(BoundedReadError::Oversized(size)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("quota_snapshot.json exceeds {MAX_QUOTA_SNAPSHOT_BYTES} bytes ({size})"),
-            ));
-        }
-        Err(BoundedReadError::Io(e)) => return Err(e),
-    };
-    serde_json::from_slice::<QuotaSnapshot>(&bytes)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    match inspect_quota_snapshot_file(cache_dir) {
+        SnapshotFileState::Loaded(snapshot) => Ok(Some(snapshot)),
+        SnapshotFileState::Missing => Ok(None),
+        SnapshotFileState::Symlink => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to read symlinked quota_snapshot.json",
+        )),
+        SnapshotFileState::NotAFile => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quota_snapshot.json is not a regular file",
+        )),
+        SnapshotFileState::Oversized(size) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("quota_snapshot.json exceeds {MAX_QUOTA_SNAPSHOT_BYTES} bytes ({size})"),
+        )),
+        SnapshotFileState::Invalid(msg) => Err(io::Error::new(io::ErrorKind::InvalidData, msg)),
+    }
 }
 
 /// Atomically persists `snapshot` to `<cache_dir>/quota_snapshot.json` via
