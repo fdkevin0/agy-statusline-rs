@@ -785,7 +785,7 @@ fn cli_stats_persists_global_scan_cache_and_surfaces_quota_and_diagnostics() {
     };
     save_quota_snapshot(&cache_dir, &snap).unwrap();
 
-    // Global `stats --plain --ascii`: writes persistent `stats_scan_cache.json` and renders Quota + Diagnostics.
+    // Global `stats --plain --ascii`: writes persistent `stats_scan_cache.pb` and renders Quota + Diagnostics.
     let plain_out = isolated_agy_cmd(home)
         .env("NO_COLOR", "1")
         .args(["stats", "--plain", "--ascii"])
@@ -805,8 +805,8 @@ fn cli_stats_persists_global_scan_cache_and_surfaces_quota_and_diagnostics() {
         "{plain_text}"
     );
     assert!(
-        cache_dir.join("stats_scan_cache.json").is_file(),
-        "expected stats_scan_cache.json to be persisted in isolated XDG_CACHE_HOME"
+        cache_dir.join("stats_scan_cache.pb").is_file(),
+        "expected stats_scan_cache.pb to be persisted in isolated XDG_CACHE_HOME"
     );
 
     // Global `stats --json`: exposes structured `quota` and `diagnostics`.

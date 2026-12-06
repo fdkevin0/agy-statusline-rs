@@ -31,7 +31,8 @@ use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, is_pricing_fingerprint_fresh,
     lookup_cached_conversation_cost, maybe_spawn_pricing_sync_if_stale, pricing_cache_fingerprint,
-    read_parent_session_snapshot_and_turns, CostCacheLookup, PricingCatalog, ScanBudget, SyncMode,
+    read_parent_session_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
+    PricingCatalog, ScanBudget, SyncMode,
 };
 use crate::statusline::git::{GitInfo, GitProbe};
 use crate::statusline::render::{write_statusline_with, RenderExtras};
@@ -910,6 +911,27 @@ fn probe_git(payload: &StatuslinePayload, git_probe: &dyn GitProbe, cfg: &Layout
     }
 }
 
+enum CostCacheProbe {
+    /// Cost widget is absent, stdin supplied `cost.total_usd`, or pricing is disabled.
+    Skipped,
+    /// Warm `lstat`-only cache hit; skips SQLite cost scanning and pricing JSON parsing.
+    Hit(Option<ConversationCost>),
+    /// Cache miss carrying any already-read shard metadata for incremental rescan.
+    Miss(Option<CostCacheMiss>),
+    /// Blocking pricing refresh is required before scanning or pricing conversation cost.
+    RefreshPricing,
+}
+
+impl CostCacheProbe {
+    fn needs_parent_scan(&self) -> bool {
+        match self {
+            Self::Skipped | Self::Hit(_) => false,
+            Self::RefreshPricing => true,
+            Self::Miss(miss) => !miss.as_ref().is_some_and(|m| m.parent_verified_fresh),
+        }
+    }
+}
+
 struct ResolvedSessionState {
     meta: SessionMetadata,
     unpriced_turns: u64,
@@ -942,86 +964,61 @@ fn resolve_session_state(
 
     // Fast path: check sharded conversation cost cache (`cost_<uuid>.pb`) via lstat before
     // parsing pricing JSON or opening any SQLite DB for cost scanning.
-    let (cost_cache_hit, cached_cost, existing_cost_shard, blocking_pricing_refresh) = if needs_cost
+    let cost_probe = if !needs_cost {
+        CostCacheProbe::Skipped
+    } else if let (PricingSource::Effective(mode), Some(cache_dir), Some(cli_dir), Some(cid)) =
+        (runtime.pricing, runtime.cache_dir, cli_dir, conv_id)
     {
-        match (runtime.pricing, runtime.cache_dir, cli_dir, conv_id) {
-            (PricingSource::Effective(mode), Some(cache_dir), Some(cli_dir), Some(cid)) => {
-                if mode == SyncMode::SpawnIfStale {
-                    maybe_spawn_pricing_sync_if_stale(Some(cache_dir), runtime.now_unix_secs);
-                }
-                let pricing_fp = pricing_cache_fingerprint(Some(cache_dir));
-                let blocking_refresh = mode == SyncMode::BlockingIfStale
-                    && !is_pricing_fingerprint_fresh(pricing_fp, runtime.now_unix_secs);
-                if blocking_refresh {
-                    (false, None, None, true)
-                } else {
-                    match lookup_cached_conversation_cost(
-                        cache_dir,
-                        cli_dir,
-                        cid,
-                        pricing_fp,
-                        runtime.now_unix_secs,
-                        payload_total_subagents,
-                    ) {
-                        CostCacheLookup::Hit(hit) => (true, hit, None, false),
-                        CostCacheLookup::Miss(miss) => (false, None, miss, false),
-                    }
-                }
+        if mode == SyncMode::SpawnIfStale {
+            maybe_spawn_pricing_sync_if_stale(Some(cache_dir), runtime.now_unix_secs);
+        }
+        let pricing_fp = pricing_cache_fingerprint(Some(cache_dir));
+        if mode == SyncMode::BlockingIfStale
+            && !is_pricing_fingerprint_fresh(pricing_fp, runtime.now_unix_secs)
+        {
+            CostCacheProbe::RefreshPricing
+        } else {
+            match lookup_cached_conversation_cost(
+                cache_dir,
+                cli_dir,
+                cid,
+                pricing_fp,
+                runtime.now_unix_secs,
+                payload_total_subagents,
+            ) {
+                CostCacheLookup::Hit(hit) => CostCacheProbe::Hit(hit),
+                CostCacheLookup::Miss(miss) => CostCacheProbe::Miss(miss),
             }
-            _ => (false, None, None, false),
         }
     } else {
-        (false, None, None, false)
+        CostCacheProbe::Miss(None)
     };
 
     // Combine parent metadata, active Orchestrator phase, and uncached parent turn extraction into
     // a single seqlock-verified SQLite pass whenever the parent DB itself needs cost scanning.
-    let needs_parent_cost_scan = needs_cost
-        && !cost_cache_hit
-        && !matches!(runtime.pricing, PricingSource::Disabled)
-        && !existing_cost_shard
-            .as_ref()
-            .is_some_and(|m| m.parent_verified_fresh)
-        && runtime.cost_scan_budget.allows(0);
+    let needs_parent_cost_scan =
+        cost_probe.needs_parent_scan() && runtime.cost_scan_budget.allows(0);
 
-    let (mut meta, live_turn, pre_scanned_parent) =
-        if (needs_meta || wants_live_orch) && needs_parent_cost_scan {
-            match (cli_dir, conv_id) {
-                (Some(dir), Some(cid)) => {
-                    read_parent_session_snapshot_and_turns(dir, cid, needs_meta, wants_live_orch)
-                }
-                _ => (
-                    SessionMetadata::default(),
-                    ActiveOrchestratorTurn::default(),
-                    None,
-                ),
-            }
-        } else if wants_live_orch {
-            match (cli_dir, conv_id) {
-                (Some(dir), Some(cid)) => {
-                    let (m, lt) = query_session_snapshot_in(dir, cid, needs_meta, wants_live_orch);
-                    (m, lt, None)
-                }
-                _ => (
-                    SessionMetadata::default(),
-                    ActiveOrchestratorTurn::default(),
-                    None,
-                ),
-            }
-        } else {
-            let meta = if needs_meta {
-                match (runtime.session, conv_id) {
-                    (SessionSource::LocalDir(dir), Some(id)) => {
-                        query_session_snapshot_in(dir, id, true, false).0
-                    }
-                    (SessionSource::Reader(reader), Some(id)) => reader.session_metadata(id),
-                    _ => SessionMetadata::default(),
-                }
+    let (mut meta, live_turn, pre_scanned_parent) = match (runtime.session, conv_id) {
+        (SessionSource::LocalDir(dir), Some(cid)) if needs_meta || wants_live_orch => {
+            if needs_parent_cost_scan {
+                read_parent_session_snapshot_and_turns(dir, cid, needs_meta, wants_live_orch)
             } else {
-                SessionMetadata::default()
-            };
-            (meta, ActiveOrchestratorTurn::default(), None)
-        };
+                let (m, lt) = query_session_snapshot_in(dir, cid, needs_meta, wants_live_orch);
+                (m, lt, None)
+            }
+        }
+        (SessionSource::Reader(reader), Some(cid)) if needs_meta => (
+            reader.session_metadata(cid),
+            ActiveOrchestratorTurn::default(),
+            None,
+        ),
+        _ => (
+            SessionMetadata::default(),
+            ActiveOrchestratorTurn::default(),
+            None,
+        ),
+    };
 
     let orch_settings = wants_orch
         .then(|| cli_dir.and_then(read_orchestrator_settings))
@@ -1031,64 +1028,67 @@ fn resolve_session_state(
         resolve_active_model(payload, orch_settings.as_ref(), active_turn.as_ref());
 
     let mut unpriced_turns = 0u64;
-    if needs_cost {
-        let resolved = if cost_cache_hit {
-            cached_cost
-        } else {
-            cli_dir
-                .zip(conv_id)
-                .and_then(|(dir, cid)| match runtime.pricing {
-                    PricingSource::Disabled => None,
-                    PricingSource::Catalog(pricing) => {
-                        estimate_conversation_cost_usd_with_pre_scanned_parent(
-                            dir,
-                            cid,
-                            || Cow::Borrowed(pricing),
-                            pre_scanned_parent,
+    let resolved_cost = match cost_probe {
+        CostCacheProbe::Skipped => None,
+        CostCacheProbe::Hit(cached) => cached,
+        probe => cli_dir
+            .zip(conv_id)
+            .and_then(|(dir, cid)| match runtime.pricing {
+                PricingSource::Disabled => None,
+                PricingSource::Catalog(pricing) => {
+                    estimate_conversation_cost_usd_with_pre_scanned_parent(
+                        dir,
+                        cid,
+                        || Cow::Borrowed(pricing),
+                        pre_scanned_parent,
+                        None,
+                        None,
+                        runtime.now_unix_secs,
+                        payload_total_subagents,
+                        runtime.cost_scan_budget,
+                    )
+                }
+                PricingSource::Effective(mode) => {
+                    let (existing_cost_shard, refreshed_catalog) = match probe {
+                        CostCacheProbe::Miss(miss) => (miss, None),
+                        CostCacheProbe::RefreshPricing => (
                             None,
-                            None,
-                            runtime.now_unix_secs,
-                            payload_total_subagents,
-                            runtime.cost_scan_budget,
-                        )
-                    }
-                    PricingSource::Effective(mode) => {
-                        let refreshed_catalog = blocking_pricing_refresh.then(|| {
-                            PricingCatalog::load_effective_in(
+                            Some(PricingCatalog::load_effective_in(
                                 runtime.cache_dir,
                                 mode,
                                 runtime.now_unix_secs,
-                            )
-                        });
-                        let cache_target = runtime
-                            .cache_dir
-                            .map(|cdir| (cdir, pricing_cache_fingerprint(Some(cdir))));
-                        estimate_conversation_cost_usd_with_pre_scanned_parent(
-                            dir,
-                            cid,
-                            || match refreshed_catalog.as_ref() {
-                                Some(catalog) => Cow::Borrowed(catalog),
-                                None => Cow::Owned(PricingCatalog::load_effective_in(
-                                    runtime.cache_dir,
-                                    mode,
-                                    runtime.now_unix_secs,
-                                )),
-                            },
-                            pre_scanned_parent,
-                            cache_target,
-                            existing_cost_shard,
-                            runtime.now_unix_secs,
-                            payload_total_subagents,
-                            runtime.cost_scan_budget,
-                        )
-                    }
-                })
-        };
-        if let Some(cost) = resolved {
-            unpriced_turns = cost.unpriced_turns;
-            meta.estimated_cost_usd = cost.usd;
-            meta.estimated_subagent_cost_usd = cost.subagent_usd;
-        }
+                            )),
+                        ),
+                        CostCacheProbe::Skipped | CostCacheProbe::Hit(_) => (None, None),
+                    };
+                    let cache_target = runtime
+                        .cache_dir
+                        .map(|cdir| (cdir, pricing_cache_fingerprint(Some(cdir))));
+                    estimate_conversation_cost_usd_with_pre_scanned_parent(
+                        dir,
+                        cid,
+                        || match refreshed_catalog.as_ref() {
+                            Some(catalog) => Cow::Borrowed(catalog),
+                            None => Cow::Owned(PricingCatalog::load_effective_in(
+                                runtime.cache_dir,
+                                mode,
+                                runtime.now_unix_secs,
+                            )),
+                        },
+                        pre_scanned_parent,
+                        cache_target,
+                        existing_cost_shard,
+                        runtime.now_unix_secs,
+                        payload_total_subagents,
+                        runtime.cost_scan_budget,
+                    )
+                }
+            }),
+    };
+    if let Some(cost) = resolved_cost {
+        unpriced_turns = cost.unpriced_turns;
+        meta.estimated_cost_usd = cost.usd;
+        meta.estimated_subagent_cost_usd = cost.subagent_usd;
     }
 
     ResolvedSessionState {

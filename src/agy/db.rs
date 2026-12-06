@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
 
 use crate::agy::protobuf::{
     extract_gen_metadata_summary, extract_step_payload_system_text, extract_step_phase_metadata,
     is_foreign_cascade_id, RetryAttemptRecord, RetryStatusClass, TurnMetrics,
 };
-use crate::sys::fs::{is_absent_or_real_file, modified_timestamp};
+use crate::sys::fs::modified_timestamp;
 
 const SQLITE_HEADER_BYTES: usize = 100;
 const SQLITE_WAL_HEADER_BYTES: u64 = 32;
@@ -102,6 +101,76 @@ pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Classification of a single path inspected via `symlink_metadata` (without following links).
+enum RegularFilePresence {
+    Present(fs::Metadata),
+    Missing,
+    Unsafe,
+}
+
+fn inspect_regular_file(path: &Path) -> RegularFilePresence {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_file() {
+                RegularFilePresence::Unsafe
+            } else {
+                RegularFilePresence::Present(meta)
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => RegularFilePresence::Missing,
+        Err(_) => RegularFilePresence::Unsafe,
+    }
+}
+
+/// Verified `-wal`/`-shm` sidecar metadata with 0-byte WAL timestamps normalized to `0`.
+struct SidecarInspection {
+    wal_absent: bool,
+    shm_absent: bool,
+    wal_mtime_secs: i64,
+    wal_mtime_nanos: u32,
+    wal_ctime_secs: i64,
+    wal_ctime_nanos: u32,
+    wal_size: u64,
+}
+
+/// Inspects `<db_path>-shm` and `<db_path>-wal` without following symlinks, normalizing idle
+/// 0-byte `-wal` timestamps to `0` so AGY startup touching empty WAL files does not invalidate caches.
+fn inspect_wal_shm_sidecars(db_path: &Path) -> Option<SidecarInspection> {
+    let shm_absent = match inspect_regular_file(&sidecar_path(db_path, "-shm")) {
+        RegularFilePresence::Present(_) => false,
+        RegularFilePresence::Missing => true,
+        RegularFilePresence::Unsafe => return None,
+    };
+    let (wal_absent, wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
+        match inspect_regular_file(&sidecar_path(db_path, "-wal")) {
+            RegularFilePresence::Present(wal_meta) if wal_meta.len() > 0 => {
+                let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
+                let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
+                (
+                    false,
+                    mtime_secs,
+                    mtime_nanos,
+                    ctime_secs,
+                    ctime_nanos,
+                    wal_meta.len(),
+                )
+            }
+            RegularFilePresence::Present(_) => (false, 0, 0, 0, 0, 0),
+            RegularFilePresence::Missing => (true, 0, 0, 0, 0, 0),
+            RegularFilePresence::Unsafe => return None,
+        };
+    Some(SidecarInspection {
+        wal_absent,
+        shm_absent,
+        wal_mtime_secs,
+        wal_mtime_nanos,
+        wal_ctime_secs,
+        wal_ctime_nanos,
+        wal_size,
+    })
+}
+
 /// Safety classification for a SQLite database file and its `-wal`/`-shm` sidecars.
 #[derive(Debug)]
 enum SqlitePathStatus {
@@ -115,20 +184,12 @@ enum SqlitePathStatus {
 
 /// Inspects `db_path` and its `-wal`/`-shm` sidecars without following symlinks.
 fn inspect_sqlite_path(db_path: &Path) -> SqlitePathStatus {
-    let base = match fs::symlink_metadata(db_path) {
-        Ok(meta) => {
-            let ft = meta.file_type();
-            if ft.is_symlink() || !ft.is_file() {
-                return SqlitePathStatus::Unsafe;
-            }
-            SqlitePathStatus::Valid(meta)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => SqlitePathStatus::Missing,
-        Err(_) => return SqlitePathStatus::Unsafe,
+    let base = match inspect_regular_file(db_path) {
+        RegularFilePresence::Present(meta) => SqlitePathStatus::Valid(meta),
+        RegularFilePresence::Missing => SqlitePathStatus::Missing,
+        RegularFilePresence::Unsafe => return SqlitePathStatus::Unsafe,
     };
-    if !is_absent_or_real_file(&sidecar_path(db_path, "-wal"))
-        || !is_absent_or_real_file(&sidecar_path(db_path, "-shm"))
-    {
+    if inspect_wal_shm_sidecars(db_path).is_none() {
         return SqlitePathStatus::Unsafe;
     }
     base
@@ -252,7 +313,7 @@ fn conversation_id_from_db_path(db_path: &Path) -> Option<String> {
 }
 
 /// File-level change fingerprint for a SQLite database and its `-wal` sidecar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DbFileFingerprint {
     pub(crate) db_mtime_secs: i64,
     pub(crate) db_mtime_nanos: u32,
@@ -260,7 +321,6 @@ pub(crate) struct DbFileFingerprint {
     pub(crate) db_ctime_nanos: u32,
     pub(crate) db_size: u64,
     /// SQLite header `header[24..28]` file change counter (`Some` when read from header).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) change_counter: Option<u32>,
     /// Normalized to `0` when `wal_size == 0` so AGY startup touching idle 0-byte
     /// `-wal` files does not trigger redundant re-scans.
@@ -315,116 +375,52 @@ fn status_change_timestamp(_meta: &fs::Metadata) -> (i64, u32) {
     (0, 0)
 }
 
-/// Computes an `lstat`-only [`DbFileFingerprint`] (zero `openat` calls on the `.db` file)
-/// for fast cache validation while rejecting symlinked DBs or `-wal`/`-shm` sidecars.
-pub(crate) fn db_file_fingerprint(db_path: &Path) -> Option<DbFileFingerprint> {
-    let db_meta = fs::symlink_metadata(db_path).ok()?;
-    let db_ft = db_meta.file_type();
-    if db_ft.is_symlink() || !db_ft.is_file() {
-        return None;
-    }
-    if !is_absent_or_real_file(&sidecar_path(db_path, "-shm")) {
-        return None;
-    }
-    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(&db_meta);
-    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(&db_meta);
-    let db_size = db_meta.len();
-
-    let (wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
-        match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
-            Ok(wal_meta) => {
-                let wal_ft = wal_meta.file_type();
-                if wal_ft.is_symlink() || !wal_ft.is_file() {
-                    return None;
-                }
-                if wal_meta.len() > 0 {
-                    let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
-                    let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
-                    (
-                        mtime_secs,
-                        mtime_nanos,
-                        ctime_secs,
-                        ctime_nanos,
-                        wal_meta.len(),
-                    )
-                } else {
-                    (0, 0, 0, 0, 0)
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (0, 0, 0, 0, 0),
-            Err(_) => return None,
-        };
-
-    Some(DbFileFingerprint {
+fn build_db_fingerprint(
+    db_meta: &fs::Metadata,
+    sidecars: &SidecarInspection,
+    change_counter: Option<u32>,
+) -> DbFileFingerprint {
+    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(db_meta);
+    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(db_meta);
+    DbFileFingerprint {
         db_mtime_secs,
         db_mtime_nanos,
         db_ctime_secs,
         db_ctime_nanos,
-        db_size,
-        change_counter: None,
-        wal_mtime_secs,
-        wal_mtime_nanos,
-        wal_ctime_secs,
-        wal_ctime_nanos,
-        wal_size,
-    })
+        db_size: db_meta.len(),
+        change_counter,
+        wal_mtime_secs: sidecars.wal_mtime_secs,
+        wal_mtime_nanos: sidecars.wal_mtime_nanos,
+        wal_ctime_secs: sidecars.wal_ctime_secs,
+        wal_ctime_nanos: sidecars.wal_ctime_nanos,
+        wal_size: sidecars.wal_size,
+    }
+}
+
+/// Computes an `lstat`-only [`DbFileFingerprint`] (zero `openat` calls on the `.db` file)
+/// for fast cache validation while rejecting symlinked DBs or `-wal`/`-shm` sidecars.
+pub(crate) fn db_file_fingerprint(db_path: &Path) -> Option<DbFileFingerprint> {
+    let RegularFilePresence::Present(db_meta) = inspect_regular_file(db_path) else {
+        return None;
+    };
+    let sidecars = inspect_wal_shm_sidecars(db_path)?;
+    Some(build_db_fingerprint(&db_meta, &sidecars, None))
 }
 
 /// Single-pass zero-lock SQLite readiness inspection (`4` `lstat`s + `100B` header read),
 /// capturing `DbFileFingerprint` (including `header[24..28]` `change_counter`) and WAL absence.
 pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
-    let db_meta = fs::symlink_metadata(db_path).ok()?;
-    let db_ft = db_meta.file_type();
-    if db_ft.is_symlink() || !db_ft.is_file() || db_meta.len() < SQLITE_HEADER_BYTES as u64 {
+    let RegularFilePresence::Present(db_meta) = inspect_regular_file(db_path) else {
+        return None;
+    };
+    if db_meta.len() < SQLITE_HEADER_BYTES as u64 {
         return None;
     }
-    let shm_absent = match fs::symlink_metadata(sidecar_path(db_path, "-shm")) {
-        Ok(shm_meta) => {
-            let shm_ft = shm_meta.file_type();
-            if shm_ft.is_symlink() || !shm_ft.is_file() {
-                return None;
-            }
-            false
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-        Err(_) => return None,
-    };
-
-    let (wal_absent, wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
-        match fs::symlink_metadata(sidecar_path(db_path, "-wal")) {
-            Ok(wal_meta) => {
-                let wal_ft = wal_meta.file_type();
-                if wal_ft.is_symlink() || !wal_ft.is_file() {
-                    return None;
-                }
-                if wal_meta.len() > 0 {
-                    let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
-                    let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
-                    (
-                        false,
-                        mtime_secs,
-                        mtime_nanos,
-                        ctime_secs,
-                        ctime_nanos,
-                        wal_meta.len(),
-                    )
-                } else {
-                    (false, 0, 0, 0, 0, 0)
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (true, 0, 0, 0, 0, 0),
-            Err(_) => return None,
-        };
-
-    match fs::symlink_metadata(sidecar_path(db_path, "-journal")) {
-        Ok(journal_meta) => {
-            let ft = journal_meta.file_type();
-            if ft.is_symlink() || !ft.is_file() || journal_meta.len() > 0 {
-                return None;
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return None,
+    let sidecars = inspect_wal_shm_sidecars(db_path)?;
+    match inspect_regular_file(&sidecar_path(db_path, "-journal")) {
+        RegularFilePresence::Present(journal_meta) if journal_meta.len() > 0 => return None,
+        RegularFilePresence::Unsafe => return None,
+        RegularFilePresence::Present(_) | RegularFilePresence::Missing => {}
     }
 
     let mut file = fs::File::open(db_path).ok()?;
@@ -437,28 +433,14 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
     let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
     let page_count = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
     let schema_cookie = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
-    if !(page_count >= 2 && schema_cookie > 0) && wal_size <= SQLITE_WAL_HEADER_BYTES {
+    if !(page_count >= 2 && schema_cookie > 0) && sidecars.wal_size <= SQLITE_WAL_HEADER_BYTES {
         return None;
     }
 
-    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(&db_meta);
-    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(&db_meta);
     Some(ReadySqliteDb {
         path: db_path.to_path_buf(),
-        fingerprint: DbFileFingerprint {
-            db_mtime_secs,
-            db_mtime_nanos,
-            db_ctime_secs,
-            db_ctime_nanos,
-            db_size: db_meta.len(),
-            change_counter: Some(change_counter),
-            wal_mtime_secs,
-            wal_mtime_nanos,
-            wal_ctime_secs,
-            wal_ctime_nanos,
-            wal_size,
-        },
-        quiescent: wal_absent && shm_absent,
+        fingerprint: build_db_fingerprint(&db_meta, &sidecars, Some(change_counter)),
+        quiescent: sidecars.wal_absent && sidecars.shm_absent,
     })
 }
 
