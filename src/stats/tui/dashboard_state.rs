@@ -175,7 +175,7 @@ impl StatsTuiState {
     }
 
     /// Resolves whether the 20-week activity heatmap should be displayed at `terminal_height`.
-    pub(super) fn heatmap_visible(&self, terminal_height: u16) -> bool {
+    pub(super) fn is_heatmap_visible(&self, terminal_height: u16) -> bool {
         self.show_heatmap.unwrap_or(terminal_height >= 32)
     }
 
@@ -268,7 +268,7 @@ impl StatsTuiState {
     }
 
     pub(super) fn toggle_heatmap(&mut self, terminal_height: u16) {
-        let currently_shown = self.heatmap_visible(terminal_height);
+        let currently_shown = self.is_heatmap_visible(terminal_height);
         self.show_heatmap = Some(!currently_shown);
     }
 
@@ -360,7 +360,7 @@ impl StatsTuiState {
         match code {
             KeyCode::Char(c @ '1'..='5') => {
                 let idx = (c as u8 - b'1') as usize;
-                if let Some(&metric) = StatsMetric::PRESETS.get(idx) {
+                if let Some(&metric) = StatsMetric::ALL.get(idx) {
                     self.select_metric(metric);
                 }
             }

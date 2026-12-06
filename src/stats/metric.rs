@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 
 pub use crate::config::prefs::{
-    ConversationSort, ConversationSortField, SortDir, StatsMetric, StatsTuiPrefs, TurnSort,
+    ConversationSort, ConversationSortField, SortDir, StatsMetric, TuiPrefs, TurnSort,
     TurnSortField,
 };
 
@@ -29,15 +29,15 @@ pub(super) fn format_pct(pct: Option<f64>) -> String {
 
 /// Shared read-only projection over usage aggregates (`PeriodSummary`, `DailyUsage`, `ModelStats`).
 pub(super) trait UsageCounters {
-    fn requests(&self) -> u64;
+    fn turns(&self) -> u64;
     fn input_tokens(&self) -> u64;
     fn cache_read_tokens(&self) -> u64;
     fn cache_write_tokens(&self) -> u64;
     fn output_tokens(&self) -> u64;
     fn total_tokens(&self) -> u64;
     fn priced_usd(&self) -> f64;
-    fn priced_requests(&self) -> u64;
-    fn unpriced_requests(&self) -> u64;
+    fn priced_turns(&self) -> u64;
+    fn unpriced_turns(&self) -> u64;
 
     fn cache_hit_pct(&self) -> Option<f64> {
         cache_hit_pct(
@@ -49,9 +49,9 @@ pub(super) trait UsageCounters {
 }
 
 macro_rules! impl_usage_counters {
-    ($ty:ty, |$s:ident| $priced_req:expr) => {
+    ($ty:ty, |$s:ident| $priced_turns:expr) => {
         impl UsageCounters for $ty {
-            fn requests(&self) -> u64 {
+            fn turns(&self) -> u64 {
                 self.requests
             }
             fn input_tokens(&self) -> u64 {
@@ -72,11 +72,11 @@ macro_rules! impl_usage_counters {
             fn priced_usd(&self) -> f64 {
                 self.priced_usd
             }
-            fn priced_requests(&self) -> u64 {
+            fn priced_turns(&self) -> u64 {
                 let $s = self;
-                $priced_req
+                $priced_turns
             }
-            fn unpriced_requests(&self) -> u64 {
+            fn unpriced_turns(&self) -> u64 {
                 self.unpriced_requests
             }
         }
@@ -98,14 +98,14 @@ impl StatsMetric {
             Self::Total => MetricValue::Count(rec.total_tokens()),
             Self::Cost => MetricValue::Usd {
                 usd: rec.priced_usd(),
-                priced_requests: rec.priced_requests(),
-                unpriced_requests: rec.unpriced_requests(),
+                priced_turns: rec.priced_turns(),
+                unpriced_turns: rec.unpriced_turns(),
             },
             Self::InputOutput => {
                 MetricValue::Count(rec.input_tokens().saturating_add(rec.output_tokens()))
             }
             Self::Output => MetricValue::Count(rec.output_tokens()),
-            Self::Turns => MetricValue::Count(rec.requests()),
+            Self::Turns => MetricValue::Count(rec.turns()),
         }
     }
 
@@ -116,21 +116,21 @@ impl StatsMetric {
                 Self::Cost,
                 MetricValue::Usd {
                     usd,
-                    priced_requests,
-                    unpriced_requests,
+                    priced_turns,
+                    unpriced_turns,
                 },
             ) => {
-                if priced_requests == 0 {
+                if priced_turns == 0 {
                     "-".to_string()
                 } else if compact {
                     let base = format_usd_short(usd);
-                    if unpriced_requests > 0 {
+                    if unpriced_turns > 0 {
                         format!("{base}+")
                     } else {
                         base
                     }
                 } else {
-                    format_usd_full(usd, priced_requests, unpriced_requests)
+                    format_usd_full(usd, priced_turns, unpriced_turns)
                 }
             }
             (Self::Turns, MetricValue::Count(n)) => format_grouped_u64(n),
@@ -149,12 +149,10 @@ impl StatsMetric {
             (
                 Self::Cost,
                 MetricValue::Usd {
-                    usd,
-                    priced_requests,
-                    ..
+                    usd, priced_turns, ..
                 },
             ) => {
-                if priced_requests == 0 {
+                if priced_turns == 0 {
                     "-".to_string()
                 } else {
                     format_usd_short(usd / denom)
@@ -180,8 +178,8 @@ pub enum MetricValue {
     Count(u64),
     Usd {
         usd: f64,
-        priced_requests: u64,
-        unpriced_requests: u64,
+        priced_turns: u64,
+        unpriced_turns: u64,
     },
 }
 
@@ -190,10 +188,8 @@ impl MetricValue {
         match self {
             Self::Count(n) => n as f64,
             Self::Usd {
-                usd,
-                priced_requests,
-                ..
-            } if priced_requests > 0 && usd.is_finite() && usd > 0.0 => usd,
+                usd, priced_turns, ..
+            } if priced_turns > 0 && usd.is_finite() && usd > 0.0 => usd,
             Self::Usd { .. } => 0.0,
         }
     }
@@ -231,13 +227,13 @@ pub(super) fn heatmap_level_f64(value: f64, peak: f64) -> usize {
 }
 
 /// Formats USD with `~` prefix and optional `(+N)` unpriced-turn annotation.
-pub(super) fn format_usd_full(usd: f64, priced_requests: u64, unpriced_requests: u64) -> String {
-    if priced_requests == 0 {
+pub(super) fn format_usd_full(usd: f64, priced_turns: u64, unpriced_turns: u64) -> String {
+    if priced_turns == 0 {
         return "-".to_string();
     }
     let base = format_usd_short(usd);
-    if unpriced_requests > 0 {
-        format!("{base} (+{unpriced_requests})")
+    if unpriced_turns > 0 {
+        format!("{base} (+{unpriced_turns})")
     } else {
         base
     }

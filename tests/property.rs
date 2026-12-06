@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
-use agy_statusline::agy::db::SessionMetadata;
+use agy_statusline::agy::db::ConversationMetrics;
 use agy_statusline::agy::protobuf::{
     extract_gen_metadata_record, extract_step_metadata_record, MAX_TIMESTAMP_SECS, MAX_TTFT_SECS,
     MAX_TURN_SPEED_TPS, MIN_TIMESTAMP_SECS,
@@ -15,7 +15,7 @@ use agy_statusline::agy::protobuf::{
 use agy_statusline::config::layout::{GlyphMode, LayoutConfig, ThemeStyle, VisualStyle, WidgetId};
 use agy_statusline::statusline::render::{build_progress_bar, write_statusline};
 use agy_statusline::statusline::{
-    ContextWindow, CostInfo, JsonUsage, ModelInfo, QuotaBucket, StatuslinePayload, WorkspaceInfo,
+    ContextWindow, CostInfo, CurrentUsage, ModelInfo, QuotaBucket, StatuslinePayload, WorkspaceInfo,
 };
 use agy_statusline::sys::git::GitInfo;
 
@@ -57,7 +57,7 @@ proptest! {
         prop_assert_eq!(rec.input_tokens, input_tok);
         prop_assert_eq!(rec.cache_read_tokens, cache_read_tok);
         prop_assert_eq!(rec.output_tokens, expected_output);
-        prop_assert_eq!(rec.thinking_output_tokens, expected_thinking);
+        prop_assert_eq!(rec.thinking_tokens, expected_thinking);
         prop_assert_eq!(rec.response_model.as_deref(), Some("model-prop"));
         prop_assert_eq!(rec.model_display_name.as_deref(), Some("Model Prop"));
 
@@ -163,7 +163,7 @@ proptest! {
             }),
             context_window: Some(ContextWindow {
                 used_percentage: Some(42.5),
-                current_usage: Some(JsonUsage {
+                current_usage: Some(CurrentUsage {
                     input_tokens: Some(50_000),
                     output_tokens: Some(100),
                     cache_read_input_tokens: Some(150_000),
@@ -180,7 +180,7 @@ proptest! {
             terminal_width: Some(term_width),
             ..Default::default()
         };
-        let meta = SessionMetadata {
+        let meta = ConversationMetrics {
             speed: Some(85.0),
             last_turn_speed: Some(90.0),
             e2e_speed: Some(60.0),

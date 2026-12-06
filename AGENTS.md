@@ -11,7 +11,7 @@ Safe Rust statusline and local usage analytics CLI/TUI for Antigravity CLI (`agy
 | `src/statusline/` | Stdin JSON pipeline (`statusline.rs`), payload cache/context metrics (`metrics.rs`), palettes/glyphs (`theme.rs`), responsive renderer (`render/`) |
 | `src/stats/` | Data models & `ScanDiagnostics` (`model.rs`), metric projections (`metric.rs`), `models.dev` pricing (`pricing.rs`), parallel SQLite scanner & caches (`scan/`), in-memory query engine (`query.rs`), static renderer (`render.rs`), unified TUI (`tui/`) |
 | `src/cli/` | Subcommands: `apply`, 3-pane `config` TUI (`config/`), and `doctor` |
-| `src/sys/` | Atomic/symlink-safe bounded FS (`fs.rs`), pure-Rust `.git` probe (`git.rs`), clipboard (`clipboard.rs`), formatting (`fmt.rs`), bounded subprocesses (`process.rs`), RAII terminal guard (`terminal.rs`), civil time (`time.rs`) |
+| `src/sys/` | Atomic/symlink-safe bounded FS (`fs.rs`), XDG/home paths (`paths.rs`), pure-Rust `.git` probe (`git.rs`), clipboard (`clipboard.rs`), formatting (`fmt.rs`), bounded subprocesses (`process.rs`), RAII terminal guard (`terminal.rs`), civil time (`time.rs`) |
 
 ## Verification & Local Autonomy
 

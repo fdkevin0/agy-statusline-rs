@@ -80,7 +80,7 @@ pub(crate) fn classify_quota_severity(
 
 /// Resolved rate-limit view for `quota_5h` or `quota_weekly` widgets.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct QuotaView {
+pub(crate) struct QuotaWindowView {
     /// Dynamic bucket label (e.g. `"5h"`, `"3p 5h"`, `"7d"`, `"3p 7d"`, `"24h"`).
     pub(crate) label: String,
     /// Typed remaining capacity (percentage with pacing/burn or discrete credit units).
@@ -89,7 +89,7 @@ pub(crate) struct QuotaView {
     pub(crate) reset_compact: Option<String>,
 }
 
-impl QuotaView {
+impl QuotaWindowView {
     /// Returns `true` when this windowed quota bucket still has remaining capacity.
     pub(crate) fn has_remaining_capacity(&self) -> bool {
         match self.capacity {
@@ -156,8 +156,8 @@ pub(crate) enum QuotaPoolKind {
 pub(crate) struct QuotaPoolSummary {
     pub(crate) kind: QuotaPoolKind,
     pub(crate) name: String,
-    pub(crate) short_window: Option<QuotaView>,
-    pub(crate) long_window: Option<QuotaView>,
+    pub(crate) short_window: Option<QuotaWindowView>,
+    pub(crate) long_window: Option<QuotaWindowView>,
 }
 
 /// Complete grouped overview of all active quota pools and credit balances.
@@ -348,7 +348,7 @@ fn build_quota_view(
     bucket_history: Option<&BucketHistory>,
     snapshot_ts: u64,
     now_unix_secs: u64,
-) -> Option<QuotaView> {
+) -> Option<QuotaWindowView> {
     let canon = canonicalize_bucket(bucket, snapshot_ts, now_unix_secs)?;
     let (capacity, remaining_secs) = match canon.capacity {
         CanonicalBucketCapacity::Fraction(frac) => {
@@ -381,7 +381,7 @@ fn build_quota_view(
             (QuotaCapacity::Credits(amt), canon.remaining_reset_secs)
         }
     };
-    Some(QuotaView {
+    Some(QuotaWindowView {
         label: synthesize_label(desc),
         capacity,
         reset_compact: remaining_secs.map(format_duration_compact),
@@ -513,10 +513,10 @@ fn score_bucket(
 
 struct Candidate {
     score: AffinityScore,
-    view: QuotaView,
+    view: QuotaWindowView,
 }
 
-fn is_tighter_view(cand_view: &QuotaView, cur_view: &QuotaView) -> bool {
+fn is_tighter_view(cand_view: &QuotaWindowView, cur_view: &QuotaWindowView) -> bool {
     match (cand_view.capacity, cur_view.capacity) {
         (
             QuotaCapacity::Percent {
@@ -663,7 +663,7 @@ fn classify_pool_kind(desc: &BucketDescriptor) -> (QuotaPoolKind, String) {
     (QuotaPoolKind::Other, "Other".to_string())
 }
 
-fn update_tightest_view(slot: &mut Option<QuotaView>, view: QuotaView) {
+fn update_tightest_view(slot: &mut Option<QuotaWindowView>, view: QuotaWindowView) {
     let replace = match slot {
         None => true,
         Some(cur) => is_tighter_view(&view, cur),
@@ -673,7 +673,8 @@ fn update_tightest_view(slot: &mut Option<QuotaView>, view: QuotaView) {
     }
 }
 
-type PoolBucketsMap = BTreeMap<(QuotaPoolKind, String), (Option<QuotaView>, Option<QuotaView>)>;
+type PoolBucketsMap =
+    BTreeMap<(QuotaPoolKind, String), (Option<QuotaWindowView>, Option<QuotaWindowView>)>;
 
 /// Summarizes a [`QuotaSnapshot`] using its authoritative `updated_at` timestamp for
 /// relative countdown aging and its sample ring buffers for burn-rate projections.
@@ -742,7 +743,7 @@ pub(crate) fn resolve_quota_views_for_model(
     history: Option<&BTreeMap<String, BucketHistory>>,
     snapshot_ts: u64,
     now_unix_secs: u64,
-) -> (Option<QuotaView>, Option<QuotaView>) {
+) -> (Option<QuotaWindowView>, Option<QuotaWindowView>) {
     let model_tokens = collect_model_tokens(model_quota_id, model_display_name);
     let all_descriptors: Vec<(&String, BucketDescriptor, &QuotaBucket)> = quota
         .iter()
@@ -875,7 +876,7 @@ mod tests {
 
     #[test]
     fn quota_severity_and_primary_ai_credits_identity_are_canonical() {
-        let ok_view = QuotaView {
+        let ok_view = QuotaWindowView {
             label: "5h".to_string(),
             capacity: QuotaCapacity::Percent {
                 remaining_pct: 60.0,
@@ -885,7 +886,7 @@ mod tests {
             },
             reset_compact: Some("3h".to_string()),
         };
-        let warn_low = QuotaView {
+        let warn_low = QuotaWindowView {
             label: "5h".to_string(),
             capacity: QuotaCapacity::Percent {
                 remaining_pct: 25.0,
@@ -895,7 +896,7 @@ mod tests {
             },
             reset_compact: Some("3h".to_string()),
         };
-        let exhausting = QuotaView {
+        let exhausting = QuotaWindowView {
             label: "5h".to_string(),
             capacity: QuotaCapacity::Percent {
                 remaining_pct: 55.0,
@@ -905,7 +906,7 @@ mod tests {
             },
             reset_compact: Some("4h".to_string()),
         };
-        let crit_pct = QuotaView {
+        let crit_pct = QuotaWindowView {
             label: "5h".to_string(),
             capacity: QuotaCapacity::Percent {
                 remaining_pct: 10.0,
@@ -915,12 +916,12 @@ mod tests {
             },
             reset_compact: Some("1h".to_string()),
         };
-        let cred_low = QuotaView {
+        let cred_low = QuotaWindowView {
             label: "1h".to_string(),
             capacity: QuotaCapacity::Credits(20),
             reset_compact: None,
         };
-        let cred_crit = QuotaView {
+        let cred_crit = QuotaWindowView {
             label: "1h".to_string(),
             capacity: QuotaCapacity::Credits(0),
             reset_compact: None,

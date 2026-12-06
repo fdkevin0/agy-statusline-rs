@@ -191,7 +191,7 @@ fn is_diff_cache_filename(name: &str) -> bool {
 /// Opportunistically removes stale or excess `diff_*.txt` cache files and aged `.tmp*`
 /// orphans (left by `SIGKILL`-interrupted `NamedTempFile` writes) on cold/hourly misses
 /// without scanning the directory on hot cache hits or normal 3s TTL refreshes.
-fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_secs: u64) {
+fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_unix_secs: u64) {
     let candidates = collect_regular_files_with_mtime(cache_dir, MAX_DIFF_PRUNE_SCAN, |name| {
         name != current_file && (name.starts_with(".tmp") || is_diff_cache_filename(name))
     });
@@ -206,7 +206,7 @@ fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_secs: u64) 
         } else {
             DIFF_CACHE_STALE_SECS
         };
-        if mtime_secs >= 0 && now_secs.saturating_sub(mtime_secs as u64) >= stale_threshold {
+        if mtime_secs >= 0 && now_unix_secs.saturating_sub(mtime_secs as u64) >= stale_threshold {
             let _ = fs::remove_file(&path);
         } else if !is_tmp_orphan {
             active.push(((mtime_secs, mtime_nanos), path));
@@ -220,7 +220,7 @@ fn probe_diff_cached<F>(
     dir: &Path,
     gitdir: &Path,
     cache_dir: &Path,
-    now_secs: u64,
+    now_unix_secs: u64,
     ttl_secs: u64,
     runner: F,
 ) -> (u64, u64)
@@ -242,7 +242,7 @@ where
                 parts.next(),
             ) {
                 previous_ts = Some(t);
-                if m == idx_mtime && now_secs.saturating_sub(t) < ttl_secs {
+                if m == idx_mtime && now_unix_secs.saturating_sub(t) < ttl_secs {
                     if first_val == "timeout" {
                         return (0, 0);
                     }
@@ -257,19 +257,19 @@ where
         }
     }
 
-    let should_prune =
-        previous_ts.is_none_or(|t| now_secs.saturating_sub(t) >= DIFF_CACHE_PRUNE_INTERVAL_SECS);
+    let should_prune = previous_ts
+        .is_none_or(|t| now_unix_secs.saturating_sub(t) >= DIFF_CACHE_PRUNE_INTERVAL_SECS);
     let (payload, result) = match runner() {
         Some((added, deleted)) => (
-            format!("{idx_mtime} {now_secs} {added} {deleted}\n"),
+            format!("{idx_mtime} {now_unix_secs} {added} {deleted}\n"),
             (added, deleted),
         ),
-        None => (format!("{idx_mtime} {now_secs} timeout\n"), (0, 0)),
+        None => (format!("{idx_mtime} {now_unix_secs} timeout\n"), (0, 0)),
     };
     if is_safe_cache_target(&cache_path) {
         let _ = atomic_write_cache(&cache_path, payload.as_bytes());
         if should_prune {
-            prune_stale_diff_caches(cache_dir, &file_name, now_secs);
+            prune_stale_diff_caches(cache_dir, &file_name, now_unix_secs);
         }
     }
     result
@@ -461,7 +461,7 @@ mod tests {
         fs::create_dir_all(&cache_dir).unwrap();
         fs::write(gitdir.join("index"), b"v1").unwrap();
 
-        let now_secs = 200_000u64;
+        let now_unix_secs = 200_000u64;
         let stale_diff = cache_dir.join("diff_0000000000000001.txt");
         let fresh_diff = cache_dir.join("diff_0000000000000002.txt");
         let stale_tmp = cache_dir.join(".tmpOrphanOld");
@@ -483,19 +483,19 @@ mod tests {
             .write(true)
             .open(&fresh_diff)
             .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(now_secs - 60))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now_unix_secs - 60))
             .unwrap();
         fs::File::options()
             .write(true)
             .open(&stale_tmp)
             .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(now_secs - SECS_PER_HOUR - 10))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now_unix_secs - SECS_PER_HOUR - 10))
             .unwrap();
         fs::File::options()
             .write(true)
             .open(&fresh_tmp)
             .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(now_secs - 60))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now_unix_secs - 60))
             .unwrap();
         fs::File::options()
             .write(true)
@@ -504,7 +504,7 @@ mod tests {
             .set_modified(UNIX_EPOCH + Duration::from_secs(100))
             .unwrap();
 
-        let got = probe_diff_cached(root, &gitdir, &cache_dir, now_secs, 3, || Some((3, 1)));
+        let got = probe_diff_cached(root, &gitdir, &cache_dir, now_unix_secs, 3, || Some((3, 1)));
         assert_eq!(got, (3, 1));
         assert!(!stale_diff.exists());
         assert!(fresh_diff.exists());

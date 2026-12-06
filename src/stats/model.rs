@@ -626,9 +626,9 @@ pub struct ConversationListItem {
 }
 
 impl ConversationListItem {
-    /// Returns `true` for pre-allocated idle draft sessions that have no turns, steps,
+    /// Returns `true` for pre-allocated idle draft conversations that have no turns, steps,
     /// title/preview, subagents, active/killed status, or diagnostics.
-    pub fn is_empty_session(&self) -> bool {
+    pub fn is_empty_conversation(&self) -> bool {
         self.turns == 0
             && self.step_count.unwrap_or(0) == 0
             && self.subagent_count == 0

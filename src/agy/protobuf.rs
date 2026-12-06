@@ -15,11 +15,11 @@
 //!       - `output_tokens`: field `3`
 //!       - `cache_write_tokens`: field `4`
 //!       - `cache_read_tokens`: field `5`
-//!       - `id_7`: field `7` (`string`)
-//!       - `thinking_output_tokens`: field `9`
+//!       - `request_id`: field `7` (`string`)
+//!       - `thinking_tokens`: field `9`
 //!       - `response_output_tokens`: field `10`
-//!       - `id_11`: field `11` (`string`)
-//!       - `id_12`: field `12` (`string`)
+//!       - `response_id`: field `11` (`string`)
+//!       - `message_id`: field `12` (`string`)
 //!     - `model_cost`: field `5` (`float` USD)
 //!     - `chat_start_metadata` (`ChatStartMetadata`): field `9`
 //!       - `created_at` (`google.protobuf.Timestamp`): field `4` (`seconds=1`)
@@ -128,15 +128,15 @@ struct ModelUsage {
     #[prost(uint64, tag = "5")]
     cache_read_tokens: u64,
     #[prost(string, optional, tag = "7")]
-    id_7: Option<String>,
+    request_id: Option<String>,
     #[prost(uint64, tag = "9")]
-    thinking_output_tokens: u64,
+    thinking_tokens: u64,
     #[prost(uint64, tag = "10")]
     response_output_tokens: u64,
     #[prost(string, optional, tag = "11")]
-    id_11: Option<String>,
+    response_id: Option<String>,
     #[prost(string, optional, tag = "12")]
-    id_12: Option<String>,
+    message_id: Option<String>,
 }
 
 impl ModelUsage {
@@ -144,26 +144,26 @@ impl ModelUsage {
     /// split thinking (`f9`) and response (`f10`) output tokens or omit `f3`.
     fn resolved_tokens(&self) -> (u64, u64) {
         let output_tokens = self.output_tokens.max(
-            self.thinking_output_tokens
+            self.thinking_tokens
                 .saturating_add(self.response_output_tokens),
         );
-        let thinking_output_tokens = output_tokens.min(self.thinking_output_tokens);
-        (output_tokens, thinking_output_tokens)
+        let thinking_tokens = output_tokens.min(self.thinking_tokens);
+        (output_tokens, thinking_tokens)
     }
 
     fn into_attempt_record(self) -> UsageAttemptRecord {
-        let (output_tokens, thinking_output_tokens) = self.resolved_tokens();
+        let (output_tokens, thinking_tokens) = self.resolved_tokens();
         UsageAttemptRecord {
             model_enum: self.model_enum,
             input_tokens: self.input_tokens,
             output_tokens,
             cache_write_tokens: self.cache_write_tokens,
             cache_read_tokens: self.cache_read_tokens,
-            thinking_output_tokens,
+            thinking_tokens,
             identity: UsageIdentity {
-                id_11: trim_non_empty(self.id_11),
-                id_12: trim_non_empty(self.id_12),
-                id_7: trim_non_empty(self.id_7),
+                response_id: trim_non_empty(self.response_id),
+                message_id: trim_non_empty(self.message_id),
+                request_id: trim_non_empty(self.request_id),
             },
         }
     }
@@ -277,17 +277,17 @@ struct TrajectoryMetadataBlob {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageIdentity {
     /// Primary response identifier (`ModelUsageStats` field `11`).
-    pub id_11: Option<String>,
+    pub response_id: Option<String>,
     /// Secondary response/message identifier (`ModelUsageStats` field `12`).
-    pub id_12: Option<String>,
+    pub message_id: Option<String>,
     /// Fallback request/call identifier (`ModelUsageStats` field `7`).
-    pub id_7: Option<String>,
+    pub request_id: Option<String>,
 }
 
 impl UsageIdentity {
     /// Returns `true` when all identity keys are absent.
     pub fn is_empty(&self) -> bool {
-        self.id_11.is_none() && self.id_12.is_none() && self.id_7.is_none()
+        self.response_id.is_none() && self.message_id.is_none() && self.request_id.is_none()
     }
 }
 
@@ -305,7 +305,7 @@ pub struct UsageAttemptRecord {
     /// Prompt cache read tokens (field `5`).
     pub cache_read_tokens: u64,
     /// Resolved thinking output tokens (`min(output_tokens, f9)`).
-    pub thinking_output_tokens: u64,
+    pub thinking_tokens: u64,
     /// Non-empty trimmed deduplication identity keys (`f11`, `f12`, `f7`).
     pub identity: UsageIdentity,
 }
@@ -605,7 +605,7 @@ pub struct GenMetadataRecord {
     /// Prompt cache read tokens (`chat(1).usage(4).cache_read_tokens(5)`).
     pub cache_read_tokens: u64,
     /// Resolved thinking output tokens (`min(output_tokens, f9)`).
-    pub thinking_output_tokens: u64,
+    pub thinking_tokens: u64,
     /// Native server-recorded turn cost in USD (`chat(1).model_cost(5)`), if `> 0` and finite.
     pub model_cost_usd: Option<f64>,
     /// Optional chat start timestamp seconds (`chat(1).chat_start_metadata(9).created_at(4).seconds(1)`).
@@ -701,10 +701,10 @@ pub(crate) fn extract_gen_metadata_summary(data: &[u8]) -> Option<GenMetadataSum
         chat.streaming_duration.and_then(|d| d.to_secs()),
     ) {
         (Some(usage), Some(decode_secs)) => {
-            let (output_tokens, thinking_output_tokens) = usage.resolved_tokens();
+            let (output_tokens, thinking_tokens) = usage.resolved_tokens();
             is_sane_decode_speed(output_tokens, decode_secs).then(|| TurnMetrics {
                 output_tokens,
-                thinking_tokens: (thinking_output_tokens > 0).then_some(thinking_output_tokens),
+                thinking_tokens: (thinking_tokens > 0).then_some(thinking_tokens),
                 decode_secs,
                 ttft_secs: chat
                     .time_to_first_token
@@ -819,7 +819,7 @@ pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
         output_tokens: usage.output_tokens,
         cache_write_tokens: usage.cache_write_tokens,
         cache_read_tokens: usage.cache_read_tokens,
-        thinking_output_tokens: usage.thinking_output_tokens,
+        thinking_tokens: usage.thinking_tokens,
         model_cost_usd,
         chat_start_created_at_secs,
         ttft_secs,
@@ -889,9 +889,9 @@ pub(crate) struct UsageSpec<'a> {
     pub(crate) cache_read_tok: u64,
     pub(crate) thinking_tok: u64,
     pub(crate) resp_out_tok: u64,
-    pub(crate) id_11: Option<&'a str>,
-    pub(crate) id_12: Option<&'a str>,
-    pub(crate) id_7: Option<&'a str>,
+    pub(crate) response_id: Option<&'a str>,
+    pub(crate) message_id: Option<&'a str>,
+    pub(crate) request_id: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -903,11 +903,11 @@ impl UsageSpec<'_> {
             output_tokens: self.output_tok,
             cache_write_tokens: self.cache_write_tok,
             cache_read_tokens: self.cache_read_tok,
-            id_7: self.id_7.map(str::to_string),
-            thinking_output_tokens: self.thinking_tok,
+            request_id: self.request_id.map(str::to_string),
+            thinking_tokens: self.thinking_tok,
             response_output_tokens: self.resp_out_tok,
-            id_11: self.id_11.map(str::to_string),
-            id_12: self.id_12.map(str::to_string),
+            response_id: self.response_id.map(str::to_string),
+            message_id: self.message_id.map(str::to_string),
         }
     }
 }
@@ -955,9 +955,9 @@ pub(crate) struct GenBlobSpec<'a> {
     pub(crate) cache_read_tok: u64,
     pub(crate) thinking_tok: u64,
     pub(crate) resp_out_tok: u64,
-    pub(crate) id_11: Option<&'a str>,
-    pub(crate) id_12: Option<&'a str>,
-    pub(crate) id_7: Option<&'a str>,
+    pub(crate) response_id: Option<&'a str>,
+    pub(crate) message_id: Option<&'a str>,
+    pub(crate) request_id: Option<&'a str>,
     pub(crate) retries: Vec<UsageSpec<'a>>,
     pub(crate) retry_records: Vec<RetrySpec<'a>>,
     pub(crate) created_at_secs: Option<i64>,
@@ -1003,11 +1003,11 @@ pub(crate) fn encode_gen_blob(spec: GenBlobSpec<'_>) -> Vec<u8> {
                 output_tokens: spec.output_tok,
                 cache_write_tokens: spec.cache_write_tok,
                 cache_read_tokens: spec.cache_read_tok,
-                id_7: spec.id_7.map(str::to_string),
-                thinking_output_tokens: spec.thinking_tok,
+                request_id: spec.request_id.map(str::to_string),
+                thinking_tokens: spec.thinking_tok,
                 response_output_tokens: spec.resp_out_tok,
-                id_11: spec.id_11.map(str::to_string),
-                id_12: spec.id_12.map(str::to_string),
+                response_id: spec.response_id.map(str::to_string),
+                message_id: spec.message_id.map(str::to_string),
             }),
             model_cost: spec.model_cost,
             chat_start_metadata: Some(ChatStartMetadata {
@@ -1220,7 +1220,7 @@ mod tests {
 
         let rec = extract_gen_metadata_record(&split_only).unwrap();
         assert_eq!(rec.output_tokens, 100);
-        assert_eq!(rec.thinking_output_tokens, 40);
+        assert_eq!(rec.thinking_tokens, 40);
         assert_eq!(rec.decode_speed_tps(), Some(50.0));
 
         let larger_f3 = encode_gen_blob(GenBlobSpec {
@@ -1232,7 +1232,7 @@ mod tests {
         });
         let rec_larger = extract_gen_metadata_record(&larger_f3).unwrap();
         assert_eq!(rec_larger.output_tokens, 150);
-        assert_eq!(rec_larger.thinking_output_tokens, 40);
+        assert_eq!(rec_larger.thinking_tokens, 40);
     }
 
     #[test]
@@ -1334,7 +1334,7 @@ mod tests {
         assert_eq!(rec.output_tokens, 600);
         assert_eq!(rec.cache_write_tokens, 250);
         assert_eq!(rec.cache_read_tokens, 48_000);
-        assert_eq!(rec.thinking_output_tokens, 400);
+        assert_eq!(rec.thinking_tokens, 400);
         assert!((rec.model_cost_usd.unwrap() - 0.0425).abs() < 1e-6);
         assert!((rec.ttft_secs.unwrap() - 0.5).abs() < 1e-6);
         assert!((rec.decode_secs.unwrap() - 2.0).abs() < 1e-6);
@@ -1365,17 +1365,17 @@ mod tests {
             disp_name: Some("Gemini 4 Hydrogen (Orchestrator)"),
             input_tok: 5_000,
             output_tok: 200,
-            id_11: Some("  resp-main-11  "),
-            id_12: Some("   "),
-            id_7: Some("call-main-7"),
+            response_id: Some("  resp-main-11  "),
+            message_id: Some("   "),
+            request_id: Some("call-main-7"),
             retries: vec![UsageSpec {
                 model_enum: 1418,
                 input_tok: 2_000,
                 output_tok: 0,
                 thinking_tok: 30,
                 resp_out_tok: 50,
-                id_11: Some("resp-retry-11"),
-                id_12: Some("msg-retry-12"),
+                response_id: Some("resp-retry-11"),
+                message_id: Some("msg-retry-12"),
                 ..Default::default()
             }],
             dur_secs: 2,
@@ -1384,21 +1384,21 @@ mod tests {
 
         let rec = extract_gen_metadata_record(&blob).unwrap();
         assert_eq!(rec.model_enum, 1669);
-        assert_eq!(rec.identity.id_11.as_deref(), Some("resp-main-11"));
-        assert_eq!(rec.identity.id_12, None);
-        assert_eq!(rec.identity.id_7.as_deref(), Some("call-main-7"));
+        assert_eq!(rec.identity.response_id.as_deref(), Some("resp-main-11"));
+        assert_eq!(rec.identity.message_id, None);
+        assert_eq!(rec.identity.request_id.as_deref(), Some("call-main-7"));
         assert!(!rec.identity.is_empty());
         assert_eq!(rec.retry_usages.len(), 1);
         assert_eq!(rec.retry_usages[0].model_enum, 1418);
         assert_eq!(rec.retry_usages[0].input_tokens, 2_000);
         assert_eq!(rec.retry_usages[0].output_tokens, 80);
-        assert_eq!(rec.retry_usages[0].thinking_output_tokens, 30);
+        assert_eq!(rec.retry_usages[0].thinking_tokens, 30);
         assert_eq!(
-            rec.retry_usages[0].identity.id_11.as_deref(),
+            rec.retry_usages[0].identity.response_id.as_deref(),
             Some("resp-retry-11")
         );
         assert_eq!(
-            rec.retry_usages[0].identity.id_12.as_deref(),
+            rec.retry_usages[0].identity.message_id.as_deref(),
             Some("msg-retry-12")
         );
     }
@@ -1415,8 +1415,8 @@ mod tests {
                 output_tok: 0,
                 thinking_tok: 25,
                 resp_out_tok: 75,
-                id_11: Some("step-id-11"),
-                id_7: Some("step-id-7"),
+                response_id: Some("step-id-11"),
+                request_id: Some("step-id-7"),
                 ..Default::default()
             }),
             model_info_enum: 1669,
@@ -1426,7 +1426,7 @@ mod tests {
                 model_enum: 1418,
                 input_tok: 1_500,
                 output_tok: 40,
-                id_12: Some("step-retry-12"),
+                message_id: Some("step-retry-12"),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1448,14 +1448,14 @@ mod tests {
         assert_eq!(usage.input_tokens, 8_000);
         assert_eq!(usage.cache_read_tokens, 12_000);
         assert_eq!(usage.output_tokens, 100);
-        assert_eq!(usage.thinking_output_tokens, 25);
-        assert_eq!(usage.identity.id_11.as_deref(), Some("step-id-11"));
-        assert_eq!(usage.identity.id_7.as_deref(), Some("step-id-7"));
+        assert_eq!(usage.thinking_tokens, 25);
+        assert_eq!(usage.identity.response_id.as_deref(), Some("step-id-11"));
+        assert_eq!(usage.identity.request_id.as_deref(), Some("step-id-7"));
         assert_eq!(step.retry_usages.len(), 1);
         assert_eq!(step.retry_usages[0].model_enum, 1418);
         assert_eq!(step.retry_usages[0].output_tokens, 40);
         assert_eq!(
-            step.retry_usages[0].identity.id_12.as_deref(),
+            step.retry_usages[0].identity.message_id.as_deref(),
             Some("step-retry-12")
         );
 

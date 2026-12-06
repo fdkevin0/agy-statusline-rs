@@ -1284,7 +1284,7 @@ impl DetailScreen {
                 label
             };
             let (val_str, val_dim) = if show_cost {
-                if counters.priced_requests() > 0 {
+                if counters.priced_turns() > 0 {
                     (format_usd_short(counters.priced_usd()), false)
                 } else {
                     ("-".to_string(), true)
@@ -1307,7 +1307,7 @@ impl DetailScreen {
                 } else {
                     base_style
                 }),
-                right_cell(format!("{}t", counters.requests()), pal.dim()),
+                right_cell(format!("{}t", counters.turns()), pal.dim()),
                 right_cell(val_str, val_style),
             ];
             if show_hit {

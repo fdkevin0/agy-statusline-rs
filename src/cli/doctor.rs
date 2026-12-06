@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::agy::db::list_safe_session_dbs_in_dir;
+use crate::agy::db::list_safe_conversation_dbs_in_dir;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
-use crate::agy::paths::{resolve_agy_daemon_dirs, resolve_agy_roots};
+use crate::agy::paths;
 use crate::agy::quota::view::{
     classify_credit_severity, format_quota_pct, summarize_quota_snapshot, CreditSeverity,
-    QuotaCapacity, QuotaView,
+    QuotaCapacity, QuotaWindowView,
 };
 use crate::agy::quota::{
     inspect_quota_snapshot_file, is_primary_ai_credits_key, SnapshotFileState,
@@ -175,12 +175,12 @@ fn inspect_conversations_dir(conv_dir: &Path) -> String {
     if !ft.is_dir() {
         return "not a directory".to_string();
     }
-    let db_count = match list_safe_session_dbs_in_dir(conv_dir) {
+    let db_count = match list_safe_conversation_dbs_in_dir(conv_dir) {
         Ok(dbs) => dbs.len(),
         Err(e) => return format!("unreadable: {e}"),
     };
     let noun = if db_count == 1 { "file" } else { "files" };
-    format!("found, {db_count} session .db {noun}")
+    format!("found, {db_count} conversation .db {noun}")
 }
 
 fn probe_tool_presence(tool: &str, path_env: Option<&OsStr>) -> &'static str {
@@ -191,7 +191,7 @@ fn probe_tool_presence(tool: &str, path_env: Option<&OsStr>) -> &'static str {
     }
 }
 
-fn format_quota_window_brief(view: &QuotaView) -> String {
+fn format_quota_window_brief(view: &QuotaWindowView) -> String {
     let metric = match view.capacity {
         QuotaCapacity::Credits(amt) => amt.to_string(),
         QuotaCapacity::Percent { remaining_pct, .. } => format_quota_pct(remaining_pct),
@@ -322,7 +322,7 @@ fn collect_doctor_roots(settings_path: &Path) -> Vec<(&'static str, PathBuf)> {
         }
     }
 
-    for (source, root) in resolve_agy_roots() {
+    for (source, root) in paths::roots() {
         if seen.insert(canonical_or_self(&root)) {
             roots.push((source, root));
         }
@@ -357,9 +357,9 @@ fn run_doctor_with<W: Write>(
     writeln!(
         out,
         "Active:   style={} · theme={} · glyphs={} · stack={}",
-        cfg.style.name(),
-        cfg.theme.name(),
-        cfg.glyph_mode.name(),
+        cfg.style.label(),
+        cfg.theme.label(),
+        cfg.glyph_mode.label(),
         cfg.stack_with_default
     )?;
     writeln!(
@@ -413,12 +413,19 @@ fn run_doctor_with<W: Write>(
     }
 
     if env.roots.is_empty() {
-        writeln!(out, "Sessions: unavailable [AGY data roots unresolved]")?;
+        writeln!(
+            out,
+            "Conversations: unavailable [AGY data roots unresolved]"
+        )?;
     } else {
         for (source, root) in &env.roots {
             let conv_dir = root.join("conversations");
             let state = inspect_conversations_dir(&conv_dir);
-            writeln!(out, "Sessions ({source}): {} [{state}]", conv_dir.display())?;
+            writeln!(
+                out,
+                "Conversations ({source}): {} [{state}]",
+                conv_dir.display()
+            )?;
         }
     }
 
@@ -453,7 +460,7 @@ fn run_doctor_with<W: Write>(
 /// Inspects XDG config, runtime environment, AGY `settings.json` wiring, local
 /// AGY/cache storage, optional `agy --version`, `git`/`curl`, live Hub RPC / cached
 /// quota status, and prints a live sample preview.
-pub fn run_doctor<W: Write>(
+pub fn run_doctor_command<W: Write>(
     config_path: &Path,
     settings_path: &Path,
     cache_dir: Option<&Path>,
@@ -470,7 +477,7 @@ pub fn run_doctor<W: Write>(
         std::env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let doctor_env = DoctorEnv {
         roots: collect_doctor_roots(settings_path),
-        daemon_dirs: resolve_agy_daemon_dirs(),
+        daemon_dirs: paths::daemon_dirs(),
         cache_dir,
         path_env,
         gemini_api_key_set,
@@ -487,7 +494,7 @@ mod tests {
 
     use super::*;
 
-    use crate::agy::paths::agy_settings_path_for_home;
+    use crate::agy::paths::settings_path_for_home;
     use crate::agy::settings::apply_statusline_config;
     use crate::stats::DEFAULT_PRICING_TTL_SECS;
 
@@ -500,7 +507,7 @@ mod tests {
     fn doctor_reports_config_settings_and_preview() {
         let home = tempfile::tempdir().unwrap();
         let cfg_path = home.path().join("config.json");
-        let settings = agy_settings_path_for_home(home.path());
+        let settings = settings_path_for_home(home.path());
         let cache_dir = home.path().join("cache");
         apply_statusline_config(&settings, Path::new("/nonexistent/agy-statusline"), false)
             .unwrap();
@@ -581,7 +588,7 @@ mod tests {
 
         // Also verify run_doctor_with reports bin_exists=true for command-with-args.
         let cfg_path = home.path().join("config.json");
-        let settings = agy_settings_path_for_home(home.path());
+        let settings = settings_path_for_home(home.path());
         apply_statusline_config(&settings, Path::new(&with_args), false).unwrap();
         let doctor_env = DoctorEnv {
             roots: vec![("cli", settings.parent().unwrap().to_path_buf())],
@@ -649,7 +656,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             inspect_conversations_dir(&real_conv),
-            "found, 1 session .db file"
+            "found, 1 conversation .db file"
         );
 
         let sym_conv = dir.path().join("sym_conv");
@@ -868,15 +875,15 @@ mod tests {
             "missing tools summary: {text}"
         );
         assert!(
-            text.contains("Sessions (cli):"),
+            text.contains("Conversations (cli):"),
             "missing cli sessions line: {text}"
         );
         assert!(
-            text.contains("Sessions (desktop):"),
+            text.contains("Conversations (desktop):"),
             "missing desktop sessions line: {text}"
         );
         assert!(
-            text.contains("found, 1 session .db file"),
+            text.contains("found, 1 conversation .db file"),
             "missing session db count: {text}"
         );
         assert!(

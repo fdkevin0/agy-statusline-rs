@@ -40,9 +40,9 @@ pub struct RetryAnomalySummary {
     pub latest_status_code: Option<u16>,
 }
 
-/// Session generation metadata sniffed from `gen_metadata`.
+/// Conversation generation metrics sniffed from `gen_metadata`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SessionMetadata {
+pub struct ConversationMetrics {
     /// 5-turn token-weighted average decode speed (`sum(output) / sum(decode_secs)`).
     pub speed: Option<f64>,
     /// Median single-turn decode speed across up to 9 valid completed turns.
@@ -57,30 +57,26 @@ pub struct SessionMetadata {
     pub max_context_tokens: Option<u64>,
     /// Server-estimated context tokens used (`estimated_tokens_used`) from `gen_metadata`.
     pub estimated_context_tokens: Option<u64>,
-    /// Thinking output tokens (`thinking_output_tokens`) from the latest completed turn.
+    /// Thinking output tokens from the latest completed turn.
     pub thinking_tokens: Option<u64>,
-    /// Locally estimated session cost in USD (used when AGY payload omits `cost.total_usd`).
-    pub estimated_cost_usd: Option<f64>,
-    /// Locally estimated subagent spend in USD (subset of `estimated_cost_usd`).
-    pub estimated_subagent_cost_usd: Option<f64>,
     /// Recent retry anomaly summary (`429`/`503`/timeout/5xx) sniffed from `gen_metadata`.
     pub retry_anomaly: Option<RetryAnomalySummary>,
 }
 
-/// Trait abstracting session generation metadata lookup for testability.
-pub trait SpeedReader {
-    /// Returns session generation speed, TTFT, and context window metadata.
-    fn session_metadata(&self, conversation_id: &str) -> SessionMetadata;
+/// Trait abstracting conversation generation metrics lookup for testability.
+pub trait ConversationReader {
+    /// Returns conversation generation speed, TTFT, and context window metrics.
+    fn conversation_metrics(&self, conversation_id: &str) -> ConversationMetrics;
 }
 
-/// Production [`SpeedReader`] backed by an AGY CLI directory (`<cli_dir>/conversations/*.db`).
+/// Production [`ConversationReader`] backed by an AGY CLI directory (`<cli_dir>/conversations/*.db`).
 #[derive(Debug, Clone)]
-pub struct SqliteSpeedReader {
+pub struct SqliteConversationReader {
     /// AGY CLI data directory containing `conversations/<uuid>.db`.
     pub cli_dir: PathBuf,
 }
 
-impl SqliteSpeedReader {
+impl SqliteConversationReader {
     /// Constructs a reader targeting an explicit AGY CLI data directory.
     pub fn new(cli_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -89,9 +85,9 @@ impl SqliteSpeedReader {
     }
 }
 
-impl SpeedReader for SqliteSpeedReader {
-    fn session_metadata(&self, conversation_id: &str) -> SessionMetadata {
-        query_session_metadata_in(&self.cli_dir, conversation_id)
+impl ConversationReader for SqliteConversationReader {
+    fn conversation_metrics(&self, conversation_id: &str) -> ConversationMetrics {
+        query_conversation_metadata_in(&self.cli_dir, conversation_id)
     }
 }
 
@@ -131,7 +127,7 @@ struct SidecarInspection {
     wal_mtime_nanos: u32,
     wal_ctime_secs: i64,
     wal_ctime_nanos: u32,
-    wal_size: u64,
+    wal_size_bytes: u64,
 }
 
 /// Inspects `<db_path>-shm` and `<db_path>-wal` without following symlinks, normalizing idle
@@ -142,24 +138,30 @@ fn inspect_wal_shm_sidecars(db_path: &Path) -> Option<SidecarInspection> {
         RegularFilePresence::Missing => true,
         RegularFilePresence::Unsafe => return None,
     };
-    let (wal_absent, wal_mtime_secs, wal_mtime_nanos, wal_ctime_secs, wal_ctime_nanos, wal_size) =
-        match inspect_regular_file(&sidecar_path(db_path, "-wal")) {
-            RegularFilePresence::Present(wal_meta) if wal_meta.len() > 0 => {
-                let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
-                let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
-                (
-                    false,
-                    mtime_secs,
-                    mtime_nanos,
-                    ctime_secs,
-                    ctime_nanos,
-                    wal_meta.len(),
-                )
-            }
-            RegularFilePresence::Present(_) => (false, 0, 0, 0, 0, 0),
-            RegularFilePresence::Missing => (true, 0, 0, 0, 0, 0),
-            RegularFilePresence::Unsafe => return None,
-        };
+    let (
+        wal_absent,
+        wal_mtime_secs,
+        wal_mtime_nanos,
+        wal_ctime_secs,
+        wal_ctime_nanos,
+        wal_size_bytes,
+    ) = match inspect_regular_file(&sidecar_path(db_path, "-wal")) {
+        RegularFilePresence::Present(wal_meta) if wal_meta.len() > 0 => {
+            let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
+            let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
+            (
+                false,
+                mtime_secs,
+                mtime_nanos,
+                ctime_secs,
+                ctime_nanos,
+                wal_meta.len(),
+            )
+        }
+        RegularFilePresence::Present(_) => (false, 0, 0, 0, 0, 0),
+        RegularFilePresence::Missing => (true, 0, 0, 0, 0, 0),
+        RegularFilePresence::Unsafe => return None,
+    };
     Some(SidecarInspection {
         wal_absent,
         shm_absent,
@@ -167,7 +169,7 @@ fn inspect_wal_shm_sidecars(db_path: &Path) -> Option<SidecarInspection> {
         wal_mtime_nanos,
         wal_ctime_secs,
         wal_ctime_nanos,
-        wal_size,
+        wal_size_bytes,
     })
 }
 
@@ -208,18 +210,18 @@ pub(crate) fn is_safe_sqlite_file(db_path: &Path) -> bool {
     safe_sqlite_metadata(db_path).is_some()
 }
 
-/// Validated non-symlink UUID session `.db` entry discovered in a `conversations/` directory.
+/// Validated non-symlink UUID conversation `.db` entry discovered in a `conversations/` directory.
 #[derive(Debug)]
-pub(crate) struct DiscoveredSessionDb {
+pub(crate) struct DiscoveredConversationDb {
     pub(crate) conversation_id: String,
     pub(crate) path: PathBuf,
     pub(crate) metadata: fs::Metadata,
 }
 
-/// Enumerates all safe, non-symlink `<uuid>.db` session databases in `conv_dir` (sorted by name).
-pub(crate) fn list_safe_session_dbs_in_dir(
+/// Enumerates all safe, non-symlink `<uuid>.db` conversation databases in `conv_dir` (sorted by name).
+pub(crate) fn list_safe_conversation_dbs_in_dir(
     conv_dir: &Path,
-) -> io::Result<Vec<DiscoveredSessionDb>> {
+) -> io::Result<Vec<DiscoveredConversationDb>> {
     let mut entries: Vec<_> = fs::read_dir(conv_dir)?.filter_map(Result::ok).collect();
     entries.sort_by_key(fs::DirEntry::file_name);
     let mut dbs = Vec::new();
@@ -236,7 +238,7 @@ pub(crate) fn list_safe_session_dbs_in_dir(
         let Some(metadata) = safe_sqlite_metadata(&path) else {
             continue;
         };
-        dbs.push(DiscoveredSessionDb {
+        dbs.push(DiscoveredConversationDb {
             conversation_id: stem.to_ascii_lowercase(),
             path,
             metadata,
@@ -357,16 +359,16 @@ pub(crate) struct DbFileFingerprint {
     pub(crate) db_mtime_nanos: u32,
     pub(crate) db_ctime_secs: i64,
     pub(crate) db_ctime_nanos: u32,
-    pub(crate) db_size: u64,
+    pub(crate) db_size_bytes: u64,
     /// SQLite header `header[24..28]` file change counter (`Some` when read from header).
     pub(crate) change_counter: Option<u32>,
-    /// Normalized to `0` when `wal_size == 0` so AGY startup touching idle 0-byte
+    /// Normalized to `0` when `wal_size_bytes == 0` so AGY startup touching idle 0-byte
     /// `-wal` files does not trigger redundant re-scans.
     pub(crate) wal_mtime_secs: i64,
     pub(crate) wal_mtime_nanos: u32,
     pub(crate) wal_ctime_secs: i64,
     pub(crate) wal_ctime_nanos: u32,
-    pub(crate) wal_size: u64,
+    pub(crate) wal_size_bytes: u64,
 }
 
 impl DbFileFingerprint {
@@ -377,12 +379,12 @@ impl DbFileFingerprint {
             && self.db_mtime_nanos == other.db_mtime_nanos
             && self.db_ctime_secs == other.db_ctime_secs
             && self.db_ctime_nanos == other.db_ctime_nanos
-            && self.db_size == other.db_size
+            && self.db_size_bytes == other.db_size_bytes
             && self.wal_mtime_secs == other.wal_mtime_secs
             && self.wal_mtime_nanos == other.wal_mtime_nanos
             && self.wal_ctime_secs == other.wal_ctime_secs
             && self.wal_ctime_nanos == other.wal_ctime_nanos
-            && self.wal_size == other.wal_size
+            && self.wal_size_bytes == other.wal_size_bytes
             && match (self.change_counter, other.change_counter) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
@@ -425,13 +427,13 @@ fn build_db_fingerprint(
         db_mtime_nanos,
         db_ctime_secs,
         db_ctime_nanos,
-        db_size: db_meta.len(),
+        db_size_bytes: db_meta.len(),
         change_counter,
         wal_mtime_secs: sidecars.wal_mtime_secs,
         wal_mtime_nanos: sidecars.wal_mtime_nanos,
         wal_ctime_secs: sidecars.wal_ctime_secs,
         wal_ctime_nanos: sidecars.wal_ctime_nanos,
-        wal_size: sidecars.wal_size,
+        wal_size_bytes: sidecars.wal_size_bytes,
     }
 }
 
@@ -471,7 +473,8 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
     let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
     let page_count = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
     let schema_cookie = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
-    if !(page_count >= 2 && schema_cookie > 0) && sidecars.wal_size <= SQLITE_WAL_HEADER_BYTES {
+    if !(page_count >= 2 && schema_cookie > 0) && sidecars.wal_size_bytes <= SQLITE_WAL_HEADER_BYTES
+    {
         return None;
     }
 
@@ -487,7 +490,7 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
 /// Rejects symlinks, files shorter than 100 bytes, non-SQLite magic headers, non-empty or
 /// symlinked rollback `<db>-journal` sidecars, and uninitialized databases whose schema has
 /// neither been committed to the main DB (`page_count >= 2 && schema_cookie > 0`) nor written
-/// to a non-empty WAL sidecar (`wal_size > 32`).
+/// to a non-empty WAL sidecar (`wal_size_bytes > 32`).
 pub fn is_sqlite_db_ready_for_read(db_path: &Path) -> bool {
     inspect_ready_sqlite_db(db_path).is_some()
 }
@@ -661,23 +664,23 @@ fn record_retry_anomaly(summary: &mut RetryAnomalySummary, attempt: &RetryAttemp
     }
 }
 
-fn finalize_session_metadata(
-    meta: &mut SessionMetadata,
+fn finalize_conversation_metrics(
+    metrics: &mut ConversationMetrics,
     turns: &[TurnMetrics],
     retry_summary: RetryAnomalySummary,
 ) {
     if retry_summary.retry_count > 0 {
-        meta.retry_anomaly = Some(retry_summary);
+        metrics.retry_anomaly = Some(retry_summary);
     }
     let Some(first) = turns.first() else {
         return;
     };
-    meta.last_turn_speed = Some((first.output_tokens as f64) / first.decode_secs);
-    meta.ttft_secs = first.ttft_secs;
-    meta.e2e_speed = first
+    metrics.last_turn_speed = Some((first.output_tokens as f64) / first.decode_secs);
+    metrics.ttft_secs = first.ttft_secs;
+    metrics.e2e_speed = first
         .ttft_secs
         .map(|t| (first.output_tokens as f64) / (t + first.decode_secs));
-    meta.thinking_tokens = first.thinking_tokens;
+    metrics.thinking_tokens = first.thinking_tokens;
 
     let total_tokens: u64 = turns
         .iter()
@@ -686,14 +689,14 @@ fn finalize_session_metadata(
         .fold(0u64, u64::saturating_add);
     let total_secs: f64 = turns.iter().take(5).map(|t| t.decode_secs).sum();
     if total_secs > 0.0 {
-        meta.speed = Some((total_tokens as f64) / total_secs);
+        metrics.speed = Some((total_tokens as f64) / total_secs);
     }
 
     let speeds: Vec<f64> = turns
         .iter()
         .map(|t| (t.output_tokens as f64) / t.decode_secs)
         .collect();
-    meta.median_speed = compute_median(&speeds);
+    metrics.median_speed = compute_median(&speeds);
 }
 
 fn classify_step_phase_transition(
@@ -831,16 +834,16 @@ fn query_orchestrator_phase_boundary(
     tool_boundary.or(base_boundary)
 }
 
-pub(crate) fn query_session_snapshot_for_id(
+pub(crate) fn query_conversation_snapshot_for_id(
     conn: &Connection,
     expected_conversation_id: Option<&str>,
-    needs_meta: bool,
+    needs_metrics: bool,
     needs_orchestrator_phase: bool,
-) -> (SessionMetadata, ActiveOrchestratorTurn) {
-    let mut meta = SessionMetadata::default();
+) -> (ConversationMetrics, ActiveOrchestratorTurn) {
+    let mut metrics = ConversationMetrics::default();
     let mut active_turn = ActiveOrchestratorTurn::default();
-    if !needs_meta && !needs_orchestrator_phase {
-        return (meta, active_turn);
+    if !needs_metrics && !needs_orchestrator_phase {
+        return (metrics, active_turn);
     }
 
     let boundary = needs_orchestrator_phase
@@ -851,10 +854,10 @@ pub(crate) fn query_session_snapshot_for_id(
     let Ok(mut gen_stmt) = conn
         .prepare("SELECT data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx DESC LIMIT 32")
     else {
-        return (meta, active_turn);
+        return (metrics, active_turn);
     };
     let Ok(mut gen_rows) = gen_stmt.query([]) else {
-        return (meta, active_turn);
+        return (metrics, active_turn);
     };
 
     let mut turns: Vec<TurnMetrics> = Vec::with_capacity(9);
@@ -876,13 +879,13 @@ pub(crate) fn query_session_snapshot_for_id(
             continue;
         }
 
-        if needs_meta && own_rows_seen < 9 {
+        if needs_metrics && own_rows_seen < 9 {
             own_rows_seen += 1;
             if let Some(tm) = summary.turn {
                 turns.push(tm);
             }
-            meta.max_context_tokens = meta.max_context_tokens.or(summary.max_context_tokens);
-            meta.estimated_context_tokens = meta
+            metrics.max_context_tokens = metrics.max_context_tokens.or(summary.max_context_tokens);
+            metrics.estimated_context_tokens = metrics
                 .estimated_context_tokens
                 .or(summary.estimated_context_tokens);
             for attempt in summary.retry_attempts.iter().rev() {
@@ -905,32 +908,32 @@ pub(crate) fn query_session_snapshot_for_id(
             phase_model_resolved = true;
         }
 
-        let meta_done = !needs_meta || own_rows_seen >= 9;
-        if meta_done && phase_model_resolved {
+        let metrics_done = !needs_metrics || own_rows_seen >= 9;
+        if metrics_done && phase_model_resolved {
             break;
         }
     }
 
-    if needs_meta {
-        finalize_session_metadata(&mut meta, &turns, retry_summary);
+    if needs_metrics {
+        finalize_conversation_metrics(&mut metrics, &turns, retry_summary);
     }
-    (meta, active_turn)
+    (metrics, active_turn)
 }
 
-/// Extracts requested session metadata and/or active Orchestrator turn in a single `gen_metadata` pass.
+/// Extracts requested conversation metrics and/or active Orchestrator turn in a single `gen_metadata` pass.
 #[cfg(test)]
-fn query_session_snapshot_from_conn(
+fn query_conversation_snapshot_from_conn(
     conn: &Connection,
-    needs_meta: bool,
+    needs_metrics: bool,
     needs_orchestrator_phase: bool,
-) -> (SessionMetadata, ActiveOrchestratorTurn) {
+) -> (ConversationMetrics, ActiveOrchestratorTurn) {
     let expected_id = conn
         .path()
         .and_then(|p| conversation_id_from_db_path(Path::new(p)));
-    query_session_snapshot_for_id(
+    query_conversation_snapshot_for_id(
         conn,
         expected_id.as_deref(),
-        needs_meta,
+        needs_metrics,
         needs_orchestrator_phase,
     )
 }
@@ -940,38 +943,41 @@ pub(crate) fn query_active_orchestrator_turn_from_conn(
     conn: &Connection,
     expected_conversation_id: Option<&str>,
 ) -> ActiveOrchestratorTurn {
-    query_session_snapshot_for_id(conn, expected_conversation_id, false, true).1
+    query_conversation_snapshot_for_id(conn, expected_conversation_id, false, true).1
 }
 
-/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata
+/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts conversation metrics
 /// and/or active Orchestrator turn under seqlock verification.
-pub(crate) fn query_session_snapshot_in(
+pub(crate) fn query_conversation_snapshot_in(
     cli_dir: &Path,
     conversation_id: &str,
-    needs_meta: bool,
+    needs_metrics: bool,
     needs_orchestrator_phase: bool,
-) -> (SessionMetadata, ActiveOrchestratorTurn) {
+) -> (ConversationMetrics, ActiveOrchestratorTurn) {
     let Some(db_path) = resolve_conversation_db_path(cli_dir, conversation_id) else {
         return (
-            SessionMetadata::default(),
+            ConversationMetrics::default(),
             ActiveOrchestratorTurn::default(),
         );
     };
     read_db_with_seqlock(&db_path, |conn| {
-        Some(query_session_snapshot_for_id(
+        Some(query_conversation_snapshot_for_id(
             conn,
             Some(conversation_id),
-            needs_meta,
+            needs_metrics,
             needs_orchestrator_phase,
         ))
     })
     .map_or_default(|(snap, _)| snap)
 }
 
-/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts session metadata
+/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts conversation metrics
 /// under seqlock verification.
-pub(crate) fn query_session_metadata_in(cli_dir: &Path, conversation_id: &str) -> SessionMetadata {
-    query_session_snapshot_in(cli_dir, conversation_id, true, false).0
+pub(crate) fn query_conversation_metadata_in(
+    cli_dir: &Path,
+    conversation_id: &str,
+) -> ConversationMetrics {
+    query_conversation_snapshot_in(cli_dir, conversation_id, true, false).0
 }
 
 #[cfg(test)]
@@ -1003,9 +1009,9 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let reader = SqliteSpeedReader::new(dir.path());
-        assert_eq!(reader.session_metadata(uuid).speed, Some(50.0));
-        assert_eq!(reader.session_metadata("invalid").speed, None);
+        let reader = SqliteConversationReader::new(dir.path());
+        assert_eq!(reader.conversation_metrics(uuid).speed, Some(50.0));
+        assert_eq!(reader.conversation_metrics("invalid").speed, None);
     }
 
     #[test]
@@ -1029,8 +1035,8 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let reader = SqliteSpeedReader::new(dir.path());
-        assert_eq!(reader.session_metadata(uuid).speed, Some(50.0));
+        let reader = SqliteConversationReader::new(dir.path());
+        assert_eq!(reader.conversation_metrics(uuid).speed, Some(50.0));
     }
 
     fn create_temp_conv_db() -> (tempfile::TempDir, Connection, &'static str) {
@@ -1103,8 +1109,8 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let reader = SqliteSpeedReader::new(dir.path());
-        let meta = reader.session_metadata(uuid);
+        let reader = SqliteConversationReader::new(dir.path());
+        let meta = reader.conversation_metrics(uuid);
         assert_eq!(meta.speed, Some(100.0));
         assert_eq!(meta.median_speed, Some(80.0));
         assert_eq!(meta.last_turn_speed, Some(120.0));
@@ -1135,8 +1141,8 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let reader = SqliteSpeedReader::new(dir.path());
-        let meta = reader.session_metadata(uuid);
+        let reader = SqliteConversationReader::new(dir.path());
+        let meta = reader.conversation_metrics(uuid);
         assert_eq!(meta.median_speed, Some(50.0));
         assert_eq!(meta.speed, Some(55.0));
     }
@@ -1167,8 +1173,8 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let reader = SqliteSpeedReader::new(dir.path());
-        let meta = reader.session_metadata(uuid);
+        let reader = SqliteConversationReader::new(dir.path());
+        let meta = reader.conversation_metrics(uuid);
         assert_eq!(meta.estimated_context_tokens, Some(64_000));
         assert_eq!(meta.max_context_tokens, Some(512_000));
         assert_eq!(meta.thinking_tokens, Some(250));
@@ -1299,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn query_session_metadata_skips_foreign_fork_rows_and_tracks_retry_anomaly() {
+    fn query_conversation_metadata_skips_foreign_fork_rows_and_tracks_retry_anomaly() {
         use crate::agy::protobuf::RetrySpec;
 
         let (dir, conn, uuid) = create_temp_conv_db();
@@ -1357,8 +1363,8 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let reader = SqliteSpeedReader::new(dir.path());
-        let meta = reader.session_metadata(uuid);
+        let reader = SqliteConversationReader::new(dir.path());
+        let meta = reader.conversation_metrics(uuid);
         assert_eq!(meta.speed, Some(100.0));
         assert_eq!(meta.max_context_tokens, Some(256_000));
         assert_eq!(meta.estimated_context_tokens, Some(32_000));
@@ -1550,7 +1556,7 @@ mod tests {
             })],
         )
         .unwrap();
-        let (snap_meta, snap_turn) = query_session_snapshot_from_conn(&conn, true, true);
+        let (snap_meta, snap_turn) = query_conversation_snapshot_from_conn(&conn, true, true);
         assert_eq!(snap_meta.speed, Some(60.0));
         assert_eq!(snap_meta.max_context_tokens, Some(200_000));
         assert_eq!(
@@ -1633,7 +1639,7 @@ mod tests {
             step_indices: vec![271],
             disp_name: Some("Gemini 4 Carbon (High)"),
             resp_model: Some("gemini-4-carbon"),
-            id_7: Some(&padding),
+            request_id: Some(&padding),
             ..Default::default()
         });
         assert!(large_blob.len() > MAX_ORCH_STEP_BLOB_BYTES as usize);

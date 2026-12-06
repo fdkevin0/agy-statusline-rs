@@ -1,4 +1,4 @@
-//! Persisted interactive TUI preference types (`StatsMetric`, table sort orders, `StatsTuiPrefs`).
+//! Persisted interactive TUI preference types (`StatsMetric`, table sort orders, `TuiPrefs`).
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -18,8 +18,8 @@ pub enum StatsMetric {
 }
 
 impl StatsMetric {
-    /// The 5 built-in preset metrics in shortcut key (`1`–`5`) order.
-    pub const PRESETS: &'static [Self] = &[
+    /// All 5 metrics in canonical shortcut key (`1`–`5`) order.
+    pub const ALL: &'static [Self] = &[
         Self::Total,
         Self::Cost,
         Self::InputOutput,
@@ -27,13 +27,24 @@ impl StatsMetric {
         Self::Turns,
     ];
 
-    /// Cycles forward (`dir = 1`) or backward (`dir = -1`) across [`Self::PRESETS`].
+    /// Cycles forward (`dir = 1`) or backward (`dir = -1`) across [`Self::ALL`].
     #[must_use]
     pub fn step(self, dir: isize) -> Self {
-        let idx = Self::PRESETS.iter().position(|&m| m == self).unwrap_or(0) as isize;
-        let len = Self::PRESETS.len() as isize;
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as isize;
+        let len = Self::ALL.len() as isize;
         let next = (idx + dir.rem_euclid(len)).rem_euclid(len) as usize;
-        Self::PRESETS[next]
+        Self::ALL[next]
+    }
+
+    /// Canonical CLI/config slug.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Cost => "cost",
+            Self::InputOutput => "io",
+            Self::Output => "output",
+            Self::Turns => "turns",
+        }
     }
 
     /// Concise display label shown in pills, table headers, and pane titles.
@@ -61,13 +72,7 @@ impl StatsMetric {
 
 impl fmt::Display for StatsMetric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Total => f.write_str("total"),
-            Self::Cost => f.write_str("cost"),
-            Self::InputOutput => f.write_str("io"),
-            Self::Output => f.write_str("output"),
-            Self::Turns => f.write_str("turns"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -127,6 +132,14 @@ impl SortDir {
         }
     }
 
+    /// Canonical config/CLI slug.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+
     pub const fn arrow(self, ascii: bool) -> &'static str {
         match (self, ascii) {
             (Self::Asc, false) => "↑",
@@ -139,10 +152,7 @@ impl SortDir {
 
 impl fmt::Display for SortDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Asc => f.write_str("asc"),
-            Self::Desc => f.write_str("desc"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -192,6 +202,23 @@ impl TurnSortField {
         }
     }
 
+    /// Canonical config/CLI slug.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Time => "time",
+            Self::Model => "model",
+            Self::Context => "ctx",
+            Self::Input => "input",
+            Self::Cache => "cache",
+            Self::Output => "output",
+            Self::CacheHit => "cache_hit",
+            Self::Speed => "speed",
+            Self::Ttft => "ttft",
+            Self::Cost => "cost",
+        }
+    }
+
     /// Column header text shown in the Turns table.
     pub const fn header_label(self) -> &'static str {
         match self {
@@ -212,19 +239,7 @@ impl TurnSortField {
 
 impl fmt::Display for TurnSortField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Turn => f.write_str("turn"),
-            Self::Time => f.write_str("time"),
-            Self::Model => f.write_str("model"),
-            Self::Context => f.write_str("ctx"),
-            Self::Input => f.write_str("input"),
-            Self::Cache => f.write_str("cache"),
-            Self::Output => f.write_str("output"),
-            Self::CacheHit => f.write_str("cache_hit"),
-            Self::Speed => f.write_str("speed"),
-            Self::Ttft => f.write_str("ttft"),
-            Self::Cost => f.write_str("cost"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -377,6 +392,24 @@ impl ConversationSortField {
         }
     }
 
+    /// Canonical config/CLI slug.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Modified => "modified",
+            Self::Id => "id",
+            Self::Title => "title",
+            Self::Model => "model",
+            Self::Workspace => "workspace",
+            Self::Turns => "turns",
+            Self::Tokens => "tokens",
+            Self::CacheHit => "cache_hit",
+            Self::Cost => "cost",
+            Self::Duration => "duration",
+            Self::Subagents => "subagents",
+            Self::Source => "source",
+        }
+    }
+
     pub const fn header_label(self) -> &'static str {
         match self {
             Self::Modified => "Modified",
@@ -397,20 +430,7 @@ impl ConversationSortField {
 
 impl fmt::Display for ConversationSortField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Modified => f.write_str("modified"),
-            Self::Id => f.write_str("id"),
-            Self::Title => f.write_str("title"),
-            Self::Model => f.write_str("model"),
-            Self::Workspace => f.write_str("workspace"),
-            Self::Turns => f.write_str("turns"),
-            Self::Tokens => f.write_str("tokens"),
-            Self::CacheHit => f.write_str("cache_hit"),
-            Self::Cost => f.write_str("cost"),
-            Self::Duration => f.write_str("duration"),
-            Self::Subagents => f.write_str("subagents"),
-            Self::Source => f.write_str("source"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -446,7 +466,7 @@ impl_table_sort!(
 
 /// Persisted interactive TUI preferences shared across `stats` and `conversations`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StatsTuiPrefs {
+pub struct TuiPrefs {
     pub metric: StatsMetric,
     pub turn_sort: TurnSort,
     pub conv_sort: ConversationSort,

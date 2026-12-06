@@ -52,13 +52,13 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::agy::paths::agy_settings_path_for_home;
+    use crate::agy::paths::settings_path_for_home;
     use crate::agy::settings::set_statusline_enabled;
 
     #[test]
     fn creates_new_settings_with_yes() {
         let home = tempfile::tempdir().unwrap();
-        let settings = agy_settings_path_for_home(home.path());
+        let settings = settings_path_for_home(home.path());
         let cmd = PathBuf::from("/usr/local/bin/agy-statusline");
         let mut stdin = Cursor::new(b"");
         let mut out = Vec::new();
@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn preserves_existing_keys_padding_and_supports_disable() {
         let home = tempfile::tempdir().unwrap();
-        let settings = agy_settings_path_for_home(home.path());
+        let settings = settings_path_for_home(home.path());
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(
             &settings,
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn rejects_invalid_existing_json() {
         let home = tempfile::tempdir().unwrap();
-        let settings = agy_settings_path_for_home(home.path());
+        let settings = settings_path_for_home(home.path());
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, "{not json").unwrap();
 

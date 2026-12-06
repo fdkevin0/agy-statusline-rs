@@ -1,9 +1,9 @@
 use super::*;
 
 struct StubReader(Option<f64>);
-impl SpeedReader for StubReader {
-    fn session_metadata(&self, _id: &str) -> SessionMetadata {
-        SessionMetadata {
+impl ConversationReader for StubReader {
+    fn conversation_metrics(&self, _id: &str) -> ConversationMetrics {
+        ConversationMetrics {
             speed: self.0,
             median_speed: self.0,
             last_turn_speed: self.0,
@@ -129,14 +129,14 @@ fn skips_git_probe_for_explicit_non_git_vcs() {
 }
 
 #[test]
-fn skips_session_metadata_read_when_no_sqlite_widget_active() {
+fn skips_conversation_metrics_read_when_no_sqlite_widget_active() {
     use std::cell::Cell;
 
     struct CountingReader<'a>(&'a Cell<usize>);
-    impl SpeedReader for CountingReader<'_> {
-        fn session_metadata(&self, _id: &str) -> SessionMetadata {
+    impl ConversationReader for CountingReader<'_> {
+        fn conversation_metrics(&self, _id: &str) -> ConversationMetrics {
             self.0.set(self.0.get() + 1);
-            SessionMetadata {
+            ConversationMetrics {
                 speed: Some(75.0),
                 ..Default::default()
             }
@@ -166,7 +166,7 @@ fn skips_session_metadata_read_when_no_sqlite_widget_active() {
 }
 
 #[test]
-fn workspace_basename_trims_whitespace_only_candidates() {
+fn project_display_name_trims_whitespace_only_candidates() {
     let p1: StatuslinePayload = serde_json::from_str(
         r#"{
             "workspace": {"project_dir": "   ", "current_dir": " /tmp/active-dir "},
@@ -174,7 +174,7 @@ fn workspace_basename_trims_whitespace_only_candidates() {
         }"#,
     )
     .unwrap();
-    assert_eq!(workspace_basename(&p1), Some("active-dir"));
+    assert_eq!(project_display_name(&p1), Some("active-dir"));
 
     let p2: StatuslinePayload = serde_json::from_str(
         r#"{
@@ -183,15 +183,15 @@ fn workspace_basename_trims_whitespace_only_candidates() {
         }"#,
     )
     .unwrap();
-    assert_eq!(workspace_basename(&p2), Some("fallback-cwd"));
+    assert_eq!(project_display_name(&p2), Some("fallback-cwd"));
 
     let p3: StatuslinePayload =
         serde_json::from_str(r#"{"workspace": {"project_dir": "  "}, "cwd": "  "}"#).unwrap();
-    assert_eq!(workspace_basename(&p3), None);
+    assert_eq!(project_display_name(&p3), None);
 }
 
 #[test]
-fn workspace_path_trims_whitespace_only_candidates() {
+fn active_working_dir_trims_whitespace_only_candidates() {
     let p1: StatuslinePayload = serde_json::from_str(
         r#"{
             "workspace": {"current_dir": "   ", "project_dir": " /tmp/proj-dir "},
@@ -199,7 +199,7 @@ fn workspace_path_trims_whitespace_only_candidates() {
         }"#,
     )
     .unwrap();
-    assert_eq!(workspace_path(&p1), Some("/tmp/proj-dir"));
+    assert_eq!(active_working_dir(&p1), Some("/tmp/proj-dir"));
 
     let p2: StatuslinePayload = serde_json::from_str(
         r#"{
@@ -208,11 +208,11 @@ fn workspace_path_trims_whitespace_only_candidates() {
         }"#,
     )
     .unwrap();
-    assert_eq!(workspace_path(&p2), Some("/tmp/fallback-cwd"));
+    assert_eq!(active_working_dir(&p2), Some("/tmp/fallback-cwd"));
 
     let p3: StatuslinePayload =
         serde_json::from_str(r#"{"workspace": {"current_dir": "  "}, "cwd": "  "}"#).unwrap();
-    assert_eq!(workspace_path(&p3), None);
+    assert_eq!(active_working_dir(&p3), None);
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn negative_payload_cost_triggers_fallback_estimation() {
     let git = NoopGit;
     let pricing = PricingCatalog::default();
     let runtime = StatuslineRuntime {
-        session: SessionSource::LocalDir(dir.path()),
+        conversations: ConversationSource::LocalDir(dir.path()),
         git_probe: &git,
         cache_dir: None,
         pricing: PricingSource::Catalog(&pricing),
@@ -358,7 +358,7 @@ fn conversation_cost_cache_hits_skip_pricing_parse_and_invalidate_on_all_inputs(
 
     let git = NoopGit;
     let runtime = StatuslineRuntime {
-        session: SessionSource::LocalDir(&cli_dir),
+        conversations: ConversationSource::LocalDir(&cli_dir),
         git_probe: &git,
         cache_dir: Some(&cache_dir),
         pricing: PricingSource::Effective(SyncMode::Offline),
@@ -542,7 +542,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
     // Tick 1: empty quota payload (10 min after Hub RPC) -> falls back to fresh snapshot,
     // enriches "Pro" -> "Ultra 20x", adjusts reset countdown, skips expired 3p-5h, surfaces credits.
     let rt1 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -563,7 +563,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
 
     // Tick 2: stdin observation 1h later at 60% remaining (20%/hr burn rate -> 3h ETA < 4h reset).
     let rt2 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -591,7 +591,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
 
     // Tick 3: > 6h later with empty quota -> stale fallback is skipped cleanly.
     let rt3 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -804,7 +804,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         "quota": {"gemini-5h": {"remaining_fraction": 0.80, "reset_time": "2026-12-04T00:00:00Z"}}
     }"#;
     let rt1 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -825,7 +825,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
 
     // Tick 2 (at t0 + 30, < 60s later, identical quota): must NOT rewrite quota_snapshot.json.
     let rt2 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -848,7 +848,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
 
     // Tick 3 (at t0 + 75, >= 60s after last write): heartbeat refreshes quota_snapshot.json.
     let rt3 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -876,7 +876,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         "quota": {"gemini-5h": {"remaining_fraction": 0.50, "reset_time": "2026-12-04T00:00:00Z"}}
     }"#;
     let rt4 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -897,7 +897,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         "quota": {"gemini-5h": {"remaining_fraction": 0.78, "reset_time": "2026-12-04T00:00:00Z"}}
     }"#;
     let rt5 = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,
@@ -953,7 +953,7 @@ fn gemini_api_key_session_suppresses_stale_oauth_quota_fallback_while_honoring_e
     let git = NoopGit;
 
     let rt_api_key = StatuslineRuntime {
-        session: SessionSource::Reader(&reader),
+        conversations: ConversationSource::Reader(&reader),
         git_probe: &git,
         cache_dir: Some(cache.path()),
         pricing: PricingSource::Disabled,

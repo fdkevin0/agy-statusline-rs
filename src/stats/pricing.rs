@@ -30,12 +30,12 @@ const MODELS_DEV_ERR_FILE: &str = "models_dev_pricing.err";
 const MAX_PRICING_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Metadata-only change fingerprint for `models_dev_pricing.json`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PricingFileFingerprint {
     pub(crate) exists: bool,
     pub(crate) mtime_secs: i64,
     pub(crate) mtime_nanos: u32,
-    pub(crate) len: u64,
+    pub(crate) size_bytes: u64,
 }
 
 /// Computes a metadata-only fingerprint for `models_dev_pricing.json` without reading or parsing it,
@@ -52,15 +52,15 @@ pub(crate) fn pricing_cache_fingerprint(cache_dir: Option<&Path>) -> PricingFile
         exists: true,
         mtime_secs,
         mtime_nanos,
-        len: meta.len(),
+        size_bytes: meta.len(),
     }
 }
 
 /// Returns `true` when the pricing file exists and its file mtime is within the default 24h TTL.
-pub(crate) fn is_pricing_fingerprint_fresh(fp: PricingFileFingerprint, now_secs: u64) -> bool {
+pub(crate) fn is_pricing_fingerprint_fresh(fp: PricingFileFingerprint, now_unix_secs: u64) -> bool {
     fp.exists
         && fp.mtime_secs >= 0
-        && now_secs.saturating_sub(fp.mtime_secs as u64) < DEFAULT_PRICING_TTL_SECS
+        && now_unix_secs.saturating_sub(fp.mtime_secs as u64) < DEFAULT_PRICING_TTL_SECS
 }
 
 fn is_safe_pricing_cache_dir(cache_dir: &Path) -> bool {
@@ -68,7 +68,7 @@ fn is_safe_pricing_cache_dir(cache_dir: &Path) -> bool {
         && is_safe_cache_target(&cache_dir.join(MODELS_DEV_ERR_FILE))
 }
 
-fn maybe_spawn_pricing_sync_if_stale_with<F>(cache_dir: Option<&Path>, now_secs: u64, spawn: F)
+fn maybe_spawn_pricing_sync_if_stale_with<F>(cache_dir: Option<&Path>, now_unix_secs: u64, spawn: F)
 where
     F: FnOnce(),
 {
@@ -79,16 +79,17 @@ where
         return;
     }
     let fp = pricing_cache_fingerprint(Some(dir));
-    if !is_pricing_fingerprint_fresh(fp, now_secs) && !in_retry_cooldown(dir, now_secs) {
-        record_retry_cooldown(dir, now_secs);
+    if !is_pricing_fingerprint_fresh(fp, now_unix_secs) && !is_in_retry_cooldown(dir, now_unix_secs)
+    {
+        record_retry_cooldown(dir, now_unix_secs);
         spawn();
     }
 }
 
 /// Spawns a detached background `pricing sync --if-stale` when `models_dev_pricing.json` is
 /// missing or its file mtime is past the default TTL, without reading or parsing the JSON file.
-pub(crate) fn maybe_spawn_pricing_sync_if_stale(cache_dir: Option<&Path>, now_secs: u64) {
-    maybe_spawn_pricing_sync_if_stale_with(cache_dir, now_secs, spawn_background_pricing_sync);
+pub(crate) fn maybe_spawn_pricing_sync_if_stale(cache_dir: Option<&Path>, now_unix_secs: u64) {
+    maybe_spawn_pricing_sync_if_stale_with(cache_dir, now_unix_secs, spawn_background_pricing_sync);
 }
 
 /// Controls how [`PricingCatalog`] cache loading handles missing or expired pricing data.
@@ -158,7 +159,7 @@ struct PricingCacheStatus {
     cached_models: usize,
     /// Unix timestamp when cache was last fetched, if present.
     fetched_at: Option<u64>,
-    /// Whether the cache exists and is within `ttl_secs` at `now_secs`.
+    /// Whether the cache exists and is within `ttl_secs` at `now_unix_secs`.
     fresh: bool,
     /// Configured TTL in seconds.
     ttl_secs: u64,
@@ -266,12 +267,12 @@ impl PricingCatalog {
     pub(crate) fn load_effective_in(
         cache_dir: Option<&Path>,
         mode: SyncMode,
-        now_secs: u64,
+        now_unix_secs: u64,
     ) -> Self {
         Self::load_effective_with(
             cache_dir,
             mode,
-            now_secs,
+            now_unix_secs,
             DEFAULT_PRICING_TTL_SECS,
             fetch_models_dev_via_curl,
         )
@@ -281,7 +282,7 @@ impl PricingCatalog {
     pub(super) fn load_effective_with<F>(
         cache_dir: Option<&Path>,
         mode: SyncMode,
-        now_secs: u64,
+        now_unix_secs: u64,
         ttl_secs: u64,
         fetcher: F,
     ) -> Self
@@ -295,7 +296,7 @@ impl PricingCatalog {
             let cached = load_cached_file(&cache_path);
             let is_fresh = cached
                 .as_ref()
-                .is_some_and(|c| now_secs.saturating_sub(c.fetched_at) < ttl_secs);
+                .is_some_and(|c| now_unix_secs.saturating_sub(c.fetched_at) < ttl_secs);
 
             let active_cache = if is_fresh {
                 cached
@@ -303,20 +304,24 @@ impl PricingCatalog {
                 match mode {
                     SyncMode::Offline => cached,
                     SyncMode::BlockingIfStale => {
-                        if !is_safe_pricing_cache_dir(dir) || in_retry_cooldown(dir, now_secs) {
+                        if !is_safe_pricing_cache_dir(dir)
+                            || is_in_retry_cooldown(dir, now_unix_secs)
+                        {
                             cached
                         } else if let Ok(fresh_file) =
-                            sync_models_dev_to_dir(dir, now_secs, fetcher)
+                            sync_models_dev_to_dir(dir, now_unix_secs, fetcher)
                         {
                             Some(fresh_file)
                         } else {
-                            record_retry_cooldown(dir, now_secs);
+                            record_retry_cooldown(dir, now_unix_secs);
                             cached
                         }
                     }
                     SyncMode::SpawnIfStale => {
-                        if is_safe_pricing_cache_dir(dir) && !in_retry_cooldown(dir, now_secs) {
-                            record_retry_cooldown(dir, now_secs);
+                        if is_safe_pricing_cache_dir(dir)
+                            && !is_in_retry_cooldown(dir, now_unix_secs)
+                        {
+                            record_retry_cooldown(dir, now_unix_secs);
                             spawn_background_pricing_sync();
                         }
                         cached
@@ -563,12 +568,12 @@ pub(super) fn normalize_model_key(raw: &str) -> String {
     tokenize_alnum_lower(raw).join(" ")
 }
 
-fn rates_valid(vals: [f64; 4]) -> bool {
+fn is_valid_rates(vals: [f64; 4]) -> bool {
     vals.iter().all(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn is_valid_rate(rate: &ModelPricingRate) -> bool {
-    rates_valid([
+    is_valid_rates([
         rate.input_per_mtok,
         rate.cache_read_per_mtok,
         rate.cache_write_per_mtok,
@@ -578,7 +583,7 @@ fn is_valid_rate(rate: &ModelPricingRate) -> bool {
 
 fn is_valid_tier_rate(tier: &ContextPricingTier) -> bool {
     tier.min_context_tokens > 0
-        && rates_valid([
+        && is_valid_rates([
             tier.input_per_mtok,
             tier.cache_read_per_mtok,
             tier.cache_write_per_mtok,
@@ -629,7 +634,7 @@ pub(crate) fn inspect_pricing_cache(cache_dir: &Path, now_unix_secs: u64) -> Str
     format!("found, {} models ({freshness})", parsed.models.len())
 }
 
-fn in_retry_cooldown(cache_dir: &Path, now_secs: u64) -> bool {
+fn is_in_retry_cooldown(cache_dir: &Path, now_unix_secs: u64) -> bool {
     let Ok((bytes, _)) = read_bounded_regular_file(&cache_dir.join(MODELS_DEV_ERR_FILE), 64) else {
         return false;
     };
@@ -639,15 +644,15 @@ fn in_retry_cooldown(cache_dir: &Path, now_secs: u64) -> bool {
     let Ok(ts) = raw.trim().parse::<u64>() else {
         return false;
     };
-    now_secs.saturating_sub(ts) < PRICING_RETRY_COOLDOWN_SECS
+    now_unix_secs.saturating_sub(ts) < PRICING_RETRY_COOLDOWN_SECS
 }
 
-fn record_retry_cooldown(cache_dir: &Path, now_secs: u64) {
+fn record_retry_cooldown(cache_dir: &Path, now_unix_secs: u64) {
     let err_path = cache_dir.join(MODELS_DEV_ERR_FILE);
     if !is_safe_cache_target(&err_path) {
         return;
     }
-    let _ = atomic_write_cache(&err_path, format!("{now_secs}\n").as_bytes());
+    let _ = atomic_write_cache(&err_path, format!("{now_unix_secs}\n").as_bytes());
 }
 
 fn spawn_background_pricing_sync() {
@@ -867,7 +872,7 @@ fn insert_provider_models(
 
 fn sync_models_dev_to_dir<F>(
     cache_dir: &Path,
-    now_secs: u64,
+    now_unix_secs: u64,
     fetcher: F,
 ) -> io::Result<CachedPricingFile>
 where
@@ -886,7 +891,7 @@ where
     let raw = fetcher(MODELS_DEV_API_URL)?;
     let models = parse_models_dev_json(&raw)?;
     let cached = CachedPricingFile {
-        fetched_at: now_secs,
+        fetched_at: now_unix_secs,
         models,
     };
     let encoded = serde_json::to_string(&cached)
@@ -903,7 +908,7 @@ where
 fn sync_models_dev_pricing_with<F>(
     cache_dir: &Path,
     if_stale_only: bool,
-    now_secs: u64,
+    now_unix_secs: u64,
     ttl_secs: u64,
     fetcher: F,
 ) -> io::Result<(PricingCacheStatus, bool)>
@@ -913,7 +918,7 @@ where
     let cache_path = cache_dir.join(MODELS_DEV_CACHE_FILE);
     if if_stale_only {
         if let Some(existing) = load_cached_file(&cache_path) {
-            if now_secs.saturating_sub(existing.fetched_at) < ttl_secs {
+            if now_unix_secs.saturating_sub(existing.fetched_at) < ttl_secs {
                 return Ok((
                     PricingCacheStatus {
                         cache_path,
@@ -928,7 +933,7 @@ where
         }
     }
 
-    let synced = sync_models_dev_to_dir(cache_dir, now_secs, fetcher)?;
+    let synced = sync_models_dev_to_dir(cache_dir, now_unix_secs, fetcher)?;
     Ok((
         PricingCacheStatus {
             cache_path,
@@ -942,11 +947,12 @@ where
 }
 
 /// Inspects the current local pricing cache status without performing network I/O.
-fn pricing_cache_status(cache_dir: &Path, now_secs: u64) -> PricingCacheStatus {
+fn pricing_cache_status(cache_dir: &Path, now_unix_secs: u64) -> PricingCacheStatus {
     let cache_path = cache_dir.join(MODELS_DEV_CACHE_FILE);
     let cached = load_cached_file(&cache_path);
     let fetched_at = cached.as_ref().map(|c| c.fetched_at);
-    let fresh = fetched_at.is_some_and(|t| now_secs.saturating_sub(t) < DEFAULT_PRICING_TTL_SECS);
+    let fresh =
+        fetched_at.is_some_and(|t| now_unix_secs.saturating_sub(t) < DEFAULT_PRICING_TTL_SECS);
     PricingCacheStatus {
         cache_path,
         cached_models: cached.map_or(0, |c| c.models.len()),
@@ -973,7 +979,7 @@ pub fn run_pricing_command<W: io::Write>(
     action: PricingAction,
     out: &mut W,
 ) -> io::Result<()> {
-    let now_secs = unix_now_secs();
+    let now_unix_secs = unix_now_secs();
 
     match action {
         PricingAction::Sync | PricingAction::SyncIfStale => {
@@ -981,7 +987,7 @@ pub fn run_pricing_command<W: io::Write>(
             let (status, did_fetch) = sync_models_dev_pricing_with(
                 cache_dir,
                 if_stale,
-                now_secs,
+                now_unix_secs,
                 DEFAULT_PRICING_TTL_SECS,
                 fetch_models_dev_via_curl,
             )?;
@@ -1004,10 +1010,10 @@ pub fn run_pricing_command<W: io::Write>(
             Ok(())
         }
         PricingAction::Status => {
-            let status = pricing_cache_status(cache_dir, now_secs);
+            let status = pricing_cache_status(cache_dir, now_unix_secs);
             let age_desc = match status.fetched_at {
                 Some(ts) => {
-                    let age = now_secs.saturating_sub(ts);
+                    let age = now_unix_secs.saturating_sub(ts);
                     let state = if status.fresh { "fresh" } else { "stale" };
                     format!("{age}s ago ({state}, ttl {}h)", status.ttl_secs / 3_600)
                 }

@@ -372,7 +372,7 @@ fn draw_stats_ui(
     pal: &Palette,
 ) -> DashboardHitMap {
     let area = frame.area();
-    let show_heatmap = state.heatmap_visible(area.height) && area.width >= 96;
+    let show_heatmap = state.is_heatmap_visible(area.height) && area.width >= 96;
     let quota_opt = dataset
         .and_then(|d| d.quota())
         .filter(|q| q.has_visible_content());
@@ -633,7 +633,7 @@ fn draw_control_bar(
     let mut bar = SpanBar::new(inner);
 
     bar.push(if compact { " " } else { " Metric: " }, pal.dim());
-    for (idx, &preset) in StatsMetric::PRESETS.iter().enumerate() {
+    for (idx, &preset) in StatsMetric::ALL.iter().enumerate() {
         let label = if compact {
             format!("{}:{}", idx + 1, preset.compact_label())
         } else {

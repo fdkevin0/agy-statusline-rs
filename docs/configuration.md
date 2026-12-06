@@ -1,6 +1,6 @@
 # Configuration & Reference
 
-Requires **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`** to aggregate desktop `~/.gemini/antigravity` sessions).
+Requires **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`** to aggregate desktop `~/.gemini/antigravity` conversations).
 
 **Sections:** [CLI Commands](#cli-commands) · [Presets & Settings](#presets--settings) · [Widgets (33)](#widgets-33) · [Styles, Themes & Compaction](#styles-themes--compaction) · [Interactive TUI Controls](#interactive-tui-controls) · [Pricing, Storage & Cache Files](#pricing-storage--cache-files)
 
@@ -13,6 +13,7 @@ Requires **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`*
 | `ANTIGRAVITY_CLI_HOME` | AGY CLI data & `settings.json` directory | `<home>/.gemini/antigravity-cli` |
 | `ANTIGRAVITY_DATA_DIR` | Optional comma-separated extra AGY roots scanned by `stats`, `conversations` & `doctor` (also probes `<dir>/daemon` for Hub RPC) | *(unset)* |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | Optional AGY auto-compaction budget override (`700000`, `800K`, `0.5M`, or `80%`, clamped to model context window) reflected by `ctx_bar` / `ctx_pct` / `ctx_tokens` | *(unset)* |
+| `GEMINI_API_KEY` | When non-empty, suppresses cached OAuth `quota_snapshot.json` quota/plan/credits fallback on the statusline and skips `agy usage --json` fallback in `stats`/`doctor` | *(unset)* |
 | `NO_COLOR` | Disables ANSI color escapes when non-empty | *(unset)* |
 
 `<home>` resolves from `HOME` (or `USERPROFILE` on Windows).
@@ -24,7 +25,7 @@ Requires **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`*
 | `agy-statusline` | Render statusline from `stdin` JSON (prints help on an empty TTY). Always exits `0` on `stdin` runs to avoid tripping AGY's circuit breaker. Flags: `--preset <full\|powerline\|minimal\|addon>` or `--full`. |
 | `agy-statusline config` | Launch 3-pane interactive TUI editor. Non-interactive flags (mutually exclusive): `--show`, `--reset`, `--preset <NAME>`. |
 | `agy-statusline apply` | Register `statusLine` in `<agy_cli_dir>/settings.json`, preserving existing keys (e.g. `padding`), Unix file mode, and invoked launcher symlink. Flags: `-y`/`--yes`, `--stack`/`--replace`, or `--disable` (sets `enabled = false`). |
-| `agy-statusline doctor` | Inspect `config.json`, `NO_COLOR`, `agy --version`, `git`/`curl`, AGY hook wiring, all AGY roots' `conversations/*.db` counts, pricing cache, live Hub RPC / cached `quota_snapshot.json` pools & AI credits, and render a live sample preview. |
+| `agy-statusline doctor` | Inspect `config.json`, `NO_COLOR`, `agy --version`, `git`/`curl`, AGY hook wiring, all AGY roots' `conversations/*.db` counts (`Conversations (<source>)`), pricing cache, live Hub RPC / `agy usage --json` / cached `quota_snapshot.json` pools & AI credits, and render a live sample preview. |
 | `agy-statusline stats [<CONVERSATION_ID>]` | Local CLI + Desktop usage dashboard in host local timezone (interactive TUI on a TTY). Flags: `--days <N>` (`>= 1`, global only), `--metric <total\|cost\|io\|output\|turns>` (non-JSON), `--all` (all turns statically for a single conversation), `--tui\|--plain\|--json`, `--ascii`. `<CONVERSATION_ID>` accepts a full UUID or unique `>=4`-char hex prefix. |
 | `agy-statusline conversations [QUERY]` | *(Aliases: `conv`, `sessions`)* Full-screen fuzzy conversation browser (interactive TUI on a TTY). Flags: `--subagents`, `--cwd` (current dir + Git worktrees), `--group` (group by workspace), `--limit <N>` (`>= 1`, non-TUI), `--tui\|--plain\|--json`, `--ascii`. |
 | `agy-statusline conversations clean-empty` | *(Alias: `prune`)* Safely delete idle, childless empty conversation DBs (`0` steps and `0` generation turns) plus empty `brain/<uuid>/` skeletons and stale cost shards. Flags: `--dry-run`, `-y`/`--yes`, `--min-age <SECS>` (default `600`), `--json`. |
@@ -85,7 +86,7 @@ Requires **Antigravity CLI `>= 1.5.23`** (and **Antigravity Desktop `>= 2.35.0`*
 | `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from payload or `<=6h` `quota_snapshot.json`; model token-affinity matching (dynamically tracking active Orchestrator `Planner`/`Executor` role when configured/observed rather than wrapper slug), Proto3 `0%` recovery, burn-rate ETA (`!<eta>`/`!`), and AI credits surfacing (positive low `<=50` warn; `<=0` suppressed while windowed quota remains available) |
 | `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching (tracking active Orchestrator role), burn-rate ETA, and credit fallback (suppressing `<=0` while windowed quota remains available) |
 | `artifacts` | 1 | Artifact count | `art <n>`; hidden at `0` if `smart_hide` |
-| `subagents` | 1 | Active subagents | Non-completed `subagents` count (`sub <n>`, plus single active `(<label>)` up to 20 cols); hidden at `0` if `smart_hide` |
+| `subagents` | 1 | Active subagents | Non-completed `subagents` count (`sub <n>`, plus single active `(<role\|name\|model>)` fallback up to 20 cols); hidden at `0` if `smart_hide` |
 | `tasks` | 1 | Task count | `tasks <n>`; hidden at `0` if `smart_hide` |
 | `queue` | 2 | Queued inputs | `queue <n>`; hidden at `0` if `smart_hide` |
 | `vim` | 2 | Vim mode | `vim <MODE>`; hidden when absent if `smart_hide` |
@@ -145,7 +146,7 @@ Both screens watch local SQLite `.db` / `-wal` changes (`● Live` — Conversat
 
 - **Pricing Resolution**: Native AGY turn costs take precedence; otherwise estimates use the 24h `models.dev` catalog (`stats` refreshes stale rates before reporting; statusline refreshes in the background). Lookup order: case-insensitive exact match (ID before display name, canonical provider over reseller punctuation) -> normalized punctuation/spacing -> longest substring -> dynamic `orchestrator` codename matching -> unambiguous `response_model` inheritance in `stats`. Context-length tiers (`tiers` / `context_over_200k`) are applied when prompt tokens exceed the threshold.
 - **Read-Only SQLite & Fork Deduplication**: Statusline reads `$ANTIGRAVITY_CLI_HOME/conversations/<id>.db` read-only using a single-pass 100-byte header readiness check, opening quiescent DBs (`-wal` absent) with `mode=ro&immutable=1` (zero `-wal`/`-shm` creation or journal writes) and post-read seqlock fingerprint verification (`25ms` `busy_timeout` on active WAL DBs), skipping foreign forked rows (`origin_cascade_id != conversation_id`). `stats` scans CLI and Desktop `conversations/*.db` in parallel with transitive Union-Find turn deduplication, decoding `gen_metadata`, `steps.metadata`, `steps.step_type` (`17` errors, `23` compactions), and `trajectory_metadata_blob`.
-- **Quota & Loopback Hub RPC**: Statusline hot path performs zero network I/O and persists stdin quota updates via dirty-gated per-bucket monotonic merges to `quota_snapshot.json` (with a 16-point per-bucket burn-rate ring buffer, skipping expired `0 < reset_unix <= now` buckets and normalizing `1970-01-01T00:00:00Z` to `None`). `stats` and `doctor` opportunistically probe active local `daemon/hub_*.json` processes over `127.0.0.1` (`10s` fresh RPC TTL) for multi-pool quota, `GOOGLE_ONE_AI` credits, and Ultra `5x`/`20x` tier labels.
+- **Quota & Loopback Hub RPC**: Statusline hot path performs zero network I/O and persists stdin quota updates via dirty-gated per-bucket monotonic merges to `quota_snapshot.json` (with a 16-point per-bucket burn-rate ring buffer, skipping expired `0 < reset_unix <= now` buckets and normalizing `1970-01-01T00:00:00Z` to `None`); when `GEMINI_API_KEY` is non-empty, cached OAuth quota/plan/credits fallback is suppressed. `stats` and `doctor` opportunistically probe active local `daemon/hub_*.json` processes over `127.0.0.1` (`10s` fresh RPC TTL) for multi-pool quota, `GOOGLE_ONE_AI` credits, and Ultra `5x`/`20x` tier labels, falling back to a bounded `agy usage --json` subprocess when no live Hub daemon is reachable (skipped when `GEMINI_API_KEY` is set) and merging fresh bucket data without clobbering cached account metadata.
 - **Durability & Incremental Cost Scanning**: Authoritative user configs (`config.json`, `settings.json`) use durable `fsync` + atomic `rename`; regenerable `$XDG_CACHE_HOME/agy-statusline/` cache files use atomic `rename` without `fsync` (and hourly diff pruning cleans aged `.tmp*` orphans). Statusline cost scans shard per-DB turns into protobuf `cost_<uuid>.pb` (`<= 32` MRU shards), decouple `conversation_summaries.db` churn via `conversations/` directory `mtime`, and enforce a `120ms` hot-path scan budget with progressive partial persistence (hiding `$cost` until all descendants complete).
 
 ### XDG Files
@@ -154,7 +155,7 @@ Both screens watch local SQLite `.db` / `-wal` changes (`● Live` — Conversat
 | :--- | :--- |
 | `$XDG_CONFIG_HOME/agy-statusline/config.json` | Layout rows, style/theme settings, and persisted `stats`/`conversations` TUI preferences |
 | `$XDG_CACHE_HOME/agy-statusline/models_dev_pricing.json` | 24h TTL cached `models.dev` rate catalog (`.err` marker records fetch failure backoff) |
-| `$XDG_CACHE_HOME/agy-statusline/stats_scan_cache.pb` | Persistent per-DB unpriced SQLite scan cache (compact protobuf) for global `stats` (invalidated by DB/WAL fingerprints) |
+| `$XDG_CACHE_HOME/agy-statusline/stats_scan_cache.pb` | Persistent per-DB unpriced SQLite scan cache (compact protobuf with interned model strings) for global `stats` (invalidated by DB/WAL fingerprints; legacy `stats_scan_cache.json` is automatically removed) |
 | `$XDG_CACHE_HOME/agy-statusline/quota_snapshot.json` | Atomic dirty-gated multi-pool quota, AI credits, Ultra tier, and burn-rate history snapshot |
 | `$XDG_CACHE_HOME/agy-statusline/cost_<uuid>.pb` | Sharded per-conversation incremental DB-turn cost cache (`<= 32` MRU protobuf files) for the statusline `cost` widget |
 | `$XDG_CACHE_HOME/agy-statusline/diff_*.txt` | Short-TTL per-repository `git diff --numstat` cache |

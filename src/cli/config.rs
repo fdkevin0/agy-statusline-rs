@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::agy::paths::agy_settings_path;
+use crate::agy::paths as agy_paths;
 use crate::agy::settings::{apply_statusline_config, resolve_invoked_binary_path};
 use crate::config::layout::{load_layout_config, save_layout_config, WidgetId, MAX_ROWS};
 use crate::statusline::render::render_statusline_lines;
@@ -57,7 +57,7 @@ struct UiHitMap {
 }
 
 /// Launches the 3-pane interactive TUI layout configurator.
-pub fn run_tui_config(config_path: &Path) -> io::Result<()> {
+pub fn run_config_tui(config_path: &Path) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -96,7 +96,7 @@ pub fn run_tui_config(config_path: &Path) -> io::Result<()> {
         }
         ExitOutcome::SaveAndApply => {
             save_layout_config(config_path, &state.config)?;
-            let settings_path = agy_settings_path()?;
+            let settings_path = agy_paths::settings_path()?;
             apply_statusline_config(&settings_path, &launcher?, state.config.stack_with_default)?;
             println!("Saved layout config to {}", config_path.display());
             println!(
@@ -402,7 +402,7 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
                 let is_cur = row_focused && c == state.canvas_col;
                 let (text, style) = if is_cur && state.is_grabbed() {
                     (
-                        format!(" ⇄ {} ", w.label()),
+                        format!(" ⇄ {} ", w.as_str()),
                         Style::default()
                             .bg(Color::Yellow)
                             .fg(Color::Black)
@@ -410,7 +410,7 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
                     )
                 } else if is_cur {
                     (
-                        format!(" {} ", w.label()),
+                        format!(" {} ", w.as_str()),
                         Style::default()
                             .bg(Color::Cyan)
                             .fg(Color::Black)
@@ -418,7 +418,7 @@ fn layout_canvas_lines(area: Rect, state: &TuiEditorState) -> CanvasLayout {
                     )
                 } else {
                     (
-                        format!(" {} ", w.label()),
+                        format!(" {} ", w.as_str()),
                         Style::default().bg(Color::DarkGray).fg(Color::White),
                     )
                 };
@@ -503,10 +503,7 @@ fn draw_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &TuiEditorState) 
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        lines.push(Line::styled(
-            format!("{badge} {}", w.display_name()),
-            line_style,
-        ));
+        lines.push(Line::styled(format!("{badge} {}", w.label()), line_style));
     }
     let panel = Paragraph::new(lines).block(block);
     frame.render_widget(panel, area);
@@ -517,7 +514,7 @@ fn setting_row(state: &TuiEditorState, field: SettingField) -> (&'static str, St
     let cfg = &state.config;
     match field {
         SettingField::Preset => {
-            let base = state.preset.display_name();
+            let base = state.preset.label();
             let val = if state.config.matching_preset().is_none() {
                 format!("{base}*")
             } else {
@@ -525,10 +522,10 @@ fn setting_row(state: &TuiEditorState, field: SettingField) -> (&'static str, St
             };
             ("Preset", val)
         }
-        SettingField::Style => ("Style", cfg.style.name().to_string()),
-        SettingField::Theme => ("Theme", cfg.theme.name().to_string()),
-        SettingField::Separator => ("Separator", cfg.separator.name().to_string()),
-        SettingField::SpeedMode => ("Speed mode", cfg.speed_mode.name().to_string()),
+        SettingField::Style => ("Style", cfg.style.label().to_string()),
+        SettingField::Theme => ("Theme", cfg.theme.label().to_string()),
+        SettingField::Separator => ("Separator", cfg.separator.label().to_string()),
+        SettingField::SpeedMode => ("Speed mode", cfg.speed_mode.label().to_string()),
         SettingField::CtxMode => (
             "Ctx mode",
             if cfg.ctx_remaining {
@@ -556,7 +553,7 @@ fn setting_row(state: &TuiEditorState, field: SettingField) -> (&'static str, St
             }
             .to_string(),
         ),
-        SettingField::Glyphs => ("Glyphs", cfg.glyph_mode.name().to_string()),
+        SettingField::Glyphs => ("Glyphs", cfg.glyph_mode.label().to_string()),
         SettingField::Responsive => (
             "Responsive",
             if cfg.responsive { "ON" } else { "OFF" }.to_string(),

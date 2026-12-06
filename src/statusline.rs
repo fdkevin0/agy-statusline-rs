@@ -12,8 +12,8 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::agy::db::{
-    query_session_snapshot_in, ActiveOrchestratorTurn, OrchestratorPhase, SessionMetadata,
-    SpeedReader,
+    query_conversation_snapshot_in, ActiveOrchestratorTurn, ConversationMetrics,
+    ConversationReader, OrchestratorPhase,
 };
 use crate::agy::model::{
     display_includes_effort, is_orchestrator_model_id, is_orchestrator_placeholder_label,
@@ -29,7 +29,7 @@ use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, is_pricing_fingerprint_fresh,
     lookup_cached_conversation_cost, maybe_spawn_pricing_sync_if_stale, pricing_cache_fingerprint,
-    read_parent_session_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
+    read_parent_conversation_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
     PricingCatalog, ScanBudget, SyncMode,
 };
 use crate::statusline::render::{write_statusline_with, RenderExtras};
@@ -115,7 +115,7 @@ pub struct WorkspaceInfo {
 /// Token breakdown for the latest turn under `context_window.current_usage`.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(default)]
-pub struct JsonUsage {
+pub struct CurrentUsage {
     /// Uncached input tokens.
     pub input_tokens: Option<i64>,
     /// Output tokens generated in the turn.
@@ -139,7 +139,7 @@ pub struct ContextWindow {
     /// Cumulative output tokens over the session.
     pub total_output_tokens: Option<u64>,
     /// Token breakdown for the most recent turn.
-    pub current_usage: Option<JsonUsage>,
+    pub current_usage: Option<CurrentUsage>,
 }
 
 /// Estimated session cost based on public model list pricing.
@@ -271,9 +271,9 @@ fn first_workspace_candidate(payload: &StatuslinePayload, prefer_project: bool) 
         .or_else(|| trimmed_non_empty(payload.cwd.as_deref()))
 }
 
-/// Returns the trimmed workspace directory path preferring `workspace.current_dir`,
-/// then `workspace.project_dir`, then top-level `cwd`.
-fn workspace_path(payload: &StatuslinePayload) -> Option<&str> {
+/// Returns the active working directory path preferring `workspace.current_dir`,
+/// then `workspace.project_dir`, then top-level `cwd` (used for Git/worktree probing).
+fn active_working_dir(payload: &StatuslinePayload) -> Option<&str> {
     first_workspace_candidate(payload, false)
 }
 
@@ -286,9 +286,9 @@ pub(crate) fn valid_cost_usd(payload: &StatuslinePayload) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// Returns the directory basename preferring `workspace.project_dir`,
-/// then `workspace.current_dir`, then top-level `cwd`.
-pub(crate) fn workspace_basename(payload: &StatuslinePayload) -> Option<&str> {
+/// Returns the project display basename preferring `workspace.project_dir`,
+/// then `workspace.current_dir`, then top-level `cwd` (used for `WidgetId::Directory`).
+pub(crate) fn project_display_name(payload: &StatuslinePayload) -> Option<&str> {
     let raw = first_workspace_candidate(payload, true)?;
     Path::new(raw)
         .file_name()
@@ -359,7 +359,7 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
             used_percentage: Some(42.5),
             total_input_tokens: Some(48_000),
             total_output_tokens: Some(4_200),
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(18_000),
                 output_tokens: Some(50),
                 cache_read_input_tokens: Some(200_000),
@@ -378,9 +378,9 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
     }
 }
 
-/// Builds sample SQLite session metadata used for live TUI preview and `doctor`.
-pub(crate) fn sample_preview_metadata() -> SessionMetadata {
-    SessionMetadata {
+/// Builds sample SQLite conversation metrics used for live TUI preview and `doctor`.
+pub(crate) fn sample_preview_metadata() -> ConversationMetrics {
+    ConversationMetrics {
         speed: Some(64.0),
         median_speed: Some(68.0),
         last_turn_speed: Some(72.0),
@@ -414,29 +414,29 @@ pub enum PricingSource<'a> {
     Effective(SyncMode),
 }
 
-/// Source of session SQLite metadata and conversation cost estimation.
+/// Source of conversation SQLite metrics and cost estimation.
 #[derive(Clone, Copy, Default)]
-pub enum SessionSource<'a> {
-    /// Isolated mode with no local session database.
+pub enum ConversationSource<'a> {
+    /// Isolated mode with no local conversation database.
     #[default]
     None,
     /// Local AGY CLI directory (`~/.gemini/antigravity-cli`) owning `conversations/*.db`.
     LocalDir(&'a Path),
-    /// Custom [`SpeedReader`] override for isolated unit tests.
-    Reader(&'a dyn SpeedReader),
+    /// Custom [`ConversationReader`] override for isolated unit tests.
+    Reader(&'a dyn ConversationReader),
 }
 
-impl std::fmt::Debug for SessionSource<'_> {
+impl std::fmt::Debug for ConversationSource<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::None => f.write_str("None"),
             Self::LocalDir(dir) => f.debug_tuple("LocalDir").field(dir).finish(),
-            Self::Reader(_) => f.write_str("Reader(<dyn SpeedReader>)"),
+            Self::Reader(_) => f.write_str("Reader(<dyn ConversationReader>)"),
         }
     }
 }
 
-impl<'a> SessionSource<'a> {
+impl<'a> ConversationSource<'a> {
     fn local_cli_dir(self) -> Option<&'a Path> {
         match self {
             Self::LocalDir(dir) => Some(dir),
@@ -457,8 +457,8 @@ pub enum QuotaFallbackMode {
 
 /// Explicit runtime dependencies for [`process_statusline`].
 pub struct StatuslineRuntime<'a> {
-    /// Session SQLite directory or custom metadata reader.
-    pub session: SessionSource<'a>,
+    /// Conversation SQLite directory or custom metrics reader.
+    pub conversations: ConversationSource<'a>,
     /// Git branch/worktree/diff probe.
     pub git_probe: &'a dyn GitProbe,
     /// Optional statusline cache directory (`models_dev_pricing.json`, `cost_<uuid>.pb`).
@@ -478,7 +478,7 @@ pub struct StatuslineRuntime<'a> {
 impl std::fmt::Debug for StatuslineRuntime<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StatuslineRuntime")
-            .field("session", &self.session)
+            .field("conversations", &self.conversations)
             .field("git_probe", &"<dyn GitProbe>")
             .field("cache_dir", &self.cache_dir)
             .field("pricing", &self.pricing)
@@ -492,9 +492,9 @@ impl std::fmt::Debug for StatuslineRuntime<'_> {
 
 impl<'a> StatuslineRuntime<'a> {
     /// Constructs an isolated runtime with a custom reader, no disk caches, and pricing disabled.
-    pub fn minimal(reader: &'a dyn SpeedReader, git_probe: &'a dyn GitProbe) -> Self {
+    pub fn minimal(reader: &'a dyn ConversationReader, git_probe: &'a dyn GitProbe) -> Self {
         Self {
-            session: SessionSource::Reader(reader),
+            conversations: ConversationSource::Reader(reader),
             git_probe,
             cache_dir: None,
             pricing: PricingSource::Disabled,
@@ -506,7 +506,7 @@ impl<'a> StatuslineRuntime<'a> {
     }
 }
 
-fn layout_needs_session_metadata(cfg: &LayoutConfig) -> bool {
+fn layout_needs_conversation_metrics(cfg: &LayoutConfig) -> bool {
     cfg.rows.iter().flatten().any(|w| {
         matches!(
             w,
@@ -924,7 +924,7 @@ fn probe_git(payload: &StatuslinePayload, git_probe: &dyn GitProbe, cfg: &Layout
     let needs_git = !explicit_non_git_vcs
         && (has_wt || (has_vcs && (cfg.show_git_diff || !payload_has_vcs_ref)));
     if needs_git {
-        workspace_path(payload).map_or_default(|dir| {
+        active_working_dir(payload).map_or_default(|dir| {
             let want_diff = cfg.show_git_diff && has_vcs;
             git_probe.probe(Path::new(dir), want_diff)
         })
@@ -954,20 +954,20 @@ impl CostCacheProbe {
     }
 }
 
-struct ResolvedSessionState {
-    meta: SessionMetadata,
-    unpriced_turns: u64,
+struct ResolvedConversationState {
+    metrics: ConversationMetrics,
+    estimated_cost: Option<ConversationCost>,
     resolved_model: Option<ResolvedModel>,
 }
 
-fn resolve_session_state(
+fn resolve_conversation_state(
     payload: &StatuslinePayload,
     runtime: &StatuslineRuntime<'_>,
     cfg: &LayoutConfig,
-) -> ResolvedSessionState {
+) -> ResolvedConversationState {
     let conv_id = trimmed_non_empty(payload.conversation_id.as_deref());
-    let cli_dir = runtime.session.local_cli_dir();
-    let needs_meta = layout_needs_session_metadata(cfg);
+    let cli_dir = runtime.conversations.local_cli_dir();
+    let needs_metrics = layout_needs_conversation_metrics(cfg);
     let wants_orch = layout_needs_model_or_quota(cfg)
         && payload
             .model
@@ -1021,22 +1021,28 @@ fn resolve_session_state(
     let needs_parent_cost_scan =
         cost_probe.needs_parent_scan() && runtime.cost_scan_budget.allows(0);
 
-    let (mut meta, live_turn, pre_scanned_parent) = match (runtime.session, conv_id) {
-        (SessionSource::LocalDir(dir), Some(cid)) if needs_meta || wants_live_orch => {
+    let (metrics, live_turn, pre_scanned_parent) = match (runtime.conversations, conv_id) {
+        (ConversationSource::LocalDir(dir), Some(cid)) if needs_metrics || wants_live_orch => {
             if needs_parent_cost_scan {
-                read_parent_session_snapshot_and_turns(dir, cid, needs_meta, wants_live_orch)
+                read_parent_conversation_snapshot_and_turns(
+                    dir,
+                    cid,
+                    needs_metrics,
+                    wants_live_orch,
+                )
             } else {
-                let (m, lt) = query_session_snapshot_in(dir, cid, needs_meta, wants_live_orch);
+                let (m, lt) =
+                    query_conversation_snapshot_in(dir, cid, needs_metrics, wants_live_orch);
                 (m, lt, None)
             }
         }
-        (SessionSource::Reader(reader), Some(cid)) if needs_meta => (
-            reader.session_metadata(cid),
+        (ConversationSource::Reader(reader), Some(cid)) if needs_metrics => (
+            reader.conversation_metrics(cid),
             ActiveOrchestratorTurn::default(),
             None,
         ),
         _ => (
-            SessionMetadata::default(),
+            ConversationMetrics::default(),
             ActiveOrchestratorTurn::default(),
             None,
         ),
@@ -1049,8 +1055,7 @@ fn resolve_session_state(
     let resolved_model =
         resolve_active_model(payload, orch_settings.as_ref(), active_turn.as_ref());
 
-    let mut unpriced_turns = 0u64;
-    let resolved_cost = match cost_probe {
+    let estimated_cost = match cost_probe {
         CostCacheProbe::Skipped => None,
         CostCacheProbe::Hit(cached) => cached,
         probe => cli_dir
@@ -1107,15 +1112,10 @@ fn resolve_session_state(
                 }
             }),
     };
-    if let Some(cost) = resolved_cost {
-        unpriced_turns = cost.unpriced_turns;
-        meta.estimated_cost_usd = cost.usd;
-        meta.estimated_subagent_cost_usd = cost.subagent_usd;
-    }
 
-    ResolvedSessionState {
-        meta,
-        unpriced_turns,
+    ResolvedConversationState {
+        metrics,
+        estimated_cost,
         resolved_model,
     }
 }
@@ -1126,15 +1126,15 @@ fn resolve_session_state(
 ///
 /// ```
 /// use std::path::Path;
-/// use agy_statusline::agy::db::{SessionMetadata, SpeedReader};
+/// use agy_statusline::agy::db::{ConversationMetrics, ConversationReader};
 /// use agy_statusline::sys::git::{GitInfo, GitProbe};
 /// use agy_statusline::config::layout::LayoutConfig;
 /// use agy_statusline::statusline::{process_statusline, StatuslineRuntime};
 ///
 /// struct FixedSpeed(Option<f64>);
-/// impl SpeedReader for FixedSpeed {
-///     fn session_metadata(&self, _id: &str) -> SessionMetadata {
-///         SessionMetadata { speed: self.0, ..Default::default() }
+/// impl ConversationReader for FixedSpeed {
+///     fn conversation_metrics(&self, _id: &str) -> ConversationMetrics {
+///         ConversationMetrics { speed: self.0, ..Default::default() }
 ///     }
 /// }
 /// struct NoopGit;
@@ -1164,7 +1164,7 @@ pub fn process_statusline<W: Write>(
 ) -> io::Result<()> {
     let payload: StatuslinePayload = serde_json::from_str(input).unwrap_or_default();
     let git_info = probe_git(&payload, runtime.git_probe, cfg);
-    let session_state = resolve_session_state(&payload, runtime, cfg);
+    let conv_state = resolve_conversation_state(&payload, runtime, cfg);
     let quota_state = resolve_statusline_quota_state(
         &payload,
         runtime.cache_dir,
@@ -1173,19 +1173,19 @@ pub fn process_statusline<W: Write>(
         cfg,
     );
     let extras = RenderExtras {
-        unpriced_turns: session_state.unpriced_turns,
+        estimated_cost: conv_state.estimated_cost,
         quota_override: quota_state.fallback_quota.as_ref(),
         quota_snapshot_ts: quota_state.fallback_snapshot_ts,
         quota_history: quota_state.history.as_ref(),
         plan_tier_override: quota_state.plan_tier_override.as_deref(),
         ai_credits_fallback: quota_state.ai_credits_fallback,
-        resolved_model: session_state.resolved_model.as_ref(),
+        resolved_model: conv_state.resolved_model.as_ref(),
         auto_compact_override: runtime.auto_compact_override,
     };
 
     write_statusline_with(
         &payload,
-        &session_state.meta,
+        &conv_state.metrics,
         &git_info,
         &extras,
         runtime.now_unix_secs,

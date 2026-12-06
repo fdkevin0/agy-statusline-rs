@@ -133,7 +133,7 @@ struct ModelUsage {
     #[prost(uint64, tag = "5")]
     cache_read_tokens: u64,
     #[prost(uint64, tag = "9")]
-    thinking_output_tokens: u64,
+    thinking_tokens: u64,
     #[prost(uint64, tag = "10")]
     response_output_tokens: u64,
 }
@@ -260,7 +260,7 @@ pub(crate) fn build_gen_blob(spec: TestGenSpec<'_>) -> Vec<u8> {
                 input_tokens: spec.input_tok,
                 output_tokens: spec.output_tok,
                 cache_read_tokens: spec.cache_read_tok,
-                thinking_output_tokens: spec.thinking_tok,
+                thinking_tokens: spec.thinking_tok,
                 response_output_tokens: spec.resp_out_tok,
             }),
             chat_start_metadata: Some(ChatStartMetadata {

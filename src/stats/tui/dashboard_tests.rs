@@ -431,7 +431,7 @@ fn dashboard_mouse_clicks_controls_heatmap_headers_and_footer() {
         ),
         36,
     );
-    assert!(!screen.state.heatmap_visible(36));
+    assert!(!screen.state.is_heatmap_visible(36));
     let ref_btn = screen
         .hit_map
         .footer

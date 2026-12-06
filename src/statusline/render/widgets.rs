@@ -9,11 +9,11 @@ use crate::agy::db::{OrchestratorPhase, RetryAnomalySummary};
 use crate::agy::protobuf::RetryStatusClass;
 use crate::config::layout::{GlyphMode, WidgetId};
 use crate::statusline::metrics::{
-    format_quota_pct, CreditSeverity, CreditView, QuotaCapacity, QuotaSeverity, QuotaView,
+    format_quota_pct, CreditSeverity, CreditView, QuotaCapacity, QuotaSeverity, QuotaWindowView,
 };
 use crate::statusline::theme::Palette;
 use crate::statusline::{
-    single_active_subagent_label, subagent_count, workspace_basename, ModelEffort, ResolvedModel,
+    project_display_name, single_active_subagent_label, subagent_count, ModelEffort, ResolvedModel,
     StatuslinePayload,
 };
 use crate::sys::fmt::{
@@ -49,7 +49,7 @@ impl Renderer<'_> {
             | WidgetId::Session
             | WidgetId::Transcript => self.render_session_widget(widget, payload, ctx),
             WidgetId::Directory | WidgetId::Vcs | WidgetId::Worktree => {
-                self.render_vcs_widget(widget, payload, ctx)
+                self.render_workspace_and_vcs_widget(widget, payload, ctx)
             }
             WidgetId::CtxBar
             | WidgetId::CtxPct
@@ -268,7 +268,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn render_vcs_widget(
+    fn render_workspace_and_vcs_widget(
         &self,
         widget: WidgetId,
         payload: &StatuslinePayload,
@@ -279,7 +279,7 @@ impl Renderer<'_> {
 
         match widget {
             WidgetId::Directory => {
-                let dir = sanitize_inline_text(workspace_basename(payload)?);
+                let dir = sanitize_inline_text(project_display_name(payload)?);
                 if dir.is_empty() {
                     return None;
                 }
@@ -479,7 +479,7 @@ impl Renderer<'_> {
                 Some(Segment::plain(widget, text, fg, bold))
             }
             WidgetId::CacheRead => ctx.cache.map(|(_, read)| {
-                let mut buf = format!("{} ", glyphs.reset);
+                let mut buf = format!("{} ", glyphs.cache_read);
                 format_tokens(read, &mut buf);
                 Segment::plain(widget, buf, pal.cache, false)
             }),
@@ -632,7 +632,7 @@ impl Renderer<'_> {
     fn render_quota_widget(
         &self,
         widget: WidgetId,
-        view: Option<&QuotaView>,
+        view: Option<&QuotaWindowView>,
         fallback_label: &str,
         ctx: &RenderContext<'_>,
     ) -> Option<Segment> {

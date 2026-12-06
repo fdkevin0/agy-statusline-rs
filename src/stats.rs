@@ -17,8 +17,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub use metric::{
-    ConversationSort, ConversationSortField, MetricValue, SortDir, StatsMetric, StatsTuiPrefs,
-    TurnSort, TurnSortField,
+    ConversationSort, ConversationSortField, MetricValue, SortDir, StatsMetric, TuiPrefs, TurnSort,
+    TurnSortField,
 };
 pub use model::*;
 pub(crate) use pricing::{
@@ -28,7 +28,7 @@ pub(crate) use pricing::{
 pub use pricing::{run_pricing_command, PricingAction, PricingCatalog, SyncMode};
 pub(crate) use scan::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
-    read_parent_session_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
+    read_parent_conversation_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
 };
 pub use scan::{
     run_clean_empty_conversations_command, CleanEmptyMode, CleanEmptyOptions, ScanBudget,

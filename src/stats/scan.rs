@@ -18,7 +18,7 @@ pub(in crate::stats) use conversation::{
 pub use cost_cache::ScanBudget;
 pub(crate) use cost_cache::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
-    read_parent_session_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
+    read_parent_conversation_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
 };
 pub(crate) use global_cache::STATS_SCAN_CACHE_FILE;
 
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
 use super::SqliteStats;
 use crate::agy::db::{
-    compute_median, db_file_fingerprint, list_safe_session_dbs_in_dir, read_db_with_seqlock,
+    compute_median, db_file_fingerprint, list_safe_conversation_dbs_in_dir, read_db_with_seqlock,
     DbFileFingerprint,
 };
 use crate::agy::protobuf::{
@@ -69,7 +69,7 @@ pub(super) struct PbDbFingerprint {
     #[prost(uint32, tag = "4")]
     pub(super) db_ctime_nanos: u32,
     #[prost(uint64, tag = "5")]
-    pub(super) db_size: u64,
+    pub(super) db_size_bytes: u64,
     #[prost(uint32, optional, tag = "6")]
     pub(super) change_counter: Option<u32>,
     #[prost(int64, tag = "7")]
@@ -81,7 +81,7 @@ pub(super) struct PbDbFingerprint {
     #[prost(uint32, tag = "10")]
     pub(super) wal_ctime_nanos: u32,
     #[prost(uint64, tag = "11")]
-    pub(super) wal_size: u64,
+    pub(super) wal_size_bytes: u64,
 }
 
 impl From<DbFileFingerprint> for PbDbFingerprint {
@@ -91,31 +91,31 @@ impl From<DbFileFingerprint> for PbDbFingerprint {
             db_mtime_nanos: fp.db_mtime_nanos,
             db_ctime_secs: fp.db_ctime_secs,
             db_ctime_nanos: fp.db_ctime_nanos,
-            db_size: fp.db_size,
+            db_size_bytes: fp.db_size_bytes,
             change_counter: fp.change_counter,
             wal_mtime_secs: fp.wal_mtime_secs,
             wal_mtime_nanos: fp.wal_mtime_nanos,
             wal_ctime_secs: fp.wal_ctime_secs,
             wal_ctime_nanos: fp.wal_ctime_nanos,
-            wal_size: fp.wal_size,
+            wal_size_bytes: fp.wal_size_bytes,
         }
     }
 }
 
-impl PbDbFingerprint {
-    pub(super) fn into_domain(self) -> DbFileFingerprint {
-        DbFileFingerprint {
-            db_mtime_secs: self.db_mtime_secs,
-            db_mtime_nanos: self.db_mtime_nanos,
-            db_ctime_secs: self.db_ctime_secs,
-            db_ctime_nanos: self.db_ctime_nanos,
-            db_size: self.db_size,
-            change_counter: self.change_counter,
-            wal_mtime_secs: self.wal_mtime_secs,
-            wal_mtime_nanos: self.wal_mtime_nanos,
-            wal_ctime_secs: self.wal_ctime_secs,
-            wal_ctime_nanos: self.wal_ctime_nanos,
-            wal_size: self.wal_size,
+impl From<PbDbFingerprint> for DbFileFingerprint {
+    fn from(pb: PbDbFingerprint) -> Self {
+        Self {
+            db_mtime_secs: pb.db_mtime_secs,
+            db_mtime_nanos: pb.db_mtime_nanos,
+            db_ctime_secs: pb.db_ctime_secs,
+            db_ctime_nanos: pb.db_ctime_nanos,
+            db_size_bytes: pb.db_size_bytes,
+            change_counter: pb.change_counter,
+            wal_mtime_secs: pb.wal_mtime_secs,
+            wal_mtime_nanos: pb.wal_mtime_nanos,
+            wal_ctime_secs: pb.wal_ctime_secs,
+            wal_ctime_nanos: pb.wal_ctime_nanos,
+            wal_size_bytes: pb.wal_size_bytes,
         }
     }
 }
@@ -260,9 +260,9 @@ pub(super) struct RawTurn {
     pub(super) native_cost_usd: Option<f64>,
     pub(super) decode_speed: Option<f64>,
     pub(super) ttft_secs: Option<f64>,
-    pub(super) id_11: Option<String>,
-    pub(super) id_12: Option<String>,
-    pub(super) id_7: Option<String>,
+    pub(super) response_id: Option<String>,
+    pub(super) message_id: Option<String>,
+    pub(super) request_id: Option<String>,
 }
 
 pub(super) fn has_billable_tokens(
@@ -295,7 +295,7 @@ impl RawTurn {
     }
 
     fn has_any_identity(&self) -> bool {
-        self.id_11.is_some() || self.id_12.is_some() || self.id_7.is_some()
+        self.response_id.is_some() || self.message_id.is_some() || self.request_id.is_some()
     }
 }
 
@@ -315,9 +315,9 @@ impl TurnIdentities for RawTurn {
 
     fn identity_keys(&self) -> [Option<Self::Key<'_>>; 3] {
         [
-            trimmed_non_empty(self.id_11.as_deref()).map(|s| (11, s)),
-            trimmed_non_empty(self.id_12.as_deref()).map(|s| (12, s)),
-            trimmed_non_empty(self.id_7.as_deref()).map(|s| (7, s)),
+            trimmed_non_empty(self.response_id.as_deref()).map(|s| (11, s)),
+            trimmed_non_empty(self.message_id.as_deref()).map(|s| (12, s)),
+            trimmed_non_empty(self.request_id.as_deref()).map(|s| (7, s)),
         ]
     }
 }
@@ -394,9 +394,9 @@ pub(super) struct TurnMergeTarget<'a, S, I> {
     pub(super) response_model: &'a mut S,
     pub(super) model_display_name: &'a mut S,
     pub(super) native_cost_usd: &'a mut Option<f64>,
-    pub(super) id_11: &'a mut I,
-    pub(super) id_12: &'a mut I,
-    pub(super) id_7: &'a mut I,
+    pub(super) response_id: &'a mut I,
+    pub(super) message_id: &'a mut I,
+    pub(super) request_id: &'a mut I,
 }
 
 /// Owned source values of the common billable/model/identity fields merged into [`TurnMergeTarget`].
@@ -409,9 +409,9 @@ pub(super) struct TurnMergeSource<S, I> {
     pub(super) response_model: S,
     pub(super) model_display_name: S,
     pub(super) native_cost_usd: Option<f64>,
-    pub(super) id_11: I,
-    pub(super) id_12: I,
-    pub(super) id_7: I,
+    pub(super) response_id: I,
+    pub(super) message_id: I,
+    pub(super) request_id: I,
 }
 
 /// Model-string slot abstraction shared by [`RawTurn`] (`Option<String>`) and `CostTurn`
@@ -470,14 +470,14 @@ pub(super) fn merge_turn_core<S: ModelNameSlot, I>(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    if is_absent_id(dst.id_11) {
-        *dst.id_11 = other.id_11;
+    if is_absent_id(dst.response_id) {
+        *dst.response_id = other.response_id;
     }
-    if is_absent_id(dst.id_12) {
-        *dst.id_12 = other.id_12;
+    if is_absent_id(dst.message_id) {
+        *dst.message_id = other.message_id;
     }
-    if is_absent_id(dst.id_7) {
-        *dst.id_7 = other.id_7;
+    if is_absent_id(dst.request_id) {
+        *dst.request_id = other.request_id;
     }
 }
 
@@ -492,9 +492,9 @@ fn merge_raw_turn(dst: &mut RawTurn, other: RawTurn) {
             response_model: &mut dst.response_model,
             model_display_name: &mut dst.model_display_name,
             native_cost_usd: &mut dst.native_cost_usd,
-            id_11: &mut dst.id_11,
-            id_12: &mut dst.id_12,
-            id_7: &mut dst.id_7,
+            response_id: &mut dst.response_id,
+            message_id: &mut dst.message_id,
+            request_id: &mut dst.request_id,
         },
         TurnMergeSource {
             input_tokens: other.input_tokens,
@@ -505,9 +505,9 @@ fn merge_raw_turn(dst: &mut RawTurn, other: RawTurn) {
             response_model: other.response_model,
             model_display_name: other.model_display_name,
             native_cost_usd: other.native_cost_usd,
-            id_11: other.id_11,
-            id_12: other.id_12,
-            id_7: other.id_7,
+            response_id: other.response_id,
+            message_id: other.message_id,
+            request_id: other.request_id,
         },
         &(),
         Option::is_none,
@@ -628,13 +628,13 @@ impl RawTurn {
             cache_read_tokens: attempt.cache_read_tokens,
             cache_write_tokens: attempt.cache_write_tokens,
             output_tokens: attempt.output_tokens,
-            thinking_tokens: attempt.thinking_output_tokens,
+            thinking_tokens: attempt.thinking_tokens,
             native_cost_usd: None,
             decode_speed: None,
             ttft_secs: None,
-            id_11: attempt.identity.id_11,
-            id_12: attempt.identity.id_12,
-            id_7: attempt.identity.id_7,
+            response_id: attempt.identity.response_id,
+            message_id: attempt.identity.message_id,
+            request_id: attempt.identity.request_id,
         }
     }
 }
@@ -649,7 +649,7 @@ fn discover_sqlite_db_targets(roots: &[(&'static str, PathBuf)]) -> Vec<DbTarget
         if !is_real_dir(&conv_dir) {
             continue;
         }
-        let Ok(dbs) = list_safe_session_dbs_in_dir(&conv_dir) else {
+        let Ok(dbs) = list_safe_conversation_dbs_in_dir(&conv_dir) else {
             continue;
         };
         for db in dbs {
@@ -871,13 +871,13 @@ fn scan_gen_metadata_table(
             cache_read_tokens: rec.cache_read_tokens,
             cache_write_tokens: rec.cache_write_tokens,
             output_tokens: rec.output_tokens,
-            thinking_tokens: rec.thinking_output_tokens,
+            thinking_tokens: rec.thinking_tokens,
             native_cost_usd: rec.model_cost_usd,
             decode_speed,
             ttft_secs: rec.ttft_secs,
-            id_11: rec.identity.id_11,
-            id_12: rec.identity.id_12,
-            id_7: rec.identity.id_7,
+            response_id: rec.identity.response_id,
+            message_id: rec.identity.message_id,
+            request_id: rec.identity.request_id,
         };
         if main_turn.has_signal() {
             out.turns.push(main_turn);
