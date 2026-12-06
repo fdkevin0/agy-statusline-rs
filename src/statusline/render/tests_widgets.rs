@@ -501,6 +501,7 @@ fn subagents_label_drops_before_quota_reset_timer() {
             subagents: Some(vec![SubagentInfo {
                 name: None,
                 role: Some("Codebase Researcher".to_string()),
+                model: None,
                 status: Some("running".to_string()),
             }]),
             terminal_width: Some(width),

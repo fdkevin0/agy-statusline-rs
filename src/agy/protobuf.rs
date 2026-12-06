@@ -429,6 +429,9 @@ pub fn classify_retry_attempt(
             &[
                 "resource_exhausted",
                 "quota reached",
+                "usage limit reached",
+                "prepaid ai credits are empty",
+                "prepaid balance is insufficient",
                 "rate limit",
                 "rate-limit",
                 "rate_limit",
@@ -1673,6 +1676,24 @@ mod tests {
         assert_eq!(
             classify_retry_attempt(Some("rate-limit exceeded"), 0),
             (RetryStatusClass::RateLimit429, Some(429))
+        );
+        assert_eq!(
+            classify_retry_attempt(Some("5-hour usage limit reached"), 0),
+            (RetryStatusClass::RateLimit429, Some(429)),
+            "AGY 1.5.25 5-hour usage limit error must classify as RateLimit429"
+        );
+        assert_eq!(
+            classify_retry_attempt(Some("Organization prepaid AI credits are empty"), 0),
+            (RetryStatusClass::RateLimit429, Some(429)),
+            "AGY 1.5.17/1.5.25 empty org prepaid credits error must classify as RateLimit429"
+        );
+        assert_eq!(
+            classify_retry_attempt(
+                Some("Your organization's prepaid balance is insufficient"),
+                0
+            ),
+            (RetryStatusClass::RateLimit429, Some(429)),
+            "AGY 1.5.25 insufficient org prepaid balance error must classify as RateLimit429"
         );
         assert!(!is_foreign_cascade_id(
             Some("AAAA1111-1111-4111-8111-111111111111"),

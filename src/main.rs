@@ -30,7 +30,7 @@ use agy_statusline::stats::{
 };
 use agy_statusline::statusline::git::SystemGitProbe;
 use agy_statusline::statusline::{
-    process_statusline, PricingSource, SessionSource, StatuslineRuntime,
+    process_statusline, PricingSource, QuotaFallbackMode, SessionSource, StatuslineRuntime,
 };
 use agy_statusline::unix_now_secs;
 
@@ -573,6 +573,8 @@ fn main() -> ExitCode {
     };
     let agy_cli_dir = resolve_agy_cli_dir();
     let auto_compact_override = env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE").ok();
+    let gemini_api_key_set =
+        env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let runtime = StatuslineRuntime {
         session: agy_cli_dir
             .as_deref()
@@ -583,6 +585,11 @@ fn main() -> ExitCode {
         now_unix_secs: unix_now_secs(),
         cost_scan_budget: ScanBudget::Deadline(Instant::now() + STATUSLINE_COST_SCAN_BUDGET),
         auto_compact_override: auto_compact_override.as_deref(),
+        quota_fallback: if gemini_api_key_set {
+            QuotaFallbackMode::SuppressApiKeySession
+        } else {
+            QuotaFallbackMode::AllowCached
+        },
     };
     let mut stdout = io::stdout().lock();
     run_statusline_guarded(&input, &runtime, &cfg, &mut stdout)

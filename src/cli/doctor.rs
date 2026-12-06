@@ -11,12 +11,15 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::agy::db::{is_safe_sqlite_file, is_valid_uuid};
-use crate::agy::hub::{fetch_or_load_quota_snapshot, HubQuotaResult};
+use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
 use crate::agy::paths::{resolve_agy_daemon_dirs, resolve_agy_roots};
 use crate::agy::quota::view::{
-    format_quota_pct, summarize_quota_pools_with_history, CreditSeverity, QuotaView,
+    classify_credit_severity, format_quota_pct, summarize_quota_snapshot, CreditSeverity,
+    QuotaCapacity, QuotaView,
 };
-use crate::agy::quota::{inspect_quota_snapshot_file, SnapshotFileState};
+use crate::agy::quota::{
+    inspect_quota_snapshot_file, is_primary_ai_credits_key, SnapshotFileState,
+};
 use crate::agy::settings::read_settings_object;
 use crate::config::layout::{try_load_layout_config, LayoutConfig};
 use crate::stats::{inspect_pricing_cache, MODELS_DEV_CACHE_FILE};
@@ -36,6 +39,7 @@ struct DoctorEnv<'a> {
     daemon_dirs: Vec<PathBuf>,
     cache_dir: Option<&'a Path>,
     path_env: Option<&'a OsStr>,
+    gemini_api_key_set: bool,
     now_unix_secs: u64,
     preview_width: usize,
     no_color: bool,
@@ -48,6 +52,7 @@ impl Default for DoctorEnv<'_> {
             daemon_dirs: Vec::new(),
             cache_dir: None,
             path_env: None,
+            gemini_api_key_set: false,
             now_unix_secs: 0,
             preview_width: DEFAULT_PREVIEW_WIDTH,
             no_color: false,
@@ -209,9 +214,9 @@ fn probe_tool_presence(tool: &str, path_env: Option<&OsStr>) -> &'static str {
 }
 
 fn format_quota_window_brief(view: &QuotaView) -> String {
-    let metric = match view.remaining_amount {
-        Some(amt) => amt.to_string(),
-        None => format_quota_pct(view.remaining_pct),
+    let metric = match view.capacity {
+        QuotaCapacity::Credits(amt) => amt.to_string(),
+        QuotaCapacity::Percent { remaining_pct, .. } => format_quota_pct(remaining_pct),
     };
     let mut out = format!("{} {metric}", view.label);
     if let Some(ref reset) = view.reset_compact {
@@ -231,14 +236,26 @@ fn format_credit_severity_tag(severity: CreditSeverity) -> &'static str {
 }
 
 fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result<()> {
+    let usage_fallback = agy_usage_fallback_for(env.gemini_api_key_set, env.path_env);
     let hub_result: Option<HubQuotaResult> =
-        if !env.daemon_dirs.is_empty() || env.cache_dir.is_some() {
-            fetch_or_load_quota_snapshot(&env.daemon_dirs, env.cache_dir, env.now_unix_secs, false)
+        if !env.daemon_dirs.is_empty() || env.cache_dir.is_some() || env.path_env.is_some() {
+            fetch_or_load_quota_snapshot_with(
+                &env.daemon_dirs,
+                env.cache_dir,
+                env.now_unix_secs,
+                false,
+                usage_fallback,
+            )
         } else {
             None
         };
 
     let Some(res) = hub_result else {
+        let missing_msg = if env.gemini_api_key_set {
+            "skipped agy usage (GEMINI_API_KEY active), no cached snapshot"
+        } else {
+            "no active Hub daemon, no cached snapshot"
+        };
         let detail = match env.cache_dir.map(inspect_quota_snapshot_file) {
             Some(SnapshotFileState::Symlink) => "snapshot symlink (ignored)".to_string(),
             Some(SnapshotFileState::NotAFile) => "snapshot not a file".to_string(),
@@ -247,7 +264,10 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
                 format!("snapshot invalid: {}", sanitize_inline_text(&msg))
             }
             Some(SnapshotFileState::Missing | SnapshotFileState::Loaded(_)) => {
-                "no active Hub daemon, no cached snapshot".to_string()
+                missing_msg.to_string()
+            }
+            None if env.gemini_api_key_set => {
+                "skipped agy usage (GEMINI_API_KEY active), cache dir unavailable".to_string()
             }
             None => "no active Hub daemon, cache dir unavailable".to_string(),
         };
@@ -264,7 +284,7 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
             format_duration_compact(age_secs)
         )
     } else {
-        "live Hub RPC (fresh)".to_string()
+        format!("live {} (fresh)", snap.source.live_label())
     };
 
     let mut header_parts = vec![source_desc];
@@ -272,7 +292,7 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
         header_parts.push(format!("tier={}", sanitize_inline_text(&tier)));
     }
     if let Some(credits) = snap.ai_credits {
-        let sev = crate::statusline::metrics::classify_credit_severity(credits);
+        let sev = classify_credit_severity(credits);
         header_parts.push(format!(
             "credits={credits}{}",
             format_credit_severity_tag(sev)
@@ -280,8 +300,7 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
     }
     writeln!(out, "Quota:    {}", header_parts.join(" · "))?;
 
-    let summary =
-        summarize_quota_pools_with_history(&snap.quota, Some(&snap.history), env.now_unix_secs);
+    let summary = summarize_quota_snapshot(snap, env.now_unix_secs);
     let mut pool_parts = Vec::new();
     for pool in &summary.pools {
         let mut windows = Vec::new();
@@ -296,11 +315,8 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
         }
     }
     for credit in &summary.credits {
-        // Avoid duplicating `google_one_ai` when already displayed in the `Quota:` header.
-        if snap.ai_credits.is_some()
-            && (credit.key.eq_ignore_ascii_case("google_one_ai")
-                || credit.key.eq_ignore_ascii_case("ai_credits"))
-        {
+        // Avoid duplicating `google_one_ai`/`ai_credits` when already displayed in the `Quota:` header.
+        if snap.ai_credits.is_some() && is_primary_ai_credits_key(&credit.key) {
             continue;
         }
         pool_parts.push(format!(
@@ -474,11 +490,14 @@ pub fn run_doctor<W: Write>(
         .map_or(DEFAULT_PREVIEW_WIDTH, |(w, _)| {
             usize::from(w).clamp(40, 120)
         });
+    let gemini_api_key_set =
+        std::env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let doctor_env = DoctorEnv {
         roots: collect_doctor_roots(settings_path),
         daemon_dirs: resolve_agy_daemon_dirs(),
         cache_dir,
         path_env,
+        gemini_api_key_set,
         now_unix_secs: unix_now_secs(),
         preview_width,
         no_color,
@@ -515,6 +534,7 @@ mod tests {
             daemon_dirs: Vec::new(),
             cache_dir: Some(&cache_dir),
             path_env: None,
+            gemini_api_key_set: false,
             now_unix_secs: 1_700_000_000,
             preview_width: DEFAULT_PREVIEW_WIDTH,
             no_color: true,
@@ -592,6 +612,7 @@ mod tests {
             daemon_dirs: Vec::new(),
             cache_dir: None,
             path_env: Some(path_env.as_os_str()),
+            gemini_api_key_set: false,
             now_unix_secs: 1_700_000_000,
             preview_width: DEFAULT_PREVIEW_WIDTH,
             no_color: true,
@@ -852,6 +873,7 @@ mod tests {
             daemon_dirs: Vec::new(),
             cache_dir: Some(&cache_dir),
             path_env: Some(path_env.as_os_str()),
+            gemini_api_key_set: false,
             now_unix_secs: 1_700_000_000,
             preview_width: DEFAULT_PREVIEW_WIDTH,
             no_color: true,
@@ -865,13 +887,102 @@ mod tests {
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Tools:    git=found · curl=not found"));
-        assert!(text.contains("Sessions (cli):"));
-        assert!(text.contains("Sessions (desktop):"));
-        assert!(text.contains("found, 1 session .db file"));
         assert!(
-            text.contains("Quota:    cached hub rpc (2m ago) · tier=Ultra 5x · credits=25 [low]")
+            text.contains("Tools:    git=found · curl=not found"),
+            "missing tools summary: {text}"
         );
-        assert!(text.contains("Pools:    Gemini 5h 80% (2h) · Claude/3P 3p 5h 50% (1h)"));
+        assert!(
+            text.contains("Sessions (cli):"),
+            "missing cli sessions line: {text}"
+        );
+        assert!(
+            text.contains("Sessions (desktop):"),
+            "missing desktop sessions line: {text}"
+        );
+        assert!(
+            text.contains("found, 1 session .db file"),
+            "missing session db count: {text}"
+        );
+        assert!(
+            text.contains("Quota:    cached hub rpc (2m ago) · tier=Ultra 5x · credits=25 [low]"),
+            "missing quota header: {text}"
+        );
+        assert!(
+            text.contains("Pools:    Gemini 5h 80% (1h58m) · Claude/3P 3p 5h 50% (58m)"),
+            "expected snapshot-aged countdowns in pools line: {text}"
+        );
+    }
+
+    #[test]
+    fn doctor_prefers_live_reset_time_over_stale_reset_in_seconds_and_skips_agy_usage_for_api_key()
+    {
+        use std::collections::BTreeMap;
+
+        use crate::agy::quota::{save_quota_snapshot, QuotaSnapshot, QuotaSource};
+        use crate::statusline::QuotaBucket;
+
+        // 2026-11-18T12:00:00Z == 1_795_003_200.
+        let now = 1_795_003_200u64 - 3_600;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("cache");
+        let snap = QuotaSnapshot {
+            updated_at: now - 3_600,
+            source: QuotaSource::Stdin,
+            quota: BTreeMap::from([(
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.75),
+                    // Stale 5h countdown captured earlier; absolute reset_time is only 1h from now.
+                    reset_in_seconds: Some(18_000),
+                    reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        save_quota_snapshot(&cache_dir, &snap).expect("save snapshot");
+
+        let doctor_env = DoctorEnv {
+            cache_dir: Some(&cache_dir),
+            now_unix_secs: now,
+            no_color: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        run_doctor_with(
+            &dir.path().join("config.json"),
+            &dir.path().join("settings.json"),
+            &doctor_env,
+            &mut out,
+        )
+        .expect("run_doctor_with");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("Pools:    Gemini 5h 75% (1h)"),
+            "doctor must compute live countdown from reset_time rather than frozen reset_in_seconds: {text}"
+        );
+
+        // With GEMINI_API_KEY active and no cached snapshot, doctor reports skipped agy usage cleanly.
+        let empty_cache = dir.path().join("empty_cache");
+        let api_key_env = DoctorEnv {
+            cache_dir: Some(&empty_cache),
+            gemini_api_key_set: true,
+            now_unix_secs: now,
+            no_color: true,
+            ..Default::default()
+        };
+        let mut out_api = Vec::new();
+        run_doctor_with(
+            &dir.path().join("config.json"),
+            &dir.path().join("settings.json"),
+            &api_key_env,
+            &mut out_api,
+        )
+        .expect("run_doctor_with under GEMINI_API_KEY");
+        let text_api = String::from_utf8(out_api).expect("utf8");
+        assert!(
+            text_api.contains("skipped agy usage (GEMINI_API_KEY active)"),
+            "doctor should note skipped agy usage when GEMINI_API_KEY is active: {text_api}"
+        );
     }
 }

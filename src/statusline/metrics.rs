@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 pub(crate) use crate::agy::quota::view::{
     classify_credit_severity, format_quota_pct, resolve_primary_credit_from_map, CreditSeverity,
-    CreditView, QuotaView,
+    CreditView, QuotaCapacity, QuotaSeverity, QuotaView,
 };
 #[cfg(test)]
 use crate::agy::quota::view::{
@@ -106,11 +106,12 @@ pub(crate) fn resolve_effective_context_limit(
 }
 
 /// Resolves both the active short-window (`< 24h`) and multi-day (`>= 24h`) quota buckets
-/// against an explicit `quota` map and optional sample `history`.
+/// against an explicit `quota` map, `snapshot_ts`, and optional sample `history`.
 pub(crate) fn resolve_quota_views_for_map(
     model: Option<&ResolvedModel>,
     quota: &BTreeMap<String, QuotaBucket>,
     history: Option<&BTreeMap<String, BucketHistory>>,
+    snapshot_ts: u64,
     now_unix_secs: u64,
 ) -> (Option<QuotaView>, Option<QuotaView>) {
     crate::agy::quota::view::resolve_quota_views_for_model(
@@ -118,6 +119,7 @@ pub(crate) fn resolve_quota_views_for_map(
         model.and_then(|m| m.display_name.as_deref()),
         quota,
         history,
+        snapshot_ts,
         now_unix_secs,
     )
 }
@@ -138,8 +140,53 @@ mod tests {
     ) -> (Option<QuotaView>, Option<QuotaView>) {
         let model = payload.model.as_ref().and_then(ResolvedModel::from_payload);
         payload.quota.as_ref().map_or((None, None), |q| {
-            resolve_quota_views_for_map(model.as_ref(), q, None, now_unix_secs)
+            resolve_quota_views_for_map(model.as_ref(), q, None, now_unix_secs, now_unix_secs)
         })
+    }
+
+    fn pct_of(view: &QuotaView) -> f64 {
+        match view.capacity {
+            QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct,
+            QuotaCapacity::Credits(amt) => panic!("expected Percent capacity, got Credits({amt})"),
+        }
+    }
+
+    fn credits_of(view: &QuotaView) -> Option<i64> {
+        match view.capacity {
+            QuotaCapacity::Credits(amt) => Some(amt),
+            QuotaCapacity::Percent { .. } => None,
+        }
+    }
+
+    fn pace_behind_of(view: &QuotaView) -> bool {
+        match view.capacity {
+            QuotaCapacity::Percent { pace_behind, .. } => pace_behind,
+            QuotaCapacity::Credits(_) => false,
+        }
+    }
+
+    fn will_exhaust_of(view: &QuotaView) -> bool {
+        match view.capacity {
+            QuotaCapacity::Percent {
+                will_exhaust_before_reset,
+                ..
+            } => will_exhaust_before_reset,
+            QuotaCapacity::Credits(_) => false,
+        }
+    }
+
+    fn burn_rate_of(view: &QuotaView) -> Option<f64> {
+        match view.capacity {
+            QuotaCapacity::Percent { burn, .. } => burn.burn_rate_pct_per_hr,
+            QuotaCapacity::Credits(_) => None,
+        }
+    }
+
+    fn eta_secs_of(view: &QuotaView) -> Option<i64> {
+        match view.capacity {
+            QuotaCapacity::Percent { burn, .. } => burn.eta_secs,
+            QuotaCapacity::Credits(_) => None,
+        }
     }
 
     fn resolve_quota_5h_at(payload: &StatuslinePayload, now_unix_secs: u64) -> Option<QuotaView> {
@@ -265,14 +312,14 @@ mod tests {
         };
         let q5 = resolve_quota_5h_at(&acme_payload, 0).unwrap();
         assert_eq!(q5.label, "5h");
-        assert!((q5.remaining_pct - 40.0).abs() < 1e-6);
+        assert!((pct_of(&q5) - 40.0).abs() < 1e-6);
         assert_eq!(q5.reset_compact.as_deref(), Some("4h"));
-        assert!(q5.pace_behind);
+        assert!(pace_behind_of(&q5));
 
         let qw = resolve_quota_weekly_at(&acme_payload, 0).unwrap();
         assert_eq!(qw.label, "tier1");
         assert_eq!(qw.reset_compact.as_deref(), Some("6d11h"));
-        assert!(!qw.pace_behind);
+        assert!(!pace_behind_of(&qw));
 
         let third_party_payload = StatuslinePayload {
             model: Some(ModelInfo {
@@ -286,7 +333,7 @@ mod tests {
         let q3p = resolve_quota_5h_at(&third_party_payload, 0).unwrap();
         assert_eq!(q3p.label, "3p 5h");
         assert_eq!(q3p.reset_compact.as_deref(), Some("3h10m"));
-        assert!(!q3p.pace_behind);
+        assert!(!pace_behind_of(&q3p));
     }
 
     #[test]
@@ -348,11 +395,11 @@ mod tests {
 
         let q5 = resolve_quota_5h_at(&payload, now).unwrap();
         assert_eq!(q5.reset_compact.as_deref(), Some("4h"));
-        assert!(q5.pace_behind);
+        assert!(pace_behind_of(&q5));
 
         let qw = resolve_quota_weekly_at(&payload, now).unwrap();
         assert_eq!(qw.reset_compact.as_deref(), Some("4h"));
-        assert!(!qw.pace_behind);
+        assert!(!pace_behind_of(&qw));
     }
 
     #[test]
@@ -379,12 +426,13 @@ mod tests {
                 ..Default::default()
             },
         );
+        // Zero relative reset_in_seconds without reset_time renders without timer.
         quota.insert(
             "acme-weekly".to_string(),
             QuotaBucket {
                 remaining_fraction: Some(0.10),
                 reset_in_seconds: Some(0),
-                reset_time: Some("2099-01-01T00:00:00Z".to_string()),
+                reset_time: None,
                 ..Default::default()
             },
         );
@@ -405,13 +453,13 @@ mod tests {
 
         let q5 = resolve_quota_5h_at(&payload, now).unwrap();
         assert_eq!(q5.label, "5h");
-        assert!((q5.remaining_pct - 10.0).abs() < 1e-6);
+        assert!((pct_of(&q5) - 10.0).abs() < 1e-6);
         assert_eq!(q5.reset_compact, None);
-        assert!(!q5.pace_behind);
+        assert!(!pace_behind_of(&q5));
 
         let qw = resolve_quota_weekly_at(&payload, now).unwrap();
         assert_eq!(qw.reset_compact, None);
-        assert!(!qw.pace_behind);
+        assert!(!pace_behind_of(&qw));
 
         // When only an expired bucket exists, quota view resolves to None.
         let expired_only = StatuslinePayload {
@@ -518,7 +566,7 @@ mod tests {
         };
         let g5 = resolve_quota_5h_at(&unknown_3p, 0).unwrap();
         assert_eq!(g5.label, "3p 5h");
-        assert_eq!(format_quota_pct(g5.remaining_pct), "0.4%");
+        assert_eq!(format_quota_pct(pct_of(&g5)), "0.4%");
         assert_eq!(
             resolve_quota_weekly_at(&unknown_3p, 0).unwrap().label,
             "3p 7d"
@@ -553,8 +601,8 @@ mod tests {
         };
         let c_short = resolve_quota_5h_at(&custom_payload, 0).unwrap();
         assert_eq!(c_short.label, "1h");
-        assert_eq!(c_short.remaining_amount, Some(450));
-        assert!(!c_short.pace_behind);
+        assert_eq!(credits_of(&c_short), Some(450));
+        assert!(!pace_behind_of(&c_short));
 
         let c_day = resolve_quota_weekly_at(&custom_payload, 0).unwrap();
         assert_eq!(c_day.label, "24h");
@@ -622,7 +670,7 @@ mod tests {
         };
         let g5 = resolve_quota_5h_at(&acme, 0).unwrap();
         assert_eq!(g5.label, "pro 5h");
-        assert!((g5.remaining_pct - 12.0).abs() < 1e-6);
+        assert!((pct_of(&g5) - 12.0).abs() < 1e-6);
 
         let third_party = StatuslinePayload {
             model: Some(ModelInfo {
@@ -634,7 +682,7 @@ mod tests {
         };
         let tw = resolve_quota_weekly_at(&third_party, 0).unwrap();
         assert_eq!(tw.label, "3p 7d");
-        assert!((tw.remaining_pct - 55.0).abs() < 1e-6);
+        assert!((pct_of(&tw) - 55.0).abs() < 1e-6);
     }
 
     #[test]
@@ -687,10 +735,10 @@ mod tests {
         let (short_res, weekly_res) = resolve_quota_views(&untouched_exact, now);
         let q5 = short_res.unwrap();
         assert_eq!(q5.reset_compact, None);
-        assert!(!q5.pace_behind);
+        assert!(!pace_behind_of(&q5));
         let qw = weekly_res.unwrap();
         assert_eq!(qw.reset_compact, None);
-        assert!(!qw.pace_behind);
+        assert!(!pace_behind_of(&qw));
 
         // Lower -60s boundary and RFC3339 reset_time fallback are also suppressed at 100%.
         let untouched_rfc3339 = StatuslinePayload {
@@ -721,10 +769,10 @@ mod tests {
         let (short_rfc, weekly_low) = resolve_quota_views(&untouched_rfc3339, now);
         let q5_rfc = short_rfc.unwrap();
         assert_eq!(q5_rfc.reset_compact, None);
-        assert!(!q5_rfc.pace_behind);
+        assert!(!pace_behind_of(&q5_rfc));
         let qw_low = weekly_low.unwrap();
         assert_eq!(qw_low.reset_compact, None);
-        assert!(!qw_low.pace_behind);
+        assert!(!pace_behind_of(&qw_low));
 
         // 100% bucket whose window started (> 60s elapsed) keeps reset_compact.
         let started_full = StatuslinePayload {
@@ -744,7 +792,7 @@ mod tests {
         };
         let q5_started = resolve_quota_views(&started_full, now).0.unwrap();
         assert_eq!(q5_started.reset_compact.as_deref(), Some("4h58m"));
-        assert!(!q5_started.pace_behind);
+        assert!(!pace_behind_of(&q5_started));
 
         // 99% bucket keeps reset_compact even when reset_in_seconds == window_secs.
         let consumed_99 = StatuslinePayload {
@@ -764,7 +812,7 @@ mod tests {
         };
         let q5_99 = resolve_quota_views(&consumed_99, now).0.unwrap();
         assert_eq!(q5_99.reset_compact.as_deref(), Some("5h"));
-        assert!(!q5_99.pace_behind);
+        assert!(!pace_behind_of(&q5_99));
     }
 
     #[test]
@@ -795,7 +843,7 @@ mod tests {
         };
         let qm = resolve_quota_weekly_at(&acme_monthly, 0).unwrap();
         assert_eq!(qm.label, "mo");
-        assert!((qm.remaining_pct - 75.0).abs() < 1e-6);
+        assert!((pct_of(&qm) - 75.0).abs() < 1e-6);
 
         let third_party_month = StatuslinePayload {
             model: Some(ModelInfo {
@@ -814,7 +862,7 @@ mod tests {
         };
         let q3m = resolve_quota_weekly_at(&third_party_month, 0).unwrap();
         assert_eq!(q3m.label, "3p mo");
-        assert!((q3m.remaining_pct - 50.0).abs() < 1e-6);
+        assert!((pct_of(&q3m) - 50.0).abs() < 1e-6);
     }
 
     #[test]
@@ -892,10 +940,10 @@ mod tests {
         };
         let q5 = resolve_quota_5h_at(&third_party, 0).unwrap();
         assert_eq!(q5.label, "3p 5h");
-        assert!((q5.remaining_pct - 80.0).abs() < 1e-6);
+        assert!((pct_of(&q5) - 80.0).abs() < 1e-6);
         let qw = resolve_quota_weekly_at(&third_party, 0).unwrap();
         assert_eq!(qw.label, "3p 7d");
-        assert!((qw.remaining_pct - 75.0).abs() < 1e-6);
+        assert!((pct_of(&qw) - 75.0).abs() < 1e-6);
     }
 
     #[test]
@@ -935,11 +983,11 @@ mod tests {
         let (short, weekly) = resolve_quota_views(&payload, now);
         let q5 = short.unwrap();
         assert_eq!(q5.label, "5h");
-        assert_eq!(q5.remaining_pct, 0.0);
-        assert_eq!(q5.remaining_amount, None);
+        assert_eq!(pct_of(&q5), 0.0);
+        assert_eq!(credits_of(&q5), None);
         assert_eq!(q5.reset_compact.as_deref(), Some("2h"));
-        assert!(q5.pace_behind);
-        assert!(q5.will_exhaust_before_reset);
+        assert!(pace_behind_of(&q5));
+        assert!(will_exhaust_of(&q5));
         // Expired reset with absent fraction/amount still returns None.
         assert_eq!(weekly, None);
     }
@@ -978,7 +1026,7 @@ mod tests {
             ),
         ]);
 
-        let views = resolve_credit_views(&quota, 1_700_000_000);
+        let views = resolve_credit_views(&quota, 1_700_000_000, 1_700_000_000);
         assert_eq!(views.len(), 4);
         assert_eq!(views[0].key, "ai_credits");
         assert_eq!(views[0].label, "AI credits");
@@ -993,7 +1041,8 @@ mod tests {
         assert_eq!(views[3].label, "Prompt credits");
         assert_eq!(views[3].severity, CreditSeverity::Critical);
 
-        let primary = resolve_primary_credit_from_map(&quota, 1_700_000_000).unwrap();
+        let primary =
+            resolve_primary_credit_from_map(&quota, 1_700_000_000, 1_700_000_000).unwrap();
         assert_eq!(primary.key, "ai_credits");
         assert_eq!(primary.severity, CreditSeverity::Low);
     }
@@ -1058,7 +1107,8 @@ mod tests {
             ),
         ]);
 
-        let summary = summarize_quota_pools_with_history(&quota, None, 1_700_000_000);
+        let summary =
+            summarize_quota_pools_with_history(&quota, None, 1_700_000_000, 1_700_000_000);
         assert_eq!(summary.pools.len(), 5);
         assert_eq!(summary.pools[0].kind, QuotaPoolKind::ProviderBase);
         assert_eq!(summary.pools[0].name, "Gemini");
@@ -1110,17 +1160,18 @@ mod tests {
             payload.quota.as_ref().unwrap(),
             Some(&history_map),
             4_600,
+            4_600,
         )
         .0
         .unwrap();
-        assert!((q_with_hist.burn_rate_pct_per_hr.unwrap() - 20.0).abs() < 1e-6);
-        assert_eq!(q_with_hist.eta_secs, Some(10_800));
-        assert!(q_with_hist.will_exhaust_before_reset);
+        assert!((burn_rate_of(&q_with_hist).unwrap() - 20.0).abs() < 1e-6);
+        assert_eq!(eta_secs_of(&q_with_hist), Some(10_800));
+        assert!(will_exhaust_of(&q_with_hist));
 
         let q_no_hist = resolve_quota_views(&payload, 4_600).0.unwrap();
-        assert_eq!(q_no_hist.burn_rate_pct_per_hr, None);
-        assert_eq!(q_no_hist.eta_secs, None);
-        assert_eq!(q_no_hist.will_exhaust_before_reset, q_no_hist.pace_behind);
+        assert_eq!(burn_rate_of(&q_no_hist), None);
+        assert_eq!(eta_secs_of(&q_no_hist), None);
+        assert_eq!(will_exhaust_of(&q_no_hist), pace_behind_of(&q_no_hist));
     }
 
     #[test]
@@ -1170,11 +1221,12 @@ mod tests {
             effort: Some("high".to_string()),
             quota_id: None,
         };
-        let carbon_view = resolve_quota_views_for_map(Some(&carbon_planner), &quota, None, now)
-            .0
-            .unwrap();
+        let carbon_view =
+            resolve_quota_views_for_map(Some(&carbon_planner), &quota, None, now, now)
+                .0
+                .unwrap();
         assert_eq!(carbon_view.label, "carbon 5h");
-        assert!((carbon_view.remaining_pct - 55.0).abs() < 1e-6);
+        assert!((pct_of(&carbon_view) - 55.0).abs() < 1e-6);
 
         let claude_executor = ResolvedModel {
             phase: Some(OrchestratorPhase::Executor),
@@ -1182,11 +1234,12 @@ mod tests {
             effort: Some("high".to_string()),
             quota_id: Some("claude-opus-5-5".to_string()),
         };
-        let claude_view = resolve_quota_views_for_map(Some(&claude_executor), &quota, None, now)
-            .0
-            .unwrap();
+        let claude_view =
+            resolve_quota_views_for_map(Some(&claude_executor), &quota, None, now, now)
+                .0
+                .unwrap();
         assert_eq!(claude_view.label, "3p 5h");
-        assert!((claude_view.remaining_pct - 40.0).abs() < 1e-6);
+        assert!((pct_of(&claude_view) - 40.0).abs() < 1e-6);
 
         // Wrapper ID alongside concrete display_name drops wrapper tokens and matches 3p-5h.
         let payload_concrete_display = StatuslinePayload {
@@ -1200,7 +1253,7 @@ mod tests {
         };
         let concrete_view = resolve_quota_5h_at(&payload_concrete_display, now).unwrap();
         assert_eq!(concrete_view.label, "3p 5h");
-        assert!((concrete_view.remaining_pct - 40.0).abs() < 1e-6);
+        assert!((pct_of(&concrete_view) - 40.0).abs() < 1e-6);
 
         // Unconfigured placeholder keeps neon wrapper pool affinity.
         let payload_wrapper = StatuslinePayload {
@@ -1214,6 +1267,6 @@ mod tests {
         };
         let fallback_view = resolve_quota_5h_at(&payload_wrapper, now).unwrap();
         assert_eq!(fallback_view.label, "neon 5h");
-        assert!((fallback_view.remaining_pct - 80.0).abs() < 1e-6);
+        assert!((pct_of(&fallback_view) - 80.0).abs() < 1e-6);
     }
 }

@@ -18,6 +18,7 @@ use super::{
     compute_header_hits, render_footer_bar, render_table_with_scrollbar, right_cell,
     token_breakdown_lines, ClickRegions, HeaderHits, Palette, SpanBar, TableChrome, TableHit,
 };
+use crate::agy::quota::view::{classify_credit_severity, QuotaSeverity};
 use crate::stats::metric::{
     format_grouped_u64, format_pct, format_usd_short, heatmap_level_f64, StatsMetric, UsageCounters,
 };
@@ -28,7 +29,7 @@ use crate::stats::render::{
     build_month_header, format_diagnostics_compact, format_quota_source_age,
     format_quota_window_brief, ASCII_HEATMAP, UNICODE_HEATMAP,
 };
-use crate::stats::{QuotaWindowReport, ScanDiagnostics, StatsQuotaReport};
+use crate::stats::{CreditSeverity, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport};
 use crate::sys::fmt::{format_tokens_string as fmt_tok, sanitize_inline_text, truncate_to_width};
 
 const UNICODE_BAR_EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
@@ -486,22 +487,11 @@ fn draw_stats_ui(
 }
 
 fn quota_win_style(win: &QuotaWindowReport, pal: &Palette) -> Style {
-    if let Some(amt) = win.remaining_amount {
-        if amt <= 0 {
-            return pal.bold(Color::Red);
-        } else if amt <= crate::agy::quota::view::LOW_CREDIT_WARN_THRESHOLD {
-            return pal.fg(Color::Yellow);
-        }
-        return pal.fg(Color::Green);
-    }
-    if win.remaining_pct <= 10.0 {
-        pal.bold(Color::Red)
-    } else if win.will_exhaust_before_reset {
-        pal.bold(Color::Yellow)
-    } else if win.remaining_pct <= 30.0 {
-        pal.fg(Color::Yellow)
-    } else {
-        pal.fg(Color::Green)
+    match win.severity() {
+        QuotaSeverity::Critical => pal.bold(Color::Red),
+        QuotaSeverity::Exhausting => pal.bold(Color::Yellow),
+        QuotaSeverity::Warn => pal.fg(Color::Yellow),
+        QuotaSeverity::Ok => pal.fg(Color::Green),
     }
 }
 
@@ -539,12 +529,10 @@ fn draw_quota_strip(frame: &mut Frame<'_>, area: Rect, q: &StatsQuotaReport, pal
             }
         }
         if let Some(credits) = q.ai_credits {
-            let color = if credits <= 0 {
-                Color::Red
-            } else if credits <= crate::agy::quota::view::LOW_CREDIT_WARN_THRESHOLD {
-                Color::Yellow
-            } else {
-                Color::Green
+            let color = match classify_credit_severity(credits) {
+                CreditSeverity::Critical => Color::Red,
+                CreditSeverity::Low => Color::Yellow,
+                CreditSeverity::Ok => Color::Green,
             };
             head.push(Span::styled(format!("cr:{credits} "), pal.bold(color)));
         }
@@ -584,10 +572,10 @@ fn draw_quota_strip(frame: &mut Frame<'_>, area: Rect, q: &StatsQuotaReport, pal
     }
 
     for credit in q.extra_credits() {
-        let style = match credit.severity.as_str() {
-            "critical" => pal.bold(Color::Red),
-            "low" => pal.fg(Color::Yellow),
-            _ => pal.fg(Color::Green),
+        let style = match credit.severity {
+            CreditSeverity::Critical => pal.bold(Color::Red),
+            CreditSeverity::Low => pal.fg(Color::Yellow),
+            CreditSeverity::Ok => pal.fg(Color::Green),
         };
         bar.push_sep_spans(
             &sep_spaced,

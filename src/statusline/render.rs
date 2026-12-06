@@ -13,8 +13,8 @@ use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, M
 use crate::statusline::git::GitInfo;
 use crate::statusline::metrics::{
     classify_credit_severity, current_context_tokens, resolve_effective_context_limit,
-    resolve_primary_credit_from_map, resolve_quota_views_for_map, valid_cache_usage, CreditView,
-    QuotaView,
+    resolve_primary_credit_from_map, resolve_quota_views_for_map, valid_cache_usage,
+    CreditSeverity, CreditView, QuotaView,
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
@@ -140,11 +140,25 @@ enum ResolvedCost {
 pub(crate) struct RenderExtras<'a> {
     pub(crate) unpriced_turns: u64,
     pub(crate) quota_override: Option<&'a BTreeMap<String, QuotaBucket>>,
+    pub(crate) quota_snapshot_ts: Option<u64>,
     pub(crate) quota_history: Option<&'a BTreeMap<String, BucketHistory>>,
     pub(crate) plan_tier_override: Option<&'a str>,
     pub(crate) ai_credits_fallback: Option<i64>,
     pub(crate) resolved_model: Option<&'a ResolvedModel>,
     pub(crate) auto_compact_override: Option<&'a str>,
+}
+
+/// Resolved cross-widget placement for the primary AI credit reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CreditPlacement {
+    /// Primary credits are absent, suppressed, or have no designated quota slot.
+    Hidden,
+    /// Render standalone credit reserve in the empty `Quota5h` widget slot.
+    FallbackIn5h,
+    /// Render standalone credit reserve in the empty `QuotaWeekly` widget slot.
+    FallbackInWeekly,
+    /// Surface low/critical credit reserve inline (`cr:<n>`) on the active `Quota5h` widget.
+    InlineOn5h,
 }
 
 struct RenderContext<'a> {
@@ -160,30 +174,54 @@ struct RenderContext<'a> {
     quota_5h: Option<QuotaView>,
     quota_weekly: Option<QuotaView>,
     primary_credit: Option<CreditView>,
-    layout_has_quota_5h: bool,
-    layout_has_quota_weekly: bool,
+    credit_placement: CreditPlacement,
     plan_tier_override: Option<&'a str>,
     resolved_model: Option<&'a ResolvedModel>,
     git: &'a GitInfo,
 }
 
-impl RenderContext<'_> {
-    /// Returns the primary credit reserve when it should be surfaced in the statusline.
-    ///
-    /// Matches AGY `>= 1.5.14`: suppresses an empty (`<= 0`) credit balance while at least
-    /// one active windowed quota bucket exists and none of the active buckets are exhausted.
-    pub(super) fn visible_primary_credit(&self) -> Option<&CreditView> {
-        let credit = self.primary_credit.as_ref()?;
-        let has_available_window_quota = (self.quota_5h.is_some() || self.quota_weekly.is_some())
-            && self
-                .quota_5h
-                .as_ref()
-                .is_none_or(QuotaView::has_remaining_capacity)
-            && self
-                .quota_weekly
-                .as_ref()
-                .is_none_or(QuotaView::has_remaining_capacity);
-        (credit.remaining_amount > 0 || !has_available_window_quota).then_some(credit)
+/// Resolves whether the primary credit reserve should be surfaced (suppressing empty `<= 0`
+/// credits while active windowed quota buckets still have remaining capacity, matching AGY `>= 1.5.14`)
+/// and assigns it to at most one quota widget slot.
+fn resolve_credit_placement(quotas: &ResolvedQuotas, cfg: &LayoutConfig) -> CreditPlacement {
+    let Some(credit) = quotas.primary_credit.as_ref() else {
+        return CreditPlacement::Hidden;
+    };
+    let has_available_window_quota = (quotas.quota_5h.is_some() || quotas.quota_weekly.is_some())
+        && quotas
+            .quota_5h
+            .as_ref()
+            .is_none_or(QuotaView::has_remaining_capacity)
+        && quotas
+            .quota_weekly
+            .as_ref()
+            .is_none_or(QuotaView::has_remaining_capacity);
+    if credit.remaining_amount <= 0 && has_available_window_quota {
+        return CreditPlacement::Hidden;
+    }
+
+    let layout_has_quota_5h = cfg
+        .rows
+        .iter()
+        .flatten()
+        .any(|w| matches!(w, WidgetId::Quota5h));
+    let layout_has_quota_weekly = cfg
+        .rows
+        .iter()
+        .flatten()
+        .any(|w| matches!(w, WidgetId::QuotaWeekly));
+
+    if layout_has_quota_5h && quotas.quota_5h.is_none() {
+        CreditPlacement::FallbackIn5h
+    } else if layout_has_quota_weekly && quotas.quota_weekly.is_none() {
+        CreditPlacement::FallbackInWeekly
+    } else if layout_has_quota_5h
+        && quotas.quota_5h.is_some()
+        && credit.severity != CreditSeverity::Ok
+    {
+        CreditPlacement::InlineOn5h
+    } else {
+        CreditPlacement::Hidden
     }
 }
 
@@ -251,16 +289,7 @@ impl<'a> RenderContext<'a> {
                     unpriced_turns: extras.unpriced_turns,
                 })
         };
-        let layout_has_quota_5h = cfg
-            .rows
-            .iter()
-            .flatten()
-            .any(|w| matches!(w, WidgetId::Quota5h));
-        let layout_has_quota_weekly = cfg
-            .rows
-            .iter()
-            .flatten()
-            .any(|w| matches!(w, WidgetId::QuotaWeekly));
+        let credit_placement = resolve_credit_placement(&quotas, cfg);
         Self {
             cache,
             used_pct,
@@ -274,8 +303,7 @@ impl<'a> RenderContext<'a> {
             quota_5h: quotas.quota_5h,
             quota_weekly: quotas.quota_weekly,
             primary_credit: quotas.primary_credit,
-            layout_has_quota_5h,
-            layout_has_quota_weekly,
+            credit_placement,
             plan_tier_override: extras.plan_tier_override,
             resolved_model,
             git,
@@ -356,11 +384,21 @@ fn layout_statusline_rows<'a>(
     let effective_quota = extras
         .quota_override
         .or_else(|| payload.quota.as_ref().filter(|q| !q.is_empty()));
+    let quota_snapshot_ts = extras
+        .quota_override
+        .and(extras.quota_snapshot_ts)
+        .unwrap_or(now_unix_secs);
     let (quota_5h, quota_weekly) = effective_quota.map_or((None, None), |q| {
-        resolve_quota_views_for_map(active_model, q, extras.quota_history, now_unix_secs)
+        resolve_quota_views_for_map(
+            active_model,
+            q,
+            extras.quota_history,
+            quota_snapshot_ts,
+            now_unix_secs,
+        )
     });
     let primary_credit = effective_quota
-        .and_then(|q| resolve_primary_credit_from_map(q, now_unix_secs))
+        .and_then(|q| resolve_primary_credit_from_map(q, quota_snapshot_ts, now_unix_secs))
         .or_else(|| {
             extras.ai_credits_fallback.map(|amt| CreditView {
                 key: "google_one_ai".to_string(),

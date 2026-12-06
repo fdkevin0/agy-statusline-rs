@@ -23,8 +23,8 @@ use crate::agy::model::{
 };
 use crate::agy::quota::view::resolve_credit_views;
 use crate::agy::quota::{
-    load_quota_snapshot, parsed_reset_time_unix, save_quota_snapshot, BucketHistory, QuotaSnapshot,
-    QuotaSource,
+    is_primary_ai_credits_key, load_quota_snapshot, save_quota_snapshot, BucketHistory,
+    QuotaSnapshot, QuotaSource,
 };
 use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings};
 use crate::config::layout::{LayoutConfig, WidgetId};
@@ -35,9 +35,7 @@ use crate::stats::{
 };
 use crate::statusline::git::{GitInfo, GitProbe};
 use crate::statusline::render::{write_statusline_with, RenderExtras};
-use crate::sys::fmt::{
-    ascii_values_conflict, sanitize_inline_text, tokenize_alnum_lower, trimmed_non_empty,
-};
+use crate::sys::fmt::{sanitize_inline_text, trimmed_non_empty};
 
 /// Maximum age (6 hours) for falling back to cached `quota_snapshot.json` on empty statusline ticks.
 pub(crate) const MAX_QUOTA_FALLBACK_AGE_SECS: u64 = 6 * 3_600;
@@ -50,7 +48,7 @@ pub struct ModelInfo {
     pub id: Option<String>,
     /// Formatted display name shown in the TUI.
     pub display_name: Option<String>,
-    /// Reasoning effort level (`low`, `medium`, `high`, `max`).
+    /// Reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`).
     pub effort: Option<String>,
 }
 
@@ -165,6 +163,8 @@ pub struct SubagentInfo {
     pub name: Option<String>,
     /// Subagent role label.
     pub role: Option<String>,
+    /// Subagent model identifier or display name (AGY `>= 1.5.3`).
+    pub model: Option<String>,
     /// Subagent lifecycle status (`running`, `completed`, etc.).
     pub status: Option<String>,
 }
@@ -238,14 +238,16 @@ pub(crate) fn subagent_count(payload: &StatuslinePayload) -> usize {
     active_subagents(payload).count()
 }
 
-/// Returns the role or name of the sole active subagent when `subagent_count(payload) == 1`.
+/// Returns the role, name, or model of the sole active subagent when `subagent_count(payload) == 1`.
 pub(crate) fn single_active_subagent_label(payload: &StatuslinePayload) -> Option<&str> {
     let mut iter = active_subagents(payload);
     let first = iter.next()?;
     if iter.next().is_some() {
         return None;
     }
-    trimmed_non_empty(first.role.as_deref()).or_else(|| trimmed_non_empty(first.name.as_deref()))
+    trimmed_non_empty(first.role.as_deref())
+        .or_else(|| trimmed_non_empty(first.name.as_deref()))
+        .or_else(|| trimmed_non_empty(first.model.as_deref()))
 }
 
 fn active_subagents(payload: &StatuslinePayload) -> impl Iterator<Item = &SubagentInfo> {
@@ -444,6 +446,16 @@ impl<'a> SessionSource<'a> {
     }
 }
 
+/// Controls whether empty stdin payloads may fall back to cached OAuth `quota_snapshot.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuotaFallbackMode {
+    /// Allow falling back to a fresh cached OAuth snapshot when stdin omits quota/account fields.
+    #[default]
+    AllowCached,
+    /// Suppress cached OAuth quota/plan/credits fallback (e.g. `GEMINI_API_KEY` API-key sessions).
+    SuppressApiKeySession,
+}
+
 /// Explicit runtime dependencies for [`process_statusline`].
 pub struct StatuslineRuntime<'a> {
     /// Session SQLite directory or custom metadata reader.
@@ -460,6 +472,8 @@ pub struct StatuslineRuntime<'a> {
     pub cost_scan_budget: ScanBudget,
     /// Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value (`700000`, `800K`, `0.5M`, or `80%`).
     pub auto_compact_override: Option<&'a str>,
+    /// Cached OAuth quota fallback policy (`SuppressApiKeySession` when `GEMINI_API_KEY` is set).
+    pub quota_fallback: QuotaFallbackMode,
 }
 
 impl std::fmt::Debug for StatuslineRuntime<'_> {
@@ -472,6 +486,7 @@ impl std::fmt::Debug for StatuslineRuntime<'_> {
             .field("now_unix_secs", &self.now_unix_secs)
             .field("cost_scan_budget", &self.cost_scan_budget)
             .field("auto_compact_override", &self.auto_compact_override)
+            .field("quota_fallback", &self.quota_fallback)
             .finish()
     }
 }
@@ -487,6 +502,7 @@ impl<'a> StatuslineRuntime<'a> {
             now_unix_secs: 0,
             cost_scan_budget: ScanBudget::Unlimited,
             auto_compact_override: None,
+            quota_fallback: QuotaFallbackMode::AllowCached,
         }
     }
 }
@@ -665,67 +681,20 @@ pub(crate) fn resolve_active_model(
     ResolvedModel::from_payload(model_info)
 }
 
-fn filter_fresh_fallback_quota(
-    snap: &QuotaSnapshot,
-    now_unix_secs: u64,
-) -> BTreeMap<String, QuotaBucket> {
-    let elapsed = now_unix_secs.saturating_sub(snap.updated_at);
-    let mut out = BTreeMap::new();
-    for (key, bucket) in &snap.quota {
-        if bucket.disabled == Some(true) {
-            continue;
-        }
-        if let Some(reset_unix) = parsed_reset_time_unix(bucket) {
-            if reset_unix <= i64::try_from(now_unix_secs).unwrap_or(i64::MAX) {
-                continue;
-            }
-            let mut adjusted = bucket.clone();
-            // Drop stale snapshot-relative countdown so renderer derives live remaining time from `reset_time`.
-            adjusted.reset_in_seconds = None;
-            out.insert(key.clone(), adjusted);
-        } else if let Some(secs) = bucket.reset_in_seconds {
-            let rem = secs.saturating_sub(elapsed.min(i64::MAX as u64) as i64);
-            if rem <= 0 {
-                continue;
-            }
-            let mut adjusted = bucket.clone();
-            adjusted.reset_in_seconds = Some(rem);
-            out.insert(key.clone(), adjusted);
-        } else {
-            out.insert(key.clone(), bucket.clone());
-        }
-    }
-    out
-}
-
 fn extract_payload_ai_credits(
     quota: &BTreeMap<String, QuotaBucket>,
     now_unix_secs: u64,
 ) -> Option<i64> {
-    resolve_credit_views(quota, now_unix_secs)
+    resolve_credit_views(quota, now_unix_secs, now_unix_secs)
         .into_iter()
-        .find(|c| {
-            c.key.eq_ignore_ascii_case("google_one_ai") || c.key.eq_ignore_ascii_case("ai_credits")
-        })
+        .find(|c| is_primary_ai_credits_key(&c.key))
         .map(|c| c.remaining_amount)
-}
-
-fn should_enrich_plan_with_ultra(payload_tier: Option<&str>, snap: &QuotaSnapshot) -> bool {
-    if snap.ultra_tier_label.is_none() {
-        return false;
-    }
-    match payload_tier {
-        None => true,
-        Some(t) => {
-            let tokens = tokenize_alnum_lower(t);
-            tokens.iter().any(|tok| tok == "ultra") || tokens.as_slice() == ["pro"]
-        }
-    }
 }
 
 #[derive(Default)]
 struct StatuslineQuotaState {
     fallback_quota: Option<BTreeMap<String, QuotaBucket>>,
+    fallback_snapshot_ts: Option<u64>,
     history: Option<BTreeMap<String, BucketHistory>>,
     plan_tier_override: Option<String>,
     ai_credits_fallback: Option<i64>,
@@ -753,25 +722,11 @@ fn record_stdin_quota_observation(
     payload_email: Option<&str>,
     now_unix_secs: u64,
 ) -> StatuslineQuotaState {
-    // Stdin upstream often reports "Pro" for Google AI Ultra users and never carries
-    // `ultra_tier_label`; preserve the cached Hub RPC Ultra multiplier for the same account.
-    let (eff_tier, eff_ultra) = match prev.as_ref() {
-        Some(p)
-            if !ascii_values_conflict(p.email.as_deref(), payload_email)
-                && should_enrich_plan_with_ultra(payload_tier, p) =>
-        {
-            (
-                p.plan_tier.clone().or_else(|| Some("Ultra".to_string())),
-                p.ultra_tier_label.clone(),
-            )
-        }
-        _ => (payload_tier.map(str::to_string), None),
-    };
     let incoming = QuotaSnapshot {
         updated_at: now_unix_secs,
         source: QuotaSource::Stdin,
-        plan_tier: eff_tier,
-        ultra_tier_label: eff_ultra,
+        plan_tier: payload_tier.map(str::to_string),
+        ultra_tier_label: None,
         email: payload_email.map(str::to_string),
         ai_credits: extract_payload_ai_credits(quota_map, now_unix_secs),
         quota: quota_map.clone(),
@@ -779,32 +734,32 @@ fn record_stdin_quota_observation(
     };
     let (merged, should_save, retained_fresher) = if let Some(existing) = prev {
         let mut updated = existing.clone();
-        let retained = updated.merge_observation(incoming, now_unix_secs);
-        let dirty = updated.needs_persist(Some(&existing), now_unix_secs);
+        let retained = updated.merge_quota_observation(incoming, now_unix_secs);
+        let dirty = updated.needs_persist(Some(&existing));
         (updated, dirty, retained)
     } else {
         let mut fresh = incoming;
-        fresh.normalize_and_prune_quota(now_unix_secs);
+        fresh.normalize_and_prune_quota(now_unix_secs, now_unix_secs);
         fresh.record_bucket_samples(now_unix_secs);
         (fresh, true, false)
     };
     if should_save {
         let _ = save_quota_snapshot(dir, &merged);
     }
-    let fallback_quota = retained_fresher
-        .then(|| {
-            let filtered = filter_fresh_fallback_quota(&merged, now_unix_secs);
-            (!filtered.is_empty()).then_some(filtered)
-        })
-        .flatten();
+    let has_active_fallback = retained_fresher && merged.has_active_quota(now_unix_secs);
+    let fallback_snapshot_ts = has_active_fallback.then_some(merged.updated_at);
     let plan_tier_override = (merged.ultra_tier_label.is_some() || payload_tier.is_none())
         .then(|| merged.display_plan_tier())
         .flatten();
+    let ai_credits_fallback = merged.ai_credits;
+    let history = (!merged.history.is_empty()).then_some(merged.history);
+    let fallback_quota = has_active_fallback.then_some(merged.quota);
     StatuslineQuotaState {
         fallback_quota,
-        history: (!merged.history.is_empty()).then_some(merged.history),
+        fallback_snapshot_ts,
+        history,
         plan_tier_override,
-        ai_credits_fallback: merged.ai_credits,
+        ai_credits_fallback,
     }
 }
 
@@ -817,29 +772,18 @@ fn resolve_cached_quota_fallback(
     needs_fallback: bool,
     now_unix_secs: u64,
 ) -> StatuslineQuotaState {
-    // Update account/tier metadata without refreshing stale bucket timestamps, then load a
-    // fresh-enough (<= 6h) cached snapshot as fallback.
     let active_snap = match prev {
-        Some(existing) if ascii_values_conflict(existing.email.as_deref(), payload_email) => {
-            let fresh = new_empty_stdin_snapshot(now_unix_secs, payload_tier, payload_email);
-            let _ = save_quota_snapshot(dir, &fresh);
-            Some(fresh)
-        }
         Some(mut existing) => {
-            let mut dirty = false;
-            if let Some(em) = payload_email.filter(|&em| existing.email.as_deref() != Some(em)) {
-                existing.email = Some(em.to_string());
-                dirty = true;
-            }
-            if let Some(tier) = payload_tier {
-                let preserve_ultra = should_enrich_plan_with_ultra(Some(tier), &existing);
-                if !preserve_ultra && existing.plan_tier.as_deref() != Some(tier) {
-                    existing.plan_tier = Some(tier.to_string());
-                    existing.ultra_tier_label = None;
-                    dirty = true;
-                }
-            }
-            if dirty {
+            if has_observation
+                && existing.merge_account_metadata(
+                    QuotaSource::Stdin,
+                    payload_email,
+                    payload_tier,
+                    None,
+                    None,
+                    now_unix_secs,
+                )
+            {
                 let _ = save_quota_snapshot(dir, &existing);
             }
             Some(existing)
@@ -860,7 +804,7 @@ fn resolve_cached_quota_fallback(
     }
 
     let plan_tier_override = (payload_tier.is_none()
-        || should_enrich_plan_with_ultra(payload_tier, &snap))
+        || snap.should_preserve_ultra_tier(payload_tier))
     .then(|| snap.display_plan_tier())
     .flatten();
     if !needs_fallback {
@@ -870,14 +814,17 @@ fn resolve_cached_quota_fallback(
         };
     }
 
-    let filtered = filter_fresh_fallback_quota(&snap, now_unix_secs);
-    let fallback_quota = (!filtered.is_empty()).then_some(filtered);
-    let history = (fallback_quota.is_some() && !snap.history.is_empty()).then_some(snap.history);
+    let has_active = snap.has_active_quota(now_unix_secs);
+    let fallback_snapshot_ts = has_active.then_some(snap.updated_at);
+    let history = (has_active && !snap.history.is_empty()).then_some(snap.history);
+    let ai_credits_fallback = snap.ai_credits;
+    let fallback_quota = has_active.then_some(snap.quota);
     StatuslineQuotaState {
         fallback_quota,
+        fallback_snapshot_ts,
         history,
         plan_tier_override,
-        ai_credits_fallback: snap.ai_credits,
+        ai_credits_fallback,
     }
 }
 
@@ -885,6 +832,7 @@ fn resolve_statusline_quota_state(
     payload: &StatuslinePayload,
     cache_dir: Option<&Path>,
     now_unix_secs: u64,
+    quota_fallback: QuotaFallbackMode,
     cfg: &LayoutConfig,
 ) -> StatuslineQuotaState {
     let Some(dir) = cache_dir else {
@@ -896,8 +844,13 @@ fn resolve_statusline_quota_state(
     let payload_email = trimmed_non_empty(payload.email.as_deref());
     let has_observation =
         payload_quota.is_some() || payload_tier.is_some() || payload_email.is_some();
-    let needs_fallback = payload_quota.is_none() && layout_needs_quota_or_plan(cfg);
 
+    // API-key sessions (`GEMINI_API_KEY`) omit OAuth quota/plan/email; suppress stale OAuth fallback.
+    if quota_fallback == QuotaFallbackMode::SuppressApiKeySession && !has_observation {
+        return StatuslineQuotaState::default();
+    }
+
+    let needs_fallback = payload_quota.is_none() && layout_needs_quota_or_plan(cfg);
     if !has_observation && !needs_fallback {
         return StatuslineQuotaState::default();
     }
@@ -1190,11 +1143,17 @@ pub fn process_statusline<W: Write>(
     let payload: StatuslinePayload = serde_json::from_str(input).unwrap_or_default();
     let git_info = probe_git(&payload, runtime.git_probe, cfg);
     let session_state = resolve_session_state(&payload, runtime, cfg);
-    let quota_state =
-        resolve_statusline_quota_state(&payload, runtime.cache_dir, runtime.now_unix_secs, cfg);
+    let quota_state = resolve_statusline_quota_state(
+        &payload,
+        runtime.cache_dir,
+        runtime.now_unix_secs,
+        runtime.quota_fallback,
+        cfg,
+    );
     let extras = RenderExtras {
         unpriced_turns: session_state.unpriced_turns,
         quota_override: quota_state.fallback_quota.as_ref(),
+        quota_snapshot_ts: quota_state.fallback_snapshot_ts,
         quota_history: quota_state.history.as_ref(),
         plan_tier_override: quota_state.plan_tier_override.as_deref(),
         ai_credits_fallback: quota_state.ai_credits_fallback,
