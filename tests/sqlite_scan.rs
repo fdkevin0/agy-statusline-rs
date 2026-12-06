@@ -382,6 +382,7 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
         now_unix_secs: now_secs as u64,
         cost_scan_budget: agy_statusline::stats::ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: agy_statusline::statusline::QuotaFallbackMode::AllowCached,
     };
     let mut status_out = Vec::new();
     process_statusline(&payload, &runtime, &cfg, &mut status_out).unwrap();

@@ -17,7 +17,8 @@ use super::{
     DailyUsage, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
     StatsReport, ACTIVITY_WEEKS,
 };
-use crate::agy::quota::view::format_quota_pct;
+use crate::agy::quota::view::{classify_credit_severity, format_quota_pct, QuotaSeverity};
+use crate::stats::CreditSeverity;
 use crate::sys::fmt::{
     format_duration_compact, format_tokens_string as fmt_tok, sanitize_inline_text,
     truncate_to_width,
@@ -499,20 +500,11 @@ pub(super) fn format_diagnostics_summary(diag: &ScanDiagnostics, ascii: bool) ->
 }
 
 fn quota_window_ansi(win: &QuotaWindowReport) -> &'static str {
-    if let Some(amt) = win.remaining_amount {
-        if amt <= 0 {
-            return "1;38;5;203";
-        } else if amt <= crate::agy::quota::view::LOW_CREDIT_WARN_THRESHOLD {
-            return "38;5;221";
-        }
-        return "38;5;78";
-    }
-    if win.remaining_pct <= 10.0 {
-        "1;38;5;203"
-    } else if win.remaining_pct <= 30.0 || win.will_exhaust_before_reset {
-        "38;5;221"
-    } else {
-        "38;5;78"
+    match win.severity() {
+        QuotaSeverity::Critical => "1;38;5;203",
+        QuotaSeverity::Exhausting => "1;38;5;221",
+        QuotaSeverity::Warn => "38;5;221",
+        QuotaSeverity::Ok => "38;5;78",
     }
 }
 
@@ -534,12 +526,10 @@ fn write_quota_section<W: Write>(
         }
     }
     if let Some(credits) = q.ai_credits {
-        let tag = if credits <= 0 {
-            " [empty]"
-        } else if credits <= crate::agy::quota::view::LOW_CREDIT_WARN_THRESHOLD {
-            " [low]"
-        } else {
-            ""
+        let tag = match classify_credit_severity(credits) {
+            CreditSeverity::Critical => " [empty]",
+            CreditSeverity::Low => " [low]",
+            CreditSeverity::Ok => "",
         };
         meta.push(format!("AI credits {credits}{tag}"));
     }
@@ -574,10 +564,10 @@ fn write_quota_section<W: Write>(
         }
     }
     for credit in q.extra_credits() {
-        let code = match credit.severity.as_str() {
-            "critical" => "1;38;5;203",
-            "low" => "38;5;221",
-            _ => "38;5;78",
+        let code = match credit.severity {
+            CreditSeverity::Critical => "1;38;5;203",
+            CreditSeverity::Low => "38;5;221",
+            CreditSeverity::Ok => "38;5;78",
         };
         items.push(style_wrap(
             no_color,

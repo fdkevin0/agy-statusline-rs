@@ -29,9 +29,8 @@ use super::{
     StatsReport, WindowSummaries, DAYS_PER_WEEK,
 };
 use crate::agy::db::compute_median;
-use crate::agy::hub::{fetch_or_load_quota_snapshot, HubQuotaResult};
-use crate::agy::quota::view::{summarize_quota_pools_with_history, CreditSeverity, QuotaView};
-use crate::agy::quota::QuotaSource;
+use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
+use crate::agy::quota::view::{summarize_quota_snapshot, QuotaCapacity, QuotaView};
 use crate::sys::time::{civil_date_from_unix_day, format_day, unix_secs_to_utc_date, TimeZoneSpec};
 
 pub(super) const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -334,30 +333,38 @@ impl StatsDataset {
 }
 
 fn quota_view_to_report(v: QuotaView) -> QuotaWindowReport {
-    QuotaWindowReport {
-        label: v.label,
-        remaining_pct: v.remaining_pct,
-        remaining_amount: v.remaining_amount,
-        reset_compact: v.reset_compact,
-        pace_behind: v.pace_behind,
-        burn_rate_pct_per_hr: v.burn_rate_pct_per_hr,
-        eta_secs: v.eta_secs,
-        will_exhaust_before_reset: v.will_exhaust_before_reset,
-    }
-}
-
-fn credit_severity_str(severity: CreditSeverity) -> &'static str {
-    match severity {
-        CreditSeverity::Ok => "ok",
-        CreditSeverity::Low => "low",
-        CreditSeverity::Critical => "critical",
+    match v.capacity {
+        QuotaCapacity::Percent {
+            remaining_pct,
+            pace_behind,
+            burn,
+            will_exhaust_before_reset,
+        } => QuotaWindowReport {
+            label: v.label,
+            remaining_pct,
+            remaining_amount: None,
+            reset_compact: v.reset_compact,
+            pace_behind,
+            burn_rate_pct_per_hr: burn.burn_rate_pct_per_hr,
+            eta_secs: burn.eta_secs,
+            will_exhaust_before_reset,
+        },
+        QuotaCapacity::Credits(amt) => QuotaWindowReport {
+            label: v.label,
+            remaining_pct: 0.0,
+            remaining_amount: Some(amt),
+            reset_compact: v.reset_compact,
+            pace_behind: false,
+            burn_rate_pct_per_hr: None,
+            eta_secs: None,
+            will_exhaust_before_reset: false,
+        },
     }
 }
 
 fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<StatsQuotaReport> {
     let snap = res.snapshot;
-    let summary =
-        summarize_quota_pools_with_history(&snap.quota, Some(&snap.history), now_unix_secs);
+    let summary = summarize_quota_snapshot(&snap, now_unix_secs);
     let pools = summary
         .pools
         .into_iter()
@@ -375,16 +382,11 @@ fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<S
             label: c.label,
             remaining_amount: c.remaining_amount,
             reset_compact: c.reset_compact,
-            severity: credit_severity_str(c.severity).to_string(),
+            severity: c.severity,
         })
         .collect();
-    let source = match snap.source {
-        QuotaSource::HubRpc => "hub_rpc",
-        QuotaSource::Stdin => "stdin",
-    }
-    .to_string();
     let report = StatsQuotaReport {
-        source,
+        source: snap.source.wire_str().to_string(),
         from_cache: res.from_cache,
         updated_at: snap.updated_at,
         age_secs: now_unix_secs.saturating_sub(snap.updated_at),
@@ -662,12 +664,17 @@ impl StatsDataset {
             &pricing,
             scan_cache_path.as_deref(),
         );
-        if !daemon_dirs.is_empty() || cache_dir.is_some() {
-            ds.quota = fetch_or_load_quota_snapshot(
+        let path_env = std::env::var_os("PATH");
+        let gemini_api_key_set = std::env::var_os("GEMINI_API_KEY")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if !daemon_dirs.is_empty() || cache_dir.is_some() || path_env.is_some() {
+            let usage_fallback = agy_usage_fallback_for(gemini_api_key_set, path_env.as_deref());
+            ds.quota = fetch_or_load_quota_snapshot_with(
                 daemon_dirs,
                 cache_dir,
                 now_unix_secs,
                 force_quota_refresh,
+                usage_fallback,
             )
             .and_then(|res| build_stats_quota_report(res, now_unix_secs));
         }
@@ -1273,5 +1280,128 @@ mod tests {
         assert_eq!(groups[0].total_tokens, 1_000);
         assert_eq!(groups[1].label, "repo-wt-feat-x");
         assert_eq!(groups[2].label, "repo-main-other");
+    }
+
+    #[test]
+    fn stats_quota_report_ages_countdowns_and_serializes_credit_severity_wire_strings() {
+        use std::collections::BTreeMap;
+
+        use crate::agy::quota::{CreditSeverity, QuotaBucket, QuotaSnapshot, QuotaSource};
+
+        // 2026-11-18T12:00:00Z == 1_795_003_200.
+        let now = 1_795_003_200u64 - 3_600;
+        let snap = QuotaSnapshot {
+            updated_at: now - 600,
+            source: QuotaSource::AgyCli,
+            plan_tier: Some("Ultra".to_string()),
+            ultra_tier_label: Some("20x".to_string()),
+            quota: BTreeMap::from([
+                (
+                    "gemini-5h".to_string(),
+                    QuotaBucket {
+                        remaining_fraction: Some(0.70),
+                        reset_in_seconds: Some(18_000),
+                        reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "3p-5h".to_string(),
+                    QuotaBucket {
+                        remaining_fraction: Some(0.50),
+                        reset_in_seconds: Some(3_600),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "prompt_credits".to_string(),
+                    QuotaBucket {
+                        remaining_amount: Some(25),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "flow_credits".to_string(),
+                    QuotaBucket {
+                        remaining_amount: Some(0),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "org_prepaid_credits".to_string(),
+                    QuotaBucket {
+                        remaining_amount: Some(500),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            history: BTreeMap::new(),
+            email: None,
+            ai_credits: None,
+        };
+        let res = HubQuotaResult {
+            snapshot: snap,
+            from_cache: true,
+            live_probe_attempted: false,
+            probe_error: None,
+        };
+
+        let report = build_stats_quota_report(res, now).expect("expected visible StatsQuotaReport");
+        assert_eq!(report.source, "agy_cli", "AgyCli wire source string");
+        assert_eq!(report.pools.len(), 2, "expected Gemini and Claude/3P pools");
+        assert_eq!(
+            report.pools[0]
+                .short_window
+                .as_ref()
+                .and_then(|w| w.reset_compact.as_deref()),
+            Some("1h"),
+            "absolute reset_time must produce live 1h countdown over stale 5h reset_in_seconds"
+        );
+        assert_eq!(
+            report.pools[1]
+                .short_window
+                .as_ref()
+                .and_then(|w| w.reset_compact.as_deref()),
+            Some("50m"),
+            "relative-only reset_in_seconds must subtract 10m snapshot age"
+        );
+
+        let json_val = serde_json::to_value(&report).expect("serialize StatsQuotaReport");
+        let credits = json_val["credits"]
+            .as_array()
+            .expect("credits array in JSON");
+        assert_eq!(credits.len(), 3, "expected 3 credit entries");
+        assert_eq!(
+            credits[0]["severity"],
+            serde_json::json!("critical"),
+            "flow_credits 0 must serialize as lowercase \"critical\""
+        );
+        assert_eq!(
+            credits[1]["severity"],
+            serde_json::json!("ok"),
+            "org_prepaid_credits 500 must serialize as lowercase \"ok\""
+        );
+        assert_eq!(
+            credits[2]["severity"],
+            serde_json::json!("low"),
+            "prompt_credits 25 must serialize as lowercase \"low\""
+        );
+        let roundtrip: StatsQuotaReport =
+            serde_json::from_value(json_val).expect("deserialize StatsQuotaReport");
+        assert_eq!(
+            roundtrip.credits[0].severity,
+            CreditSeverity::Critical,
+            "roundtrip Critical"
+        );
+        assert_eq!(
+            roundtrip.credits[1].severity,
+            CreditSeverity::Ok,
+            "roundtrip Ok"
+        );
+        assert_eq!(
+            roundtrip.credits[2].severity,
+            CreditSeverity::Low,
+            "roundtrip Low"
+        );
     }
 }

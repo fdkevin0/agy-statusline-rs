@@ -2,13 +2,15 @@
 
 pub(crate) mod view;
 
+pub use view::CreditSeverity;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::sys::fmt::{ascii_values_conflict, trimmed_non_empty};
+use crate::sys::fmt::{ascii_values_conflict, tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{
     atomic_write_cache_preserving_mode, is_safe_cache_target, read_bounded_regular_file,
     BoundedReadError,
@@ -64,15 +66,41 @@ pub enum QuotaSource {
     Stdin,
     /// Fetched via loopback `daemon/hub_*.json` Connect RPC.
     HubRpc,
+    /// Fetched via non-hot-path `agy usage --json` CLI subprocess fallback.
+    AgyCli,
 }
 
 impl QuotaSource {
-    /// Returns a compact human-readable label for diagnostics.
+    /// Returns a compact human-readable label for cached diagnostics.
     pub fn label(self) -> &'static str {
         match self {
             Self::Stdin => "stdin",
             Self::HubRpc => "hub rpc",
+            Self::AgyCli => "agy usage",
         }
+    }
+
+    /// Returns a human-readable label for fresh live probe diagnostics.
+    pub(crate) fn live_label(self) -> &'static str {
+        match self {
+            Self::Stdin => "stdin",
+            Self::HubRpc => "Hub RPC",
+            Self::AgyCli => "agy usage",
+        }
+    }
+
+    /// Returns the wire string used in `stats --json` (`"stdin"`, `"hub_rpc"`, `"agy_cli"`).
+    pub(crate) fn wire_str(self) -> &'static str {
+        match self {
+            Self::Stdin => "stdin",
+            Self::HubRpc => "hub_rpc",
+            Self::AgyCli => "agy_cli",
+        }
+    }
+
+    /// Returns `true` when this source came from an active live probe (`HubRpc` or `AgyCli`).
+    pub(crate) fn is_live_probe(self) -> bool {
+        matches!(self, Self::HubRpc | Self::AgyCli)
     }
 }
 
@@ -273,12 +301,39 @@ impl QuotaSnapshot {
         }
     }
 
+    /// Returns `true` when `incoming_tier` from stdin (e.g. `"Pro"`, `"Google AI Ultra"`, or
+    /// absent) should preserve an existing cached Ultra multiplier (`ultra_tier_label`) for the
+    /// same account.
+    pub(crate) fn should_preserve_ultra_tier(&self, incoming_tier: Option<&str>) -> bool {
+        if self.ultra_tier_label.is_none() {
+            return false;
+        }
+        match trimmed_non_empty(incoming_tier) {
+            None => true,
+            Some(t) => {
+                let tokens = tokenize_alnum_lower(t);
+                tokens.iter().any(|tok| tok == "ultra") || tokens.as_slice() == ["pro"]
+            }
+        }
+    }
+
+    /// Returns `true` when at least one non-disabled, non-expired quota or credit bucket remains
+    /// active at `now_unix_secs`.
+    pub(crate) fn has_active_quota(&self, now_unix_secs: u64) -> bool {
+        self.quota.values().any(|bucket| {
+            canonicalize_bucket(bucket, self.updated_at, now_unix_secs).is_some()
+                || (bucket.disabled != Some(true) && bucket.remaining_amount.is_some())
+        })
+    }
+
     /// Records the current `quota` map into `history` ring buffers at `now_unix_secs`
     /// and prunes history keys that no longer exist in `quota`.
     pub fn record_bucket_samples(&mut self, now_unix_secs: u64) {
         self.history.retain(|k, _| self.quota.contains_key(k));
         for (key, bucket) in &self.quota {
-            if let Some((frac, reset_unix)) = effective_bucket_fraction(bucket, now_unix_secs) {
+            if let Some((frac, reset_unix)) =
+                effective_bucket_fraction(bucket, now_unix_secs, now_unix_secs)
+            {
                 self.history.entry(key.clone()).or_default().record_sample(
                     now_unix_secs,
                     frac,
@@ -288,52 +343,119 @@ impl QuotaSnapshot {
         }
     }
 
-    /// Normalizes epoch/negative sentinel `reset_time` values and prunes expired buckets.
-    pub(crate) fn normalize_and_prune_quota(&mut self, now_unix_secs: u64) {
+    /// Normalizes epoch/negative sentinel `reset_time` values and prunes expired buckets
+    /// relative to `(snapshot_ts, now_unix_secs)`.
+    pub(crate) fn normalize_and_prune_quota(&mut self, snapshot_ts: u64, now_unix_secs: u64) {
         for bucket in self.quota.values_mut() {
             normalize_bucket_reset_time(bucket);
         }
-        self.quota
-            .retain(|_, bucket| !is_bucket_reset_expired(bucket, now_unix_secs));
+        self.quota.retain(|_, bucket| {
+            !matches!(
+                resolve_bucket_reset(bucket, snapshot_ts, now_unix_secs),
+                BucketReset::Expired
+            )
+        });
     }
 
-    /// Merges an incoming observation into this snapshot using per-bucket monotonic window
-    /// semantics, clearing state on account change and advancing per-bucket ring buffers.
+    /// Updates account identity, plan tier, and credit metadata without advancing `updated_at`
+    /// on existing cached buckets (unless an email conflict resets the snapshot).
+    ///
+    /// Owns the stdin `"Pro"` vs cached Ultra-tier preservation rule so callers never pre-patch
+    /// or mutate `QuotaSnapshot` fields directly. Returns `true` when persisted state changed.
+    pub fn merge_account_metadata(
+        &mut self,
+        source: QuotaSource,
+        email: Option<&str>,
+        plan_tier: Option<&str>,
+        ultra_tier_label: Option<&str>,
+        ai_credits: Option<i64>,
+        now_unix_secs: u64,
+    ) -> bool {
+        let email = trimmed_non_empty(email).map(str::to_string);
+        let plan_tier = trimmed_non_empty(plan_tier).map(str::to_string);
+        let ultra_tier_label = trimmed_non_empty(ultra_tier_label).map(str::to_string);
+
+        if ascii_values_conflict(self.email.as_deref(), email.as_deref()) {
+            self.updated_at = now_unix_secs;
+            self.source = source;
+            self.history.clear();
+            self.quota.clear();
+            self.email = email;
+            self.plan_tier = plan_tier;
+            self.ultra_tier_label = ultra_tier_label;
+            self.ai_credits = ai_credits;
+            return true;
+        }
+
+        let mut changed = false;
+        if let Some(em) = email {
+            if self.email.as_deref() != Some(em.as_str()) {
+                self.email = Some(em);
+                changed = true;
+            }
+        }
+        if let Some(tier) = plan_tier {
+            if source == QuotaSource::Stdin
+                && ultra_tier_label.is_none()
+                && self.should_preserve_ultra_tier(Some(&tier))
+            {
+                if self.plan_tier.is_none() {
+                    self.plan_tier = Some("Ultra".to_string());
+                    changed = true;
+                }
+            } else if self.plan_tier.as_deref() != Some(tier.as_str())
+                || self.ultra_tier_label != ultra_tier_label
+            {
+                self.plan_tier = Some(tier);
+                self.ultra_tier_label = ultra_tier_label;
+                changed = true;
+            }
+        } else if let Some(ultra) = ultra_tier_label {
+            if self.ultra_tier_label.as_deref() != Some(ultra.as_str()) {
+                self.ultra_tier_label = Some(ultra);
+                changed = true;
+            }
+        }
+        if let Some(credits) = ai_credits {
+            if self.ai_credits != Some(credits) {
+                self.ai_credits = Some(credits);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Merges an incoming quota observation into this snapshot using per-bucket monotonic window
+    /// semantics, delegating account/tier handling to [`Self::merge_account_metadata`] and
+    /// advancing `updated_at` and per-bucket ring buffers when fresh buckets arrive.
     ///
     /// Returns `true` when at least one incoming bucket was rejected in favor of a fresher
     /// cached bucket (newer reset window or lower remaining fraction in the same window).
-    pub fn merge_observation(&mut self, incoming: QuotaSnapshot, now_unix_secs: u64) -> bool {
+    pub fn merge_quota_observation(&mut self, incoming: QuotaSnapshot, now_unix_secs: u64) -> bool {
         let prev_updated_at = self.updated_at;
+        let incoming_source = incoming.source;
         let incoming_empty = incoming.quota.is_empty();
-        if ascii_values_conflict(self.email.as_deref(), incoming.email.as_deref()) {
-            self.history.clear();
-            self.quota.clear();
-            self.plan_tier = None;
-            self.ultra_tier_label = None;
-            self.ai_credits = None;
-        }
 
-        self.source = incoming.source;
-        if incoming.email.is_some() {
-            self.email = incoming.email;
-        }
-        if incoming.plan_tier.is_some() {
-            self.plan_tier = incoming.plan_tier;
-            self.ultra_tier_label = incoming.ultra_tier_label;
-        } else if incoming.ultra_tier_label.is_some() {
-            self.ultra_tier_label = incoming.ultra_tier_label;
-        }
-        if incoming.ai_credits.is_some() {
-            self.ai_credits = incoming.ai_credits;
-        }
+        self.merge_account_metadata(
+            incoming_source,
+            incoming.email.as_deref(),
+            incoming.plan_tier.as_deref(),
+            incoming.ultra_tier_label.as_deref(),
+            incoming.ai_credits,
+            now_unix_secs,
+        );
+        self.source = incoming_source;
 
-        self.normalize_and_prune_quota(now_unix_secs);
+        self.normalize_and_prune_quota(prev_updated_at, now_unix_secs);
         let mut saw_non_expired_incoming = false;
         let mut retained_fresher_bucket = false;
         let mut inserted_keys: Vec<String> = Vec::new();
         for (key, mut inc_bucket) in incoming.quota {
             normalize_bucket_reset_time(&mut inc_bucket);
-            if is_bucket_reset_expired(&inc_bucket, now_unix_secs) {
+            if matches!(
+                resolve_bucket_reset(&inc_bucket, now_unix_secs, now_unix_secs),
+                BucketReset::Expired
+            ) {
                 continue;
             }
             saw_non_expired_incoming = true;
@@ -347,9 +469,11 @@ impl QuotaSnapshot {
                     }
                     if ir.abs_diff(pr) <= ROLLOVER_RESET_ADVANCE_SECS as u64 {
                         let prev_frac =
-                            effective_bucket_fraction(prev_bucket, prev_updated_at).map(|(f, _)| f);
+                            effective_bucket_fraction(prev_bucket, prev_updated_at, now_unix_secs)
+                                .map(|(f, _)| f);
                         let inc_frac =
-                            effective_bucket_fraction(&inc_bucket, now_unix_secs).map(|(f, _)| f);
+                            effective_bucket_fraction(&inc_bucket, now_unix_secs, now_unix_secs)
+                                .map(|(f, _)| f);
                         if let (Some(pf), Some(inf)) = (prev_frac, inc_frac) {
                             if inf > pf {
                                 retained_fresher_bucket = true;
@@ -363,16 +487,18 @@ impl QuotaSnapshot {
             self.quota.insert(key, inc_bucket);
         }
         let should_advance_ts =
-            incoming.source != QuotaSource::Stdin || incoming_empty || saw_non_expired_incoming;
+            saw_non_expired_incoming || (incoming_source.is_live_probe() && incoming_empty);
         if should_advance_ts {
             let elapsed = now_unix_secs.saturating_sub(prev_updated_at);
             if prev_updated_at > 0 && elapsed > 0 {
                 let elapsed_i64 = elapsed.min(i64::MAX as u64) as i64;
                 self.quota.retain(|key, bucket| {
-                    if inserted_keys.iter().any(|k| k == key) || bucket.reset_time.is_some() {
+                    if inserted_keys.iter().any(|k| k == key)
+                        || parsed_reset_time_unix(bucket).is_some()
+                    {
                         return true;
                     }
-                    if let Some(secs) = bucket.reset_in_seconds {
+                    if let Some(secs) = bucket.reset_in_seconds.filter(|&s| s > 0) {
                         let rem = secs.saturating_sub(elapsed_i64);
                         if rem <= 0 {
                             return false;
@@ -390,7 +516,7 @@ impl QuotaSnapshot {
 
     /// Returns `true` when persisting `self` to `quota_snapshot.json` is warranted relative to `prev`
     /// (metadata/history/bucket change, fraction shift `>= 1e-4`, or `>= 60s` heartbeat elapsed).
-    pub(crate) fn needs_persist(&self, prev: Option<&QuotaSnapshot>, now_unix_secs: u64) -> bool {
+    pub(crate) fn needs_persist(&self, prev: Option<&QuotaSnapshot>) -> bool {
         let Some(p) = prev else {
             return true;
         };
@@ -413,7 +539,7 @@ impl QuotaSnapshot {
             if cur.disabled != old.disabled || cur.remaining_amount != old.remaining_amount {
                 return true;
             }
-            let cur_reset = resolve_bucket_reset_unix(cur, now_unix_secs);
+            let cur_reset = resolve_bucket_reset_unix(cur, self.updated_at);
             let old_reset = resolve_bucket_reset_unix(old, p.updated_at);
             let reset_changed = match (cur_reset, old_reset) {
                 (None, None) => false,
@@ -436,6 +562,12 @@ impl QuotaSnapshot {
     }
 }
 
+/// Returns `true` when `key` identifies the primary `GOOGLE_ONE_AI` / `ai_credits` balance.
+pub(crate) fn is_primary_ai_credits_key(key: &str) -> bool {
+    let tokens = tokenize_alnum_lower(key);
+    tokens == ["google", "one", "ai"] || tokens == ["ai", "credits"] || tokens == ["ai", "credit"]
+}
+
 /// Parses `bucket.reset_time` as a positive Unix timestamp, normalizing epoch/negative sentinel
 /// timestamps (`<= 0`, e.g. `"1970-01-01T00:00:00Z"`) to `None`.
 pub(crate) fn parsed_reset_time_unix(bucket: &QuotaBucket) -> Option<i64> {
@@ -446,11 +578,111 @@ pub(crate) fn parsed_reset_time_unix(bucket: &QuotaBucket) -> Option<i64> {
         .filter(|&ts| ts > 0)
 }
 
-/// Returns `true` when `bucket` carries a positive `reset_time` that has already elapsed
-/// (`0 < reset_unix <= now_unix_secs`).
-pub(crate) fn is_bucket_reset_expired(bucket: &QuotaBucket, now_unix_secs: u64) -> bool {
-    let now = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
-    parsed_reset_time_unix(bucket).is_some_and(|r| r <= now)
+/// Canonical reset state for a [`QuotaBucket`] evaluated at `now_unix_secs` against `snapshot_ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucketReset {
+    /// Valid absolute `reset_time` or snapshot-age-adjusted `reset_in_seconds` still in the future.
+    Future {
+        remaining_secs: u64,
+        reset_unix: Option<i64>,
+    },
+    /// Valid `reset_time` or previously positive snapshot countdown has already elapsed.
+    Expired,
+    /// Neither a valid `reset_time` nor a positive `reset_in_seconds` is present.
+    None,
+}
+
+/// Authoritative reset-countdown resolver honoring valid absolute `reset_time` over relative
+/// `reset_in_seconds` (adjusting relative countdowns by `now_unix_secs - snapshot_ts`).
+pub(crate) fn resolve_bucket_reset(
+    bucket: &QuotaBucket,
+    snapshot_ts: u64,
+    now_unix_secs: u64,
+) -> BucketReset {
+    if let Some(reset_unix) = parsed_reset_time_unix(bucket) {
+        let diff = i128::from(reset_unix) - i128::from(now_unix_secs);
+        return if diff > 0 {
+            BucketReset::Future {
+                remaining_secs: diff.min(i128::from(u64::MAX)) as u64,
+                reset_unix: Some(reset_unix),
+            }
+        } else {
+            BucketReset::Expired
+        };
+    }
+
+    let Some(secs) = bucket.reset_in_seconds.filter(|&s| s > 0) else {
+        return BucketReset::None;
+    };
+    let elapsed = now_unix_secs
+        .saturating_sub(snapshot_ts)
+        .min(i64::MAX as u64) as i64;
+    let rem = secs.saturating_sub(elapsed);
+    if rem <= 0 {
+        BucketReset::Expired
+    } else {
+        let base = i64::try_from(snapshot_ts).unwrap_or(i64::MAX);
+        BucketReset::Future {
+            remaining_secs: rem as u64,
+            reset_unix: base.checked_add(secs),
+        }
+    }
+}
+
+/// Canonicalized capacity for an active (non-disabled, non-expired) [`QuotaBucket`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CanonicalBucketCapacity {
+    /// Remaining fraction clamped to `0.0..=1.0` (including Proto3 omitted-`0.0` recovery).
+    Fraction(f64),
+    /// Non-negative discrete remaining credit units.
+    Amount(i64),
+}
+
+/// Canonicalized active bucket capacity and reset metadata resolved once at the `agy::quota` boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CanonicalBucket {
+    pub(crate) capacity: CanonicalBucketCapacity,
+    pub(crate) remaining_reset_secs: Option<u64>,
+    pub(crate) reset_unix: Option<i64>,
+}
+
+/// Canonicalizes a [`QuotaBucket`] once against `(snapshot_ts, now_unix_secs)`, unifying
+/// disabled/expired filtering, reset precedence, and Proto3 omitted-`0.0` recovery.
+pub(crate) fn canonicalize_bucket(
+    bucket: &QuotaBucket,
+    snapshot_ts: u64,
+    now_unix_secs: u64,
+) -> Option<CanonicalBucket> {
+    if bucket.disabled == Some(true) {
+        return None;
+    }
+    let (remaining_reset_secs, reset_unix) =
+        match resolve_bucket_reset(bucket, snapshot_ts, now_unix_secs) {
+            BucketReset::Expired => return None,
+            BucketReset::Future {
+                remaining_secs,
+                reset_unix,
+            } => (Some(remaining_secs), reset_unix),
+            BucketReset::None => (None, None),
+        };
+    let capacity = if let Some(frac) = bucket.remaining_fraction.filter(|f| f.is_finite()) {
+        CanonicalBucketCapacity::Fraction(frac.clamp(0.0, 1.0))
+    } else if let Some(amt) = bucket.remaining_amount.filter(|&a| a >= 0) {
+        CanonicalBucketCapacity::Amount(amt)
+    } else if bucket.remaining_fraction.is_none()
+        && bucket.remaining_amount.is_none()
+        && remaining_reset_secs.is_some()
+    {
+        // Proto3 omits 0.0 float fields; an active future reset with absent fraction means 0% remaining.
+        CanonicalBucketCapacity::Fraction(0.0)
+    } else {
+        return None;
+    };
+    Some(CanonicalBucket {
+        capacity,
+        remaining_reset_secs,
+        reset_unix,
+    })
 }
 
 fn normalize_bucket_reset_time(bucket: &mut QuotaBucket) {
@@ -464,38 +696,28 @@ fn normalize_bucket_reset_time(bucket: &mut QuotaBucket) {
     }
 }
 
-/// Resolves a bucket's effective remaining fraction and reset timestamp for sample history,
-/// accounting for expired windows and Proto3 `0%` zero-value omission when an active future reset exists.
+/// Resolves a bucket's effective remaining fraction and reset timestamp for sample history.
 pub(crate) fn effective_bucket_fraction(
     bucket: &QuotaBucket,
+    snapshot_ts: u64,
     now_unix_secs: u64,
 ) -> Option<(f64, Option<i64>)> {
-    if bucket.disabled == Some(true) || is_bucket_reset_expired(bucket, now_unix_secs) {
-        return None;
+    let canon = canonicalize_bucket(bucket, snapshot_ts, now_unix_secs)?;
+    match canon.capacity {
+        CanonicalBucketCapacity::Fraction(frac) => Some((frac, canon.reset_unix)),
+        CanonicalBucketCapacity::Amount(_) => None,
     }
-    let reset_unix = resolve_bucket_reset_unix(bucket, now_unix_secs);
-    if let Some(frac) = bucket.remaining_fraction.filter(|f| f.is_finite()) {
-        return Some((frac.clamp(0.0, 1.0), reset_unix));
-    }
-    if bucket.remaining_amount.is_none() {
-        let now = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
-        let has_future_reset = reset_unix.is_some_and(|r| r > now);
-        if has_future_reset {
-            return Some((0.0, reset_unix));
-        }
-    }
-    None
 }
 
-fn resolve_bucket_reset_unix(bucket: &QuotaBucket, now_unix_secs: u64) -> Option<i64> {
+pub(crate) fn resolve_bucket_reset_unix(bucket: &QuotaBucket, snapshot_ts: u64) -> Option<i64> {
     if let Some(ts) = parsed_reset_time_unix(bucket) {
         return Some(ts);
     }
-    let now = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
+    let base = i64::try_from(snapshot_ts).unwrap_or(i64::MAX);
     bucket
         .reset_in_seconds
         .filter(|&s| s > 0)
-        .and_then(|s| now.checked_add(s))
+        .and_then(|s| base.checked_add(s))
 }
 
 /// Diagnostic inspection result for `quota_snapshot.json` on disk.
@@ -697,7 +919,7 @@ mod tests {
             email: Some("dev@example.com".to_string()),
             ..Default::default()
         };
-        snap.merge_observation(partial, 1_100);
+        snap.merge_quota_observation(partial, 1_100);
         assert_eq!(snap.plan_tier.as_deref(), Some("Ultra"));
         assert_eq!(snap.ultra_tier_label.as_deref(), Some("20x"));
         assert_eq!(snap.display_plan_tier().as_deref(), Some("Ultra 20x"));
@@ -711,7 +933,7 @@ mod tests {
             email: Some("dev@example.com".to_string()),
             ..Default::default()
         };
-        snap.merge_observation(downgrade, 1_200);
+        snap.merge_quota_observation(downgrade, 1_200);
         assert_eq!(snap.plan_tier.as_deref(), Some("Pro"));
         assert_eq!(snap.ultra_tier_label, None);
         assert_eq!(snap.display_plan_tier().as_deref(), Some("Pro"));
@@ -823,7 +1045,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        snap.merge_observation(consumed, now - 600);
+        snap.merge_quota_observation(consumed, now - 600);
         assert_eq!(snap.quota["gemini-5h"].remaining_fraction, Some(0.50));
         assert_eq!(snap.history["gemini-5h"].samples.len(), 2);
 
@@ -861,7 +1083,7 @@ mod tests {
             ]),
             ..Default::default()
         };
-        snap.merge_observation(stale_sibling, now);
+        snap.merge_quota_observation(stale_sibling, now);
 
         // Fresher 0.50 fraction is retained, expired gemini-weekly is ignored, and ring buffer is intact.
         assert_eq!(snap.quota["gemini-5h"].remaining_fraction, Some(0.50));
@@ -888,10 +1110,10 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let retained = snap.merge_observation(all_expired_sibling, now + 300);
+        let retained = snap.merge_quota_observation(all_expired_sibling, now + 300);
         assert!(!retained);
         assert_eq!(snap.updated_at, now);
-        assert!(!snap.needs_persist(Some(&before_all_expired), now + 300));
+        assert!(!snap.needs_persist(Some(&before_all_expired)));
     }
 
     #[test]
@@ -937,9 +1159,224 @@ mod tests {
             )]),
             ..Default::default()
         };
-        snap.merge_observation(incoming, t0 + 120);
+        snap.merge_quota_observation(incoming, t0 + 120);
         assert_eq!(snap.quota["rel-live"].reset_in_seconds, Some(480));
         assert!(!snap.quota.contains_key("rel-expiring"));
         assert_eq!(snap.quota["gemini-5h"].reset_in_seconds, Some(3_600));
+    }
+
+    #[test]
+    fn canonical_reset_prefers_absolute_reset_time_over_stale_relative_and_ages_relative_only() {
+        // 2026-11-18T12:00:00Z == 1_795_003_200.
+        let reset_unix = 1_795_003_200i64;
+        let t0 = (reset_unix as u64) - 18_000;
+        let now = (reset_unix as u64) - 3_600;
+
+        // Valid absolute reset_time overrides stale snapshot-time reset_in_seconds (18_000).
+        let both = QuotaBucket {
+            remaining_fraction: Some(0.75),
+            reset_in_seconds: Some(18_000),
+            reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_bucket_reset(&both, t0, now),
+            BucketReset::Future {
+                remaining_secs: 3_600,
+                reset_unix: Some(reset_unix),
+            },
+            "valid reset_time must win over stale reset_in_seconds"
+        );
+
+        // Valid absolute reset_time also overrides stale zero reset_in_seconds.
+        let zero_rel = QuotaBucket {
+            remaining_fraction: Some(0.50),
+            reset_in_seconds: Some(0),
+            reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_bucket_reset(&zero_rel, t0, now),
+            BucketReset::Future {
+                remaining_secs: 3_600,
+                reset_unix: Some(reset_unix),
+            },
+            "valid reset_time must win over zero reset_in_seconds"
+        );
+
+        // Relative-only bucket ages by (now - snapshot_ts) and expires once elapsed.
+        let rel_only = QuotaBucket {
+            remaining_fraction: Some(0.60),
+            reset_in_seconds: Some(7_200),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_bucket_reset(&rel_only, t0, t0 + 120),
+            BucketReset::Future {
+                remaining_secs: 7_080,
+                reset_unix: Some((t0 as i64) + 7_200),
+            },
+            "relative reset_in_seconds must subtract snapshot age"
+        );
+        assert_eq!(
+            resolve_bucket_reset(&rel_only, t0, t0 + 7_200),
+            BucketReset::Expired,
+            "relative reset_in_seconds must expire once snapshot age reaches countdown"
+        );
+
+        // Proto3 omitted 0.0 recovery via canonicalize_bucket.
+        let proto3_zero = QuotaBucket {
+            reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+            ..Default::default()
+        };
+        let canon = canonicalize_bucket(&proto3_zero, t0, now)
+            .expect("omitted fraction with future reset should recover 0.0");
+        assert_eq!(
+            canon.capacity,
+            CanonicalBucketCapacity::Fraction(0.0),
+            "proto3 omitted fraction must canonicalize to 0.0"
+        );
+        assert_eq!(
+            canon.remaining_reset_secs,
+            Some(3_600),
+            "proto3 zero bucket must carry resolved countdown"
+        );
+    }
+
+    #[test]
+    fn quota_snapshot_lifecycle_splits_metadata_updates_and_preserves_ultra_and_agy_cli_metadata() {
+        let t0 = 1_795_000_000u64;
+        let mut snap = QuotaSnapshot {
+            updated_at: t0,
+            source: QuotaSource::HubRpc,
+            plan_tier: Some("Ultra".to_string()),
+            ultra_tier_label: Some("20x".to_string()),
+            email: Some("ultra@example.com".to_string()),
+            ai_credits: Some(900),
+            quota: BTreeMap::from([(
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.80),
+                    reset_in_seconds: Some(7_200),
+                    ..Default::default()
+                },
+            )]),
+            history: BTreeMap::new(),
+        };
+
+        // Stdin metadata-only tick with "Pro" preserves Ultra 20x and does NOT advance updated_at.
+        let changed = snap.merge_account_metadata(
+            QuotaSource::Stdin,
+            Some("ultra@example.com"),
+            Some("Pro"),
+            None,
+            None,
+            t0 + 600,
+        );
+        assert!(!changed, "matching stdin Pro metadata should be a no-op");
+        assert_eq!(
+            snap.updated_at, t0,
+            "metadata update must not advance updated_at"
+        );
+        assert_eq!(
+            snap.display_plan_tier().as_deref(),
+            Some("Ultra 20x"),
+            "stdin Pro must preserve cached Ultra 20x multiplier"
+        );
+
+        // AgyCli bucket observation updates buckets and updated_at without clobbering cached metadata.
+        let cli_obs = QuotaSnapshot {
+            updated_at: t0 + 900,
+            source: QuotaSource::AgyCli,
+            quota: BTreeMap::from([(
+                "gemini-5h".to_string(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.65),
+                    reset_time: Some("2026-11-18T14:00:00Z".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        snap.merge_quota_observation(cli_obs, t0 + 900);
+        assert_eq!(
+            snap.source,
+            QuotaSource::AgyCli,
+            "source should update to AgyCli"
+        );
+        assert_eq!(
+            snap.updated_at,
+            t0 + 900,
+            "fresh AgyCli buckets should advance updated_at"
+        );
+        assert_eq!(
+            snap.email.as_deref(),
+            Some("ultra@example.com"),
+            "AgyCli merge must preserve cached email"
+        );
+        assert_eq!(
+            snap.display_plan_tier().as_deref(),
+            Some("Ultra 20x"),
+            "AgyCli merge must preserve cached Ultra 20x tier"
+        );
+        assert_eq!(
+            snap.ai_credits,
+            Some(900),
+            "AgyCli merge must preserve cached ai_credits"
+        );
+        assert_eq!(
+            snap.quota["gemini-5h"].remaining_fraction,
+            Some(0.65),
+            "AgyCli bucket fraction should be merged"
+        );
+
+        // Stdin "Free" downgrade clears stale Ultra multiplier without advancing updated_at.
+        let downgraded = snap.merge_account_metadata(
+            QuotaSource::Stdin,
+            Some("ultra@example.com"),
+            Some("Free"),
+            None,
+            None,
+            t0 + 1_200,
+        );
+        assert!(downgraded, "tier change to Free must report dirty");
+        assert_eq!(
+            snap.updated_at,
+            t0 + 900,
+            "metadata downgrade must not bump bucket timestamp"
+        );
+        assert_eq!(
+            snap.plan_tier.as_deref(),
+            Some("Free"),
+            "plan_tier should update to Free"
+        );
+        assert_eq!(
+            snap.ultra_tier_label, None,
+            "ultra_tier_label must clear on downgrade"
+        );
+
+        // Account conflict resets buckets, tier, and credits.
+        let switched = snap.merge_account_metadata(
+            QuotaSource::Stdin,
+            Some("other@example.com"),
+            Some("Pro"),
+            None,
+            None,
+            t0 + 1_500,
+        );
+        assert!(switched, "account switch must report dirty");
+        assert!(
+            snap.quota.is_empty(),
+            "account switch must clear cached buckets"
+        );
+        assert_eq!(
+            snap.ai_credits, None,
+            "account switch must clear cached credits"
+        );
+        assert_eq!(
+            snap.email.as_deref(),
+            Some("other@example.com"),
+            "email should switch"
+        );
     }
 }

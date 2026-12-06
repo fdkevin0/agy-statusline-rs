@@ -9,7 +9,9 @@ use crate::agy::db::{OrchestratorPhase, RetryAnomalySummary};
 use crate::agy::model::split_parenthetical_effort;
 use crate::agy::protobuf::RetryStatusClass;
 use crate::config::layout::{GlyphMode, WidgetId};
-use crate::statusline::metrics::{classify_credit_severity, CreditSeverity, CreditView, QuotaView};
+use crate::statusline::metrics::{
+    format_quota_pct, CreditSeverity, CreditView, QuotaCapacity, QuotaSeverity, QuotaView,
+};
 use crate::statusline::theme::Palette;
 use crate::statusline::{
     single_active_subagent_label, subagent_count, workspace_basename, ResolvedModel,
@@ -23,7 +25,8 @@ use crate::sys::fmt::{
 const CACHE_HIT_MIN_CONTEXT_TOKENS: u64 = 10_000;
 
 use super::{
-    build_progress_bar_with_chars, CompactStage, RenderContext, Renderer, ResolvedCost, Segment,
+    build_progress_bar_with_chars, CompactStage, CreditPlacement, RenderContext, Renderer,
+    ResolvedCost, Segment,
 };
 
 impl Renderer<'_> {
@@ -638,13 +641,13 @@ impl Renderer<'_> {
         let glyphs = self.glyphs;
 
         let Some(q) = view else {
-            let allow_credit_fallback = match widget {
-                WidgetId::Quota5h => true,
-                WidgetId::QuotaWeekly => !ctx.layout_has_quota_5h || ctx.quota_5h.is_some(),
-                _ => false,
-            };
-            if allow_credit_fallback {
-                if let Some(credit) = ctx.visible_primary_credit() {
+            let show_credit_fallback = matches!(
+                (widget, ctx.credit_placement),
+                (WidgetId::Quota5h, CreditPlacement::FallbackIn5h)
+                    | (WidgetId::QuotaWeekly, CreditPlacement::FallbackInWeekly)
+            );
+            if show_credit_fallback {
+                if let Some(credit) = ctx.primary_credit.as_ref() {
                     return Some(self.render_credit_segment(widget, credit));
                 }
             }
@@ -652,50 +655,41 @@ impl Renderer<'_> {
                 .then(|| Segment::plain(widget, format!("{fallback_label} --"), pal.muted, false));
         };
         let label = &q.label;
-        let (core, mut fg, mut bold) = if let Some(amt) = q.remaining_amount {
-            let (fg, bold) = credit_severity_style(classify_credit_severity(amt), pal);
-            (format!("{label} {amt}"), fg, bold)
-        } else {
-            let core = format!(
-                "{label} {}",
-                crate::statusline::metrics::format_quota_pct(q.remaining_pct)
-            );
-            let (fg, bold) = if q.remaining_pct <= 10.0 {
-                (pal.ctx_crit, true)
-            } else if q.will_exhaust_before_reset {
-                (pal.ctx_warn, true)
-            } else if q.remaining_pct <= 30.0 || q.pace_behind {
-                (pal.ctx_warn, false)
-            } else {
-                (pal.ctx_ok, false)
-            };
-            (core, fg, bold)
+        let core = match q.capacity {
+            QuotaCapacity::Credits(amt) => format!("{label} {amt}"),
+            QuotaCapacity::Percent { remaining_pct, .. } => {
+                format!("{label} {}", format_quota_pct(remaining_pct))
+            }
         };
+        let (mut fg, mut bold) = quota_severity_style(q.severity(), pal);
         let mut full = core.clone();
         if let Some(reset) = &q.reset_compact {
             full.push(' ');
             full.push_str(glyphs.reset);
             full.push_str(reset);
         }
-        if q.remaining_amount.is_none() && q.will_exhaust_before_reset && q.remaining_pct > 0.0 {
-            if let Some(eta) = q
-                .eta_secs
-                .filter(|&e| e > 0 && q.burn_rate_pct_per_hr.is_some())
-            {
-                full.push_str(" !");
-                full.push_str(&format_duration_compact(eta as u64));
-            } else {
-                full.push_str(" !");
+        if let QuotaCapacity::Percent {
+            remaining_pct,
+            burn,
+            will_exhaust_before_reset: true,
+            ..
+        } = q.capacity
+        {
+            if remaining_pct > 0.0 {
+                if let Some(eta) = burn
+                    .eta_secs
+                    .filter(|&e| e > 0 && burn.burn_rate_pct_per_hr.is_some())
+                {
+                    full.push_str(" !");
+                    full.push_str(&format_duration_compact(eta as u64));
+                } else {
+                    full.push_str(" !");
+                }
             }
         }
         // Surface low/critical AI credits alongside Quota5h when QuotaWeekly will not display them.
-        if widget == WidgetId::Quota5h
-            && (!ctx.layout_has_quota_weekly || ctx.quota_weekly.is_some())
-        {
-            if let Some(credit) = ctx
-                .visible_primary_credit()
-                .filter(|c| c.severity != CreditSeverity::Ok)
-            {
+        if widget == WidgetId::Quota5h && ctx.credit_placement == CreditPlacement::InlineOn5h {
+            if let Some(credit) = ctx.primary_credit.as_ref() {
                 let _ = write!(full, " cr:{}", credit.remaining_amount);
                 if credit.severity == CreditSeverity::Critical {
                     fg = pal.ctx_crit;
@@ -854,6 +848,15 @@ impl Renderer<'_> {
             }
             _ => None,
         }
+    }
+}
+
+fn quota_severity_style(severity: QuotaSeverity, pal: &Palette) -> (u8, bool) {
+    match severity {
+        QuotaSeverity::Critical => (pal.ctx_crit, true),
+        QuotaSeverity::Exhausting => (pal.ctx_warn, true),
+        QuotaSeverity::Warn => (pal.ctx_warn, false),
+        QuotaSeverity::Ok => (pal.ctx_ok, false),
     }
 }
 

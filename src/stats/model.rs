@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::agy::protobuf::{RetryAttemptRecord, RetryStatusClass};
+use crate::agy::quota::is_primary_ai_credits_key;
+use crate::agy::quota::view::{classify_quota_severity, QuotaSeverity};
+pub use crate::agy::quota::CreditSeverity;
 
 /// Aggregated retry, error-step, and compaction-checkpoint diagnostics extracted from SQLite DBs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -138,6 +141,18 @@ pub struct QuotaWindowReport {
     pub will_exhaust_before_reset: bool,
 }
 
+impl QuotaWindowReport {
+    /// Returns the unified warning severity band for this quota window report.
+    pub(crate) fn severity(&self) -> QuotaSeverity {
+        classify_quota_severity(
+            self.remaining_pct,
+            self.remaining_amount,
+            self.pace_behind,
+            self.will_exhaust_before_reset,
+        )
+    }
+}
+
 /// Serializable multi-pool quota entry (`Gemini`, `Argon`, `Carbon`, `Claude/3P`, etc.).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaPoolReport {
@@ -164,7 +179,7 @@ pub struct QuotaCreditReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_compact: Option<String>,
     /// Warning severity (`"ok"`, `"low"`, or `"critical"`).
-    pub severity: String,
+    pub severity: CreditSeverity,
 }
 
 /// Live or cached multi-pool quota and AI credits summary exposed on [`StatsReport`].
@@ -203,11 +218,9 @@ impl StatsQuotaReport {
 
     /// Credit buckets excluding `google_one_ai`/`ai_credits` when already surfaced via `ai_credits`.
     pub(super) fn extra_credits(&self) -> impl Iterator<Item = &QuotaCreditReport> {
-        self.credits.iter().filter(|credit| {
-            !(self.ai_credits.is_some()
-                && (credit.key.eq_ignore_ascii_case("google_one_ai")
-                    || credit.key.eq_ignore_ascii_case("ai_credits")))
-        })
+        self.credits
+            .iter()
+            .filter(|credit| !(self.ai_credits.is_some() && is_primary_ai_credits_key(&credit.key)))
     }
 }
 

@@ -1,25 +1,32 @@
 //! Opportunistic zero-dependency `daemon/hub_*.json` discovery and loopback HTTP/1.1 Connect RPC client.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::agy::model::is_generic_model_noise_token;
-use crate::agy::quota::view::{parse_window_token, parse_window_tokens_at};
+use crate::agy::quota::view::{
+    parse_window_token, parse_window_tokens_at, STRUCTURAL_NOISE_TOKENS,
+};
 use crate::agy::quota::{
-    load_quota_snapshot, save_quota_snapshot, QuotaBucket, QuotaSnapshot, QuotaSource,
+    canonicalize_bucket, is_primary_ai_credits_key, load_quota_snapshot, resolve_bucket_reset,
+    save_quota_snapshot, BucketReset, CanonicalBucketCapacity, QuotaBucket, QuotaSnapshot,
+    QuotaSource,
 };
 use crate::sys::fmt::{tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{is_real_dir, modified_timestamp, read_bounded_regular_file};
+use crate::sys::process::{run_command_stdout_bounded, BoundedCommandError};
 use crate::sys::time::parse_rfc3339_unix_secs;
 
-/// Freshness TTL (seconds) before cached Hub RPC snapshots trigger a new loopback probe.
+/// Freshness TTL (seconds) before cached Hub RPC / `agy usage` snapshots trigger a new live probe.
 pub const HUB_RPC_FRESH_TTL_SECS: u64 = 10;
 /// Connect timeout for strictly loopback (`127.0.0.1`) Hub RPC probes.
 pub const HUB_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -27,13 +34,44 @@ pub const HUB_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 pub const HUB_IO_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum HTTP response body bytes accepted from a local Hub RPC endpoint (`256 KiB`).
 pub const HUB_MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
+/// Wall-clock timeout for non-hot-path `agy usage --json` fallback execution.
+pub const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum stdout bytes accepted from `agy usage --json` (`256 KiB`).
+pub const AGY_USAGE_MAX_STDOUT_BYTES: u64 = 256 * 1024;
 
 const HUB_MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HUB_DISCOVERY_FILE_BYTES: u64 = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 128;
-const SIX_HOURS_SECS: i64 = 6 * 3_600;
+const SIX_HOURS_SECS: u64 = 6 * 3_600;
 const SHARED_QUOTA_FRAC_EPS: f64 = 0.015;
 const SHARED_QUOTA_RESET_EPS_SECS: i64 = 120;
+
+/// Controls non-hot-path `agy usage --json` subprocess fallback when no live Hub daemon is found.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum AgyUsageFallback<'a> {
+    /// Do not spawn `agy usage --json` (default for Hub-only probes and isolated tests).
+    #[default]
+    Disabled,
+    /// Skip `agy usage --json` because `GEMINI_API_KEY` is active (`agy usage` exits `2`).
+    SkippedApiKey,
+    /// Search explicit `path_env` for `agy` and invoke bounded `agy usage --json`.
+    Enabled {
+        /// Explicit `PATH` used to locate the `agy` binary.
+        path_env: Option<&'a OsStr>,
+    },
+}
+
+/// Builds an [`AgyUsageFallback`] policy from explicit `GEMINI_API_KEY` state and `PATH`.
+pub(crate) fn agy_usage_fallback_for(
+    gemini_api_key_set: bool,
+    path_env: Option<&OsStr>,
+) -> AgyUsageFallback<'_> {
+    if gemini_api_key_set {
+        AgyUsageFallback::SkippedApiKey
+    } else {
+        AgyUsageFallback::Enabled { path_env }
+    }
+}
 
 /// Discovered local Antigravity Hub / Language Server loopback endpoint.
 #[derive(Clone, PartialEq, Eq)]
@@ -523,13 +561,10 @@ fn is_generic_pool_noise_token(tok: &str) -> bool {
         || parse_window_token(tok).is_some()
         || is_generic_model_noise_token(tok)
         || is_placeholder_model_token(tok)
+        || STRUCTURAL_NOISE_TOKENS.contains(&tok)
         || matches!(
             tok,
-            "wtu"
-                | "quota"
-                | "pool"
-                | "limit"
-                | "bucket"
+            "bucket"
                 | "model"
                 | "models"
                 | "shared"
@@ -546,6 +581,7 @@ fn is_generic_pool_noise_token(tok: &str) -> bool {
                 | "day"
                 | "days"
                 | "month"
+                | "remaining"
         )
 }
 
@@ -562,43 +598,32 @@ fn collect_pool_qualifiers(raw: &str, exclude: &[&str]) -> Vec<String> {
     out
 }
 
-fn classify_rpc_pool_slug(
-    group_name: &str,
-    group_desc: &str,
-    bucket_id: &str,
-    bucket_name: &str,
-) -> String {
-    let primary = format!("{bucket_id} {bucket_name} {group_name}");
-    let primary_lower = primary.to_ascii_lowercase();
-    let desc_lower = group_desc.to_ascii_lowercase();
-
-    if is_third_party_text(&primary)
-        || (!primary_lower.contains("gemini") && is_third_party_text(group_desc))
+fn classify_pool_slug(primary_fields: &[&str], fallback_desc: Option<&str>) -> Option<String> {
+    let primary_has_gemini = primary_fields
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("gemini"));
+    if primary_fields.iter().any(|s| is_third_party_text(s))
+        || (!primary_has_gemini && fallback_desc.is_some_and(is_third_party_text))
     {
-        return "3p".to_string();
+        return Some("3p".to_string());
     }
-    if primary_lower.contains("gemini") || desc_lower.contains("gemini") {
-        let mut qualifiers = collect_pool_qualifiers(bucket_id, &["gemini"]);
-        if qualifiers.is_empty() {
-            qualifiers = collect_pool_qualifiers(bucket_name, &["gemini"]);
+    let desc_has_gemini = fallback_desc.is_some_and(|d| d.to_ascii_lowercase().contains("gemini"));
+    if primary_has_gemini || desc_has_gemini {
+        for src in primary_fields {
+            let qualifiers = collect_pool_qualifiers(src, &["gemini"]);
+            if !qualifiers.is_empty() {
+                return Some(format!("gemini-{}", qualifiers.join("-")));
+            }
         }
-        if qualifiers.is_empty() {
-            qualifiers = collect_pool_qualifiers(group_name, &["gemini"]);
-        }
-        return if qualifiers.is_empty() {
-            "gemini".to_string()
-        } else {
-            format!("gemini-{}", qualifiers.join("-"))
-        };
+        return Some("gemini".to_string());
     }
-
-    for src in [bucket_id, bucket_name, group_name] {
+    for src in primary_fields {
         let tokens = collect_pool_qualifiers(src, &[]);
         if !tokens.is_empty() {
-            return tokens.join("-");
+            return Some(tokens.join("-"));
         }
     }
-    "other".to_string()
+    None
 }
 
 fn extract_window_slug(raw: &str) -> Option<String> {
@@ -615,9 +640,20 @@ fn extract_window_slug(raw: &str) -> Option<String> {
     None
 }
 
-fn classify_rpc_bucket_window(bucket: &Value, now_unix_secs: u64) -> String {
-    for key in ["window", "bucketId", "displayName"] {
-        if let Some(slug) = bucket
+fn infer_window_from_reset(bucket: &QuotaBucket, now_unix_secs: u64) -> &'static str {
+    match resolve_bucket_reset(bucket, now_unix_secs, now_unix_secs) {
+        BucketReset::Future { remaining_secs, .. } if remaining_secs > SIX_HOURS_SECS => "weekly",
+        _ => "5h",
+    }
+}
+
+fn classify_rpc_bucket_window(
+    raw_bucket: &Value,
+    norm: &QuotaBucket,
+    now_unix_secs: u64,
+) -> String {
+    for key in ["window", "bucketId", "id", "displayName", "name"] {
+        if let Some(slug) = raw_bucket
             .get(key)
             .and_then(Value::as_str)
             .and_then(extract_window_slug)
@@ -625,17 +661,7 @@ fn classify_rpc_bucket_window(bucket: &Value, now_unix_secs: u64) -> String {
             return slug;
         }
     }
-    let diff = bucket
-        .get("resetTime")
-        .and_then(Value::as_str)
-        .and_then(parse_rfc3339_unix_secs)
-        .map(|r| r - i64::try_from(now_unix_secs).unwrap_or(i64::MAX))
-        .or_else(|| bucket.get("resetInSeconds").and_then(parse_i64_flexible));
-    if diff.is_some_and(|d| d > 0 && d <= SIX_HOURS_SECS) {
-        "5h".to_string()
-    } else {
-        "weekly".to_string()
-    }
+    infer_window_from_reset(norm, now_unix_secs).to_string()
 }
 
 fn normalize_rpc_quota_bucket(raw: &Value, now_unix_secs: u64) -> Option<QuotaBucket> {
@@ -673,31 +699,18 @@ fn normalize_rpc_quota_bucket(raw: &Value, now_unix_secs: u64) -> Option<QuotaBu
         .and_then(parse_f64_flexible)
         .map(|f| f.clamp(0.0, 1.0));
 
-    let effective_frac = match remaining_fraction {
-        Some(f) => Some(f),
-        None if remaining_amount.is_none() => {
-            // Proto3 zero-value omission: absent fraction with an active future reset means 0%.
-            let has_future_reset = reset_time
-                .as_deref()
-                .and_then(parse_rfc3339_unix_secs)
-                .is_some_and(|r| r > i64::try_from(now_unix_secs).unwrap_or(i64::MAX))
-                || reset_in_seconds.is_some_and(|s| s > 0);
-            has_future_reset.then_some(0.0)
-        }
-        None => None,
-    };
-
-    if effective_frac.is_none() && remaining_amount.is_none() {
-        return None;
-    }
-
-    Some(QuotaBucket {
-        remaining_fraction: effective_frac,
+    let mut candidate = QuotaBucket {
+        remaining_fraction,
         remaining_amount,
         reset_in_seconds,
         reset_time,
         disabled,
-    })
+    };
+    let canon = canonicalize_bucket(&candidate, now_unix_secs, now_unix_secs)?;
+    if let CanonicalBucketCapacity::Fraction(frac) = canon.capacity {
+        candidate.remaining_fraction = Some(frac);
+    }
+    Some(candidate)
 }
 
 fn quotas_match_shared_pool(a: &QuotaBucket, b: &QuotaBucket) -> bool {
@@ -745,9 +758,16 @@ fn strip_google_ai_prefix(raw: &str) -> Option<String> {
     }
 }
 
-fn extract_tier_and_account(
-    user_status: &Value,
-) -> (Option<String>, Option<String>, Option<String>, Option<i64>) {
+#[derive(Default)]
+struct ExtractedAccount {
+    email: Option<String>,
+    plan_tier: Option<String>,
+    ultra_tier_label: Option<String>,
+    ai_credits: Option<i64>,
+    credit_buckets: Vec<(String, i64)>,
+}
+
+fn extract_tier_and_account(user_status: &Value) -> ExtractedAccount {
     let email = user_status
         .get("email")
         .and_then(Value::as_str)
@@ -819,21 +839,37 @@ fn extract_tier_and_account(
         None
     };
 
-    let ai_credits = user_tier
+    let mut ai_credits = None;
+    let mut credit_buckets = Vec::new();
+    if let Some(credits) = user_tier
         .and_then(|t| t.get("availableCredits"))
         .and_then(Value::as_array)
-        .and_then(|credits| {
-            credits.iter().find_map(|entry| {
-                let kind = entry.get("creditType").and_then(Value::as_str)?;
-                if kind == "GOOGLE_ONE_AI" {
-                    entry.get("creditAmount").and_then(parse_i64_flexible)
-                } else {
-                    None
-                }
-            })
-        });
+    {
+        for entry in credits {
+            let Some(kind) = entry.get("creditType").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(amount) = entry.get("creditAmount").and_then(parse_i64_flexible) else {
+                continue;
+            };
+            let key = tokenize_alnum_lower(kind).join("_");
+            if key.is_empty() {
+                continue;
+            }
+            if key == "google_one_ai" || (ai_credits.is_none() && is_primary_ai_credits_key(&key)) {
+                ai_credits = Some(amount);
+            }
+            credit_buckets.push((key, amount));
+        }
+    }
 
-    (email, plan_tier, ultra_tier_label, ai_credits)
+    ExtractedAccount {
+        email,
+        plan_tier,
+        ultra_tier_label,
+        ai_credits,
+        credit_buckets,
+    }
 }
 
 fn insert_pool_bucket(
@@ -884,16 +920,29 @@ fn collect_summary_buckets(
         let Some(norm) = normalize_rpc_quota_bucket(b, now_unix_secs) else {
             return;
         };
-        let bucket_id = b.get("bucketId").and_then(Value::as_str).unwrap_or("");
-        let bucket_name = b.get("displayName").and_then(Value::as_str).unwrap_or("");
-        let slug = classify_rpc_pool_slug(group_name, group_desc, bucket_id, bucket_name);
-        let window = classify_rpc_bucket_window(b, now_unix_secs);
+        let bucket_id = b
+            .get("bucketId")
+            .or_else(|| b.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let bucket_name = b
+            .get("displayName")
+            .or_else(|| b.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let slug = classify_pool_slug(&[bucket_id, bucket_name, group_name], Some(group_desc))
+            .unwrap_or_else(|| "other".to_string());
+        let window = classify_rpc_bucket_window(b, &norm, now_unix_secs);
         insert_pool_bucket(quota, &slug, &window, norm, now_unix_secs);
     };
 
     if let Some(groups) = raw_summary.get("groups").and_then(Value::as_array) {
         for grp in groups {
-            let group_name = grp.get("displayName").and_then(Value::as_str).unwrap_or("");
+            let group_name = grp
+                .get("displayName")
+                .or_else(|| grp.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let group_desc = grp.get("description").and_then(Value::as_str).unwrap_or("");
             for b in grp
                 .get("buckets")
@@ -911,45 +960,6 @@ fn collect_summary_buckets(
     }
 }
 
-fn infer_window_from_reset(bucket: &QuotaBucket, now_unix_secs: u64) -> &'static str {
-    let diff = bucket
-        .reset_time
-        .as_deref()
-        .and_then(parse_rfc3339_unix_secs)
-        .map(|r| r - i64::try_from(now_unix_secs).unwrap_or(i64::MAX))
-        .or(bucket.reset_in_seconds);
-    if diff.is_some_and(|d| d > SIX_HOURS_SECS) {
-        "weekly"
-    } else {
-        "5h"
-    }
-}
-
-fn derive_fallback_model_slug(fields: [&str; 3]) -> Option<String> {
-    if fields.iter().any(|s| is_third_party_text(s)) {
-        return Some("3p".to_string());
-    }
-    if fields
-        .iter()
-        .any(|s| s.to_ascii_lowercase().contains("gemini"))
-    {
-        for src in fields {
-            let qualifiers = collect_pool_qualifiers(src, &["gemini"]);
-            if !qualifiers.is_empty() {
-                return Some(format!("gemini-{}", qualifiers.join("-")));
-            }
-        }
-        return Some("gemini".to_string());
-    }
-    for src in fields {
-        let tokens = collect_pool_qualifiers(src, &[]);
-        if !tokens.is_empty() {
-            return Some(tokens.join("-"));
-        }
-    }
-    None
-}
-
 fn is_base_pool_key(key: &str, base_slug: &str) -> bool {
     let Some(rest) = key
         .strip_prefix(base_slug)
@@ -957,7 +967,7 @@ fn is_base_pool_key(key: &str, base_slug: &str) -> bool {
     else {
         return false;
     };
-    (!rest.contains('-') && parse_window_token(rest).is_some()) || rest == "weekly"
+    !rest.contains('-') && parse_window_token(rest).is_some()
 }
 
 fn infer_fallback_model_pools(
@@ -988,7 +998,7 @@ fn infer_fallback_model_pools(
             .and_then(|m| m.get("model"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Some(slug) = derive_fallback_model_slug([model_id, label, model_alias]) {
+        if let Some(slug) = classify_pool_slug(&[model_id, label, model_alias], None) {
             samples.entry(slug).or_insert(norm);
         }
     }
@@ -1045,8 +1055,7 @@ pub fn parse_hub_quota_responses(
     let user_status = user_status_resp
         .map(unwrap_rpc_response)
         .and_then(|v| v.get("userStatus").or(Some(v)));
-    let (email, plan_tier, ultra_tier_label, ai_credits) =
-        user_status.map_or((None, None, None, None), extract_tier_and_account);
+    let account = user_status.map_or_else(ExtractedAccount::default, extract_tier_and_account);
 
     // Fallback inference from `clientModelConfigs.quotaInfo` for Pro Argon/Carbon pools
     // or when `RetrieveUserQuotaSummary` returned no buckets for a family.
@@ -1054,11 +1063,11 @@ pub fn parse_hub_quota_responses(
         infer_fallback_model_pools(status, &mut quota, now_unix_secs);
     }
 
-    if let Some(credits) = ai_credits {
+    for (key, amount) in account.credit_buckets {
         quota.insert(
-            "google_one_ai".to_string(),
+            key,
             QuotaBucket {
-                remaining_amount: Some(credits),
+                remaining_amount: Some(amount),
                 ..Default::default()
             },
         );
@@ -1067,15 +1076,81 @@ pub fn parse_hub_quota_responses(
     let mut snap = QuotaSnapshot {
         updated_at: now_unix_secs,
         source: QuotaSource::HubRpc,
-        plan_tier,
-        ultra_tier_label,
-        email,
-        ai_credits,
+        plan_tier: account.plan_tier,
+        ultra_tier_label: account.ultra_tier_label,
+        email: account.email,
+        ai_credits: account.ai_credits,
         quota,
         history: BTreeMap::new(),
     };
+    snap.normalize_and_prune_quota(now_unix_secs, now_unix_secs);
     snap.record_bucket_samples(now_unix_secs);
     snap
+}
+
+/// Parses `agy usage --json` output (`command.data.groups[].buckets[]`) into a [`QuotaSnapshot`]
+/// without populating account/tier/credit fields so merging preserves cached metadata.
+pub fn parse_agy_usage_json(raw: &Value, now_unix_secs: u64) -> Option<QuotaSnapshot> {
+    if raw
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
+    {
+        return None;
+    }
+    let data = raw
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .or_else(|| raw.get("data"))
+        .unwrap_or(raw);
+    let mut quota = BTreeMap::new();
+    collect_summary_buckets(data, &mut quota, now_unix_secs);
+    if quota.is_empty() {
+        return None;
+    }
+    let mut snap = QuotaSnapshot {
+        updated_at: now_unix_secs,
+        source: QuotaSource::AgyCli,
+        quota,
+        ..Default::default()
+    };
+    snap.normalize_and_prune_quota(now_unix_secs, now_unix_secs);
+    if snap.quota.is_empty() {
+        return None;
+    }
+    snap.record_bucket_samples(now_unix_secs);
+    Some(snap)
+}
+
+/// Probes `agy usage --json` in a bounded subprocess (non-hot-path only).
+fn probe_agy_usage_cli(path_env: &OsStr, now_unix_secs: u64) -> Result<QuotaSnapshot, String> {
+    let agy_bin = which::which_in("agy", Some(path_env), ".")
+        .map_err(|_| "agy binary not found".to_string())?;
+    let mut cmd = Command::new(&agy_bin);
+    cmd.args(["usage", "--json"]);
+    let out = run_command_stdout_bounded(&mut cmd, AGY_USAGE_TIMEOUT, AGY_USAGE_MAX_STDOUT_BYTES)
+        .map_err(|err| match err {
+        BoundedCommandError::TimedOut => "agy usage timed out".to_string(),
+        BoundedCommandError::Io(e) => format!("agy usage failed: {e}"),
+    })?;
+    if out.truncated {
+        return Err("agy usage output exceeded size cap".to_string());
+    }
+    let Some(status) = out.status else {
+        return Err("agy usage did not exit cleanly".to_string());
+    };
+    if !status.success() {
+        return Err(match status.code() {
+            Some(2) => {
+                "agy usage unavailable (exit 2; API key mode or unauthenticated)".to_string()
+            }
+            _ => format!("agy usage failed ({status})"),
+        });
+    }
+    let parsed: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid agy usage JSON: {e}"))?;
+    parse_agy_usage_json(&parsed, now_unix_secs)
+        .ok_or_else(|| "agy usage returned no active quota buckets".to_string())
 }
 
 /// Probes a single discovered [`HubEndpoint`] for `RetrieveUserQuotaSummary` and `GetUserStatus`.
@@ -1103,7 +1178,7 @@ pub fn probe_hub_endpoint(endpoint: &HubEndpoint, now_unix_secs: u64) -> io::Res
     }
 }
 
-/// Loads a fresh (`< 10s`) cached Hub RPC snapshot when available, otherwise opportunistically
+/// Loads a fresh (`< 10s`) cached live quota snapshot when available, otherwise opportunistically
 /// probes local `daemon/hub_*.json` loopback endpoints and persists the merged snapshot to
 /// `quota_snapshot.json` (falling back to any existing cached snapshot if probing fails).
 pub fn fetch_or_load_quota_snapshot(
@@ -1112,10 +1187,49 @@ pub fn fetch_or_load_quota_snapshot(
     now_unix_secs: u64,
     force_refresh: bool,
 ) -> Option<HubQuotaResult> {
+    fetch_or_load_quota_snapshot_with(
+        daemon_dirs,
+        cache_dir,
+        now_unix_secs,
+        force_refresh,
+        AgyUsageFallback::Disabled,
+    )
+}
+
+/// Like [`fetch_or_load_quota_snapshot`], with an optional non-hot-path `agy usage --json`
+/// fallback when no live Hub daemon is available.
+pub fn fetch_or_load_quota_snapshot_with(
+    daemon_dirs: &[PathBuf],
+    cache_dir: Option<&Path>,
+    now_unix_secs: u64,
+    force_refresh: bool,
+    usage_fallback: AgyUsageFallback<'_>,
+) -> Option<HubQuotaResult> {
+    fetch_or_load_quota_snapshot_with_probe(
+        daemon_dirs,
+        cache_dir,
+        now_unix_secs,
+        force_refresh,
+        usage_fallback,
+        |paths| probe_agy_usage_cli(paths, now_unix_secs),
+    )
+}
+
+pub(crate) fn fetch_or_load_quota_snapshot_with_probe<F>(
+    daemon_dirs: &[PathBuf],
+    cache_dir: Option<&Path>,
+    now_unix_secs: u64,
+    force_refresh: bool,
+    usage_fallback: AgyUsageFallback<'_>,
+    run_agy_usage: F,
+) -> Option<HubQuotaResult>
+where
+    F: FnOnce(&OsStr) -> Result<QuotaSnapshot, String>,
+{
     let cached = cache_dir.and_then(|dir| load_quota_snapshot(dir).ok().flatten());
     if !force_refresh
         && cached.as_ref().is_some_and(|snap| {
-            snap.source == QuotaSource::HubRpc
+            snap.source.is_live_probe()
                 && now_unix_secs.saturating_sub(snap.updated_at) < HUB_RPC_FRESH_TTL_SECS
         })
     {
@@ -1135,7 +1249,7 @@ pub fn fetch_or_load_quota_snapshot(
             Ok(incoming) => {
                 let merged = match cached {
                     Some(mut prev) => {
-                        prev.merge_observation(incoming, now_unix_secs);
+                        prev.merge_quota_observation(incoming, now_unix_secs);
                         prev
                     }
                     None => incoming,
@@ -1156,6 +1270,42 @@ pub fn fetch_or_load_quota_snapshot(
         }
     }
 
+    let mut attempted = !endpoints.is_empty();
+    match usage_fallback {
+        AgyUsageFallback::Enabled {
+            path_env: Some(paths),
+        } => {
+            attempted = true;
+            match run_agy_usage(paths) {
+                Ok(incoming) => {
+                    let merged = match cached {
+                        Some(mut prev) => {
+                            prev.merge_quota_observation(incoming, now_unix_secs);
+                            prev
+                        }
+                        None => incoming,
+                    };
+                    if let Some(dir) = cache_dir {
+                        let _ = save_quota_snapshot(dir, &merged);
+                    }
+                    return Some(HubQuotaResult {
+                        snapshot: merged,
+                        from_cache: false,
+                        live_probe_attempted: true,
+                        probe_error: None,
+                    });
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        AgyUsageFallback::SkippedApiKey => {
+            last_err = Some("skipped agy usage (GEMINI_API_KEY active)".to_string());
+        }
+        AgyUsageFallback::Disabled | AgyUsageFallback::Enabled { path_env: None } => {}
+    }
+
     let probe_error = last_err.or_else(|| {
         if endpoints.is_empty() {
             Some("no active Hub daemon found".to_string())
@@ -1167,7 +1317,7 @@ pub fn fetch_or_load_quota_snapshot(
     cached.map(|snapshot| HubQuotaResult {
         snapshot,
         from_cache: true,
-        live_probe_attempted: !endpoints.is_empty(),
+        live_probe_attempted: attempted,
         probe_error,
     })
 }
@@ -1548,5 +1698,291 @@ mod tests {
         assert_eq!(extract_window_slug("24-hour").as_deref(), Some("24h"));
         assert_eq!(extract_window_slug("five hour").as_deref(), Some("5h"));
         assert_eq!(extract_window_slug("5 hrs").as_deref(), Some("5h"));
+    }
+
+    #[test]
+    fn parses_agy_usage_json_and_merges_without_clobbering_cached_account_metadata() {
+        let now = 1_796_580_000u64;
+        let usage_json = serde_json::json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.83,
+                                    "reset_time": "2026-12-12T21:53:03Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.90,
+                                    "reset_time": "2026-12-06T22:53:03Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Models within this group: Claude Opus 5.5",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.66,
+                                    "reset_time": "2026-12-08T03:35:29Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let parsed = parse_agy_usage_json(&usage_json, now)
+            .expect("valid agy usage --json must parse into QuotaSnapshot");
+        assert_eq!(parsed.source, QuotaSource::AgyCli, "source must be AgyCli");
+        assert_eq!(
+            parsed.quota["gemini-5h"].remaining_fraction,
+            Some(0.90),
+            "gemini-5h fraction"
+        );
+        assert_eq!(
+            parsed.quota["gemini-weekly"].remaining_fraction,
+            Some(0.83),
+            "gemini-weekly fraction"
+        );
+        assert_eq!(
+            parsed.quota["3p-weekly"].remaining_fraction,
+            Some(0.66),
+            "3p-weekly fraction"
+        );
+        assert_eq!(
+            parsed.quota["3p-5h"].remaining_fraction,
+            Some(1.0),
+            "3p-5h fraction"
+        );
+        assert_eq!(
+            parsed.quota["3p-5h"].reset_time, None,
+            "epoch sentinel reset_time must normalize to None"
+        );
+
+        let failed =
+            serde_json::json!({ "status": "ERROR", "command": { "data": { "groups": [] } } });
+        assert!(
+            parse_agy_usage_json(&failed, now).is_none(),
+            "non-SUCCESS agy usage JSON must be rejected"
+        );
+
+        // Seed cached HubRpc snapshot with account metadata; fallback via AgyCli merges buckets
+        // without clobbering email, plan_tier, ultra_tier_label, or ai_credits.
+        let cache = tempfile::tempdir().expect("tempdir");
+        let seeded = QuotaSnapshot {
+            updated_at: now - 300,
+            source: QuotaSource::HubRpc,
+            plan_tier: Some("Ultra".to_string()),
+            ultra_tier_label: Some("20x".to_string()),
+            email: Some("dev@example.com".to_string()),
+            ai_credits: Some(1200),
+            quota: BTreeMap::from([(
+                "google_one_ai".to_string(),
+                QuotaBucket {
+                    remaining_amount: Some(1200),
+                    ..Default::default()
+                },
+            )]),
+            history: BTreeMap::new(),
+        };
+        save_quota_snapshot(cache.path(), &seeded).expect("seed snapshot");
+
+        let res = fetch_or_load_quota_snapshot_with_probe(
+            &[],
+            Some(cache.path()),
+            now,
+            false,
+            AgyUsageFallback::Enabled {
+                path_env: Some(OsStr::new("/fake/bin")),
+            },
+            |_| Ok(parsed.clone()),
+        )
+        .expect("fallback probe should return merged result");
+        assert!(
+            !res.from_cache,
+            "fresh agy usage fallback should not be marked from_cache"
+        );
+        assert!(
+            res.live_probe_attempted,
+            "live_probe_attempted must be true"
+        );
+        assert_eq!(
+            res.snapshot.source,
+            QuotaSource::AgyCli,
+            "merged source must be AgyCli"
+        );
+        assert_eq!(
+            res.snapshot.display_plan_tier().as_deref(),
+            Some("Ultra 20x"),
+            "cached Ultra 20x tier must survive agy usage merge"
+        );
+        assert_eq!(
+            res.snapshot.email.as_deref(),
+            Some("dev@example.com"),
+            "cached email must survive agy usage merge"
+        );
+        assert_eq!(
+            res.snapshot.ai_credits,
+            Some(1200),
+            "cached ai_credits must survive agy usage merge"
+        );
+        assert_eq!(
+            res.snapshot.quota["gemini-5h"].remaining_fraction,
+            Some(0.90),
+            "merged snapshot must contain fresh agy usage buckets"
+        );
+
+        // SkippedApiKey must not invoke the probe and falls back to cache with diagnostic message.
+        let skipped = fetch_or_load_quota_snapshot_with_probe(
+            &[],
+            Some(cache.path()),
+            now + HUB_RPC_FRESH_TTL_SECS + 5,
+            false,
+            AgyUsageFallback::SkippedApiKey,
+            |_| panic!("probe must not execute under SkippedApiKey"),
+        )
+        .expect("cached snapshot should still be returned when SkippedApiKey");
+        assert!(
+            skipped.from_cache,
+            "SkippedApiKey must return cached snapshot"
+        );
+        assert!(
+            skipped
+                .probe_error
+                .as_deref()
+                .is_some_and(|e| e.contains("GEMINI_API_KEY")),
+            "SkippedApiKey should report GEMINI_API_KEY reason: {:?}",
+            skipped.probe_error
+        );
+    }
+
+    #[test]
+    fn parses_org_prepaid_available_credits_without_breaking_google_one_ai() {
+        let now = 1_795_000_000u64;
+        let status_both = serde_json::json!({
+            "userStatus": {
+                "userTier": {
+                    "id": "g1-ultra-tier",
+                    "name": "Google AI Ultra",
+                    "availableCredits": [
+                        {"creditType": "GOOGLE_ONE_AI", "creditAmount": "800"},
+                        {"creditType": "ORG_PREPAID_CREDITS", "creditAmount": "45"}
+                    ]
+                }
+            }
+        });
+        let snap_both = parse_hub_quota_responses(None, Some(&status_both), now);
+        assert_eq!(
+            snap_both.ai_credits,
+            Some(800),
+            "GOOGLE_ONE_AI must remain primary ai_credits"
+        );
+        assert_eq!(
+            snap_both.quota["google_one_ai"].remaining_amount,
+            Some(800),
+            "google_one_ai bucket preserved"
+        );
+        assert_eq!(
+            snap_both.quota["org_prepaid_credits"].remaining_amount,
+            Some(45),
+            "org prepaid credits preserved as separate bucket"
+        );
+
+        let status_org_only = serde_json::json!({
+            "userStatus": {
+                "userTier": {
+                    "id": "enterprise-tier",
+                    "name": "Enterprise",
+                    "availableCredits": [
+                        {"creditType": "ORGANIZATION_PREPAID_AI", "creditAmount": "0"}
+                    ]
+                }
+            }
+        });
+        let snap_org = parse_hub_quota_responses(None, Some(&status_org_only), now);
+        assert_eq!(
+            snap_org.ai_credits, None,
+            "non-GOOGLE_ONE_AI org credit does not forge Google One AI"
+        );
+        let summary = crate::agy::quota::view::summarize_quota_snapshot(&snap_org, now);
+        assert_eq!(
+            summary.credits.len(),
+            1,
+            "org prepaid credit must surface in quota summary"
+        );
+        assert_eq!(
+            summary.credits[0].remaining_amount, 0,
+            "org prepaid amount must be 0"
+        );
+        assert_eq!(
+            summary.credits[0].severity,
+            crate::agy::quota::CreditSeverity::Critical,
+            "empty org prepaid balance must classify as Critical"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_agy_usage_cli_handles_success_and_api_key_exit_code_2() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ok_bin = dir.path().join("bin_ok");
+        let err_bin = dir.path().join("bin_err");
+        fs::create_dir_all(&ok_bin).expect("create ok_bin");
+        fs::create_dir_all(&err_bin).expect("create err_bin");
+
+        let ok_script = ok_bin.join("agy");
+        fs::write(
+            &ok_script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.75,\"reset_time\":\"2026-12-06T22:53:03Z\"}]}]}}}'\n",
+        )
+        .expect("write ok script");
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).expect("chmod ok");
+
+        let now = 1_796_580_000u64;
+        let snap = probe_agy_usage_cli(ok_bin.as_os_str(), now)
+            .expect("fake agy usage --json should parse cleanly");
+        assert_eq!(snap.source, QuotaSource::AgyCli, "source must be AgyCli");
+        assert_eq!(
+            snap.quota["gemini-5h"].remaining_fraction,
+            Some(0.75),
+            "parsed gemini-5h remaining_fraction"
+        );
+
+        let err_script = err_bin.join("agy");
+        fs::write(&err_script, "#!/bin/sh\nexit 2\n").expect("write err script");
+        fs::set_permissions(&err_script, fs::Permissions::from_mode(0o755)).expect("chmod err");
+
+        let err = probe_agy_usage_cli(err_bin.as_os_str(), now)
+            .expect_err("exit code 2 must return error");
+        assert!(
+            err.contains("exit 2"),
+            "exit code 2 error should mention exit 2: {err}"
+        );
     }
 }

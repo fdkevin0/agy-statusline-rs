@@ -249,6 +249,7 @@ fn negative_payload_cost_triggers_fallback_estimation() {
         now_unix_secs: 0,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = crate::config::layout::ThemeStyle::Mono;
@@ -364,6 +365,7 @@ fn conversation_cost_cache_hits_skip_pricing_parse_and_invalidate_on_all_inputs(
         now_unix_secs: 1_700_000_000,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = crate::config::layout::ThemeStyle::Mono;
@@ -547,6 +549,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
         now_unix_secs: t0 + 600,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let idle_json =
         r#"{"plan_tier":"Pro","email":"dev@example.com","model":{"id":"gemini-4"},"quota":{}}"#;
@@ -567,6 +570,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
         now_unix_secs: t0 + 3_600,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let active_json = r#"{
         "plan_tier":"Pro",
@@ -594,6 +598,7 @@ fn quota_snapshot_persists_burn_rate_falls_back_when_empty_and_enriches_ultra_ti
         now_unix_secs: t0 + 3_600 + MAX_QUOTA_FALLBACK_AGE_SECS + 60,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let empty_json = r#"{"email":"dev@example.com","model":{"id":"gemini-4"}}"#;
     let mut out3 = Vec::new();
@@ -791,6 +796,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         now_unix_secs: t0 + 10,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut out1 = Vec::new();
     process_statusline(payload_json, &rt1, &cfg, &mut out1).unwrap();
@@ -811,6 +817,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         now_unix_secs: t0 + 30,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut out2 = Vec::new();
     process_statusline(payload_json, &rt2, &cfg, &mut out2).unwrap();
@@ -833,6 +840,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         now_unix_secs: t0 + 75,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut out3 = Vec::new();
     process_statusline(payload_json, &rt3, &cfg, &mut out3).unwrap();
@@ -860,6 +868,7 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         now_unix_secs: t0 + 200,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut out4 = Vec::new();
     process_statusline(consumed_json, &rt4, &cfg, &mut out4).unwrap();
@@ -880,10 +889,153 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         now_unix_secs: t0 + 260,
         cost_scan_budget: ScanBudget::Unlimited,
         auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let mut out5 = Vec::new();
     process_statusline(stale_sibling_json, &rt5, &cfg, &mut out5).unwrap();
     let text5 = String::from_utf8(out5).unwrap();
     assert!(text5.contains("50%"), "text5: {text5:?}");
     assert!(!text5.contains("78%"), "text5: {text5:?}");
+}
+
+#[test]
+fn gemini_api_key_session_suppresses_stale_oauth_quota_fallback_while_honoring_explicit_stdin() {
+    use crate::config::layout::{GlyphMode, ThemeStyle};
+
+    let cache = tempfile::tempdir().expect("tempdir");
+    let t0 = 1_795_000_000u64;
+    let seeded = QuotaSnapshot {
+        updated_at: t0,
+        source: QuotaSource::HubRpc,
+        plan_tier: Some("Ultra".to_string()),
+        ultra_tier_label: Some("20x".to_string()),
+        email: Some("oauth@example.com".to_string()),
+        ai_credits: Some(0),
+        quota: BTreeMap::from([(
+            "gemini-5h".to_string(),
+            QuotaBucket {
+                remaining_fraction: Some(0.80),
+                reset_in_seconds: Some(7_200),
+                ..Default::default()
+            },
+        )]),
+        history: BTreeMap::new(),
+    };
+    save_quota_snapshot(cache.path(), &seeded).expect("seed snapshot");
+
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Mono;
+    cfg.glyph_mode = GlyphMode::Ascii;
+    cfg.no_color = true;
+    cfg.responsive = false;
+    cfg.smart_hide = true;
+    cfg.rows = vec![vec![
+        WidgetId::Plan,
+        WidgetId::Quota5h,
+        WidgetId::QuotaWeekly,
+    ]];
+    let reader = StubReader(None);
+    let git = NoopGit;
+
+    let rt_api_key = StatuslineRuntime {
+        session: SessionSource::Reader(&reader),
+        git_probe: &git,
+        cache_dir: Some(cache.path()),
+        pricing: PricingSource::Disabled,
+        now_unix_secs: t0 + 300,
+        cost_scan_budget: ScanBudget::Unlimited,
+        auto_compact_override: None,
+        quota_fallback: QuotaFallbackMode::SuppressApiKeySession,
+    };
+
+    // Empty stdin under GEMINI_API_KEY must NOT leak cached OAuth plan, quota, or credits 0.
+    let api_key_json = r#"{"agent_state":"idle","model":{"id":"gemini-4"}}"#;
+    let mut out_suppressed = Vec::new();
+    process_statusline(api_key_json, &rt_api_key, &cfg, &mut out_suppressed)
+        .expect("process_statusline should succeed");
+    let text_suppressed = String::from_utf8(out_suppressed).expect("utf8");
+    assert!(
+        !text_suppressed.contains("Ultra"),
+        "cached OAuth tier leaked under GEMINI_API_KEY: {text_suppressed:?}"
+    );
+    assert!(
+        !text_suppressed.contains("80%"),
+        "cached OAuth quota leaked under GEMINI_API_KEY: {text_suppressed:?}"
+    );
+    assert!(
+        !text_suppressed.contains("credits"),
+        "cached OAuth credits leaked under GEMINI_API_KEY: {text_suppressed:?}"
+    );
+
+    // Explicit stdin quota fields still render even when SuppressApiKeySession is active.
+    let explicit_json = r#"{
+        "plan_tier": "Pro",
+        "model": {"id": "gemini-4"},
+        "quota": {"gemini-5h": {"remaining_fraction": 0.65, "reset_in_seconds": 6900}}
+    }"#;
+    let mut out_explicit = Vec::new();
+    process_statusline(explicit_json, &rt_api_key, &cfg, &mut out_explicit)
+        .expect("explicit stdin should succeed");
+    let text_explicit = String::from_utf8(out_explicit).expect("utf8");
+    assert!(
+        text_explicit.contains("5h 65%"),
+        "explicit stdin quota must render: {text_explicit:?}"
+    );
+}
+
+#[test]
+fn subagent_model_falls_back_cleanly_when_role_and_name_are_absent() {
+    use crate::config::layout::{GlyphMode, ThemeStyle};
+
+    let model_only: StatuslinePayload =
+        serde_json::from_str(r#"{"subagents":[{"model":"gemini-4-flash","status":"running"}]}"#)
+            .expect("parse subagent with model");
+    assert_eq!(
+        single_active_subagent_label(&model_only),
+        Some("gemini-4-flash"),
+        "single active subagent should fall back to model when role and name are absent"
+    );
+
+    let role_wins: StatuslinePayload = serde_json::from_str(
+        r#"{"subagents":[{"role":"planner","name":"worker-1","model":"gemini-4-carbon","status":"running"}]}"#,
+    )
+    .expect("parse subagent with role/name/model");
+    assert_eq!(
+        single_active_subagent_label(&role_wins),
+        Some("planner"),
+        "role must take precedence over name and model"
+    );
+
+    let name_wins: StatuslinePayload = serde_json::from_str(
+        r#"{"subagents":[{"name":"worker-1","model":"gemini-4-carbon","status":"running"}]}"#,
+    )
+    .expect("parse subagent with name/model");
+    assert_eq!(
+        single_active_subagent_label(&name_wins),
+        Some("worker-1"),
+        "name must take precedence over model"
+    );
+
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Mono;
+    cfg.glyph_mode = GlyphMode::Ascii;
+    cfg.no_color = true;
+    cfg.responsive = false;
+    cfg.rows = vec![vec![WidgetId::Subagents]];
+    let reader = StubReader(None);
+    let git = NoopGit;
+    let rt = StatuslineRuntime::minimal(&reader, &git);
+    let mut out = Vec::new();
+    process_statusline(
+        r#"{"subagents":[{"model":"gemini-4-flash","status":"running"}]}"#,
+        &rt,
+        &cfg,
+        &mut out,
+    )
+    .expect("render subagent model fallback");
+    let rendered = String::from_utf8(out).expect("utf8");
+    assert_eq!(
+        rendered, "sub 1 (gemini-4-flash)\n",
+        "Subagents widget should render compact model fallback label"
+    );
 }
