@@ -257,7 +257,7 @@ fn tier2_doctor_reports_conversations_and_agy_cli_status() {
             .unwrap(),
     );
     assert!(
-        populated.contains("conversations [found, 1 session .db file]"),
+        populated.contains("conversations [found, 1 conversation .db file]"),
         "doctor stdout:\n{populated}"
     );
 }

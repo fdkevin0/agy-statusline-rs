@@ -131,7 +131,7 @@ pub(super) struct TuiEditorState {
 
 impl TuiEditorState {
     pub(super) fn new(mut config: LayoutConfig) -> Self {
-        config.normalize_rows();
+        config.normalize();
         let preset = config.matching_preset().unwrap_or(Preset::Full);
         Self {
             config,

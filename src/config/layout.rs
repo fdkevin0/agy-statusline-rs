@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::prefs::{ConversationSort, StatsMetric, StatsTuiPrefs, TurnSort};
+use super::prefs::{ConversationSort, StatsMetric, TuiPrefs, TurnSort};
 use crate::sys::fs::{atomic_write, read_bounded_file_to_string};
 
 /// Maximum size accepted when loading `config.json`.
@@ -49,15 +49,15 @@ macro_rules! define_widgets {
             /// Canonical list of all widgets in catalog display order.
             pub const ALL: &'static [WidgetId] = &[$(Self::$variant),+];
 
-            /// Short machine/pill label.
-            pub const fn label(self) -> &'static str {
+            /// Canonical machine/pill slug.
+            pub const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label,)+
                 }
             }
 
-            /// Descriptive display name shown in the widget catalog.
-            pub const fn display_name(self) -> &'static str {
+            /// Human-readable display label shown in the widget catalog.
+            pub const fn label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $display,)+
                 }
@@ -181,8 +181,8 @@ pub enum VisualStyle {
 impl_cycle_enum!(VisualStyle, ALL => [Plain, Pill, Powerline]);
 
 impl VisualStyle {
-    /// Human-readable style name.
-    pub const fn name(self) -> &'static str {
+    /// Human-readable style label.
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Plain => "Plain",
             Self::Pill => "Pill",
@@ -230,7 +230,7 @@ impl SeparatorStyle {
     }
 
     /// Human-readable separator label.
-    pub const fn name(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Dot => "dot (·)",
             Self::Pipe => "pipe (│)",
@@ -257,7 +257,7 @@ impl_cycle_enum!(GlyphMode, ALL => [Unicode, Nerd, Ascii]);
 
 impl GlyphMode {
     /// Human-readable glyph mode label.
-    pub const fn name(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Unicode => "Unicode",
             Self::Nerd => "Nerd Font",
@@ -290,8 +290,8 @@ pub enum ThemeStyle {
 impl_cycle_enum!(ThemeStyle, ALL => [Default, Nord, Catppuccin, TokyoNight, Gruvbox, Light, Mono]);
 
 impl ThemeStyle {
-    /// Human-readable theme name.
-    pub const fn name(self) -> &'static str {
+    /// Human-readable theme label.
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Default => "Default",
             Self::Nord => "Nord",
@@ -322,8 +322,8 @@ pub enum SpeedMode {
 impl_cycle_enum!(SpeedMode, ALL => [Weighted, Median, Instant, E2e]);
 
 impl SpeedMode {
-    /// Human-readable name.
-    pub const fn name(self) -> &'static str {
+    /// Human-readable speed mode label.
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Weighted => "Weighted 5t",
             Self::Median => "Median",
@@ -349,8 +349,8 @@ pub enum Preset {
 impl_cycle_enum!(Preset, pub ALL => [Full, Powerline, Minimal, Addon]);
 
 impl Preset {
-    /// Canonical CLI preset name.
-    pub const fn name(self) -> &'static str {
+    /// Canonical CLI preset slug.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Powerline => "powerline",
@@ -359,8 +359,8 @@ impl Preset {
         }
     }
 
-    /// Human-readable display name shown in the TUI settings pane.
-    pub const fn display_name(self) -> &'static str {
+    /// Human-readable label shown in the TUI settings pane.
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Full => "Full",
             Self::Powerline => "Powerline",
@@ -468,7 +468,7 @@ impl LayoutConfig {
             conv_list_sort: None,
             no_color: false,
         };
-        cfg.normalize_rows();
+        cfg.normalize();
         cfg
     }
 
@@ -550,7 +550,7 @@ impl LayoutConfig {
 
     /// Ensures `rows` always has exactly [`MAX_ROWS`] slots and clamps `bar_length`
     /// and `speed_warn_threshold` to their valid bounds.
-    pub fn normalize_rows(&mut self) {
+    pub fn normalize(&mut self) {
         while self.rows.len() < MAX_ROWS {
             self.rows.push(Vec::new());
         }
@@ -689,7 +689,7 @@ pub(crate) fn try_load_layout_config(path: &Path) -> io::Result<LayoutConfig> {
     let content = read_bounded_file_to_string(path, MAX_CONFIG_FILE_BYTES)?;
     let mut cfg: LayoutConfig = serde_json::from_str(&content)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    cfg.normalize_rows();
+    cfg.normalize();
     Ok(cfg)
 }
 
@@ -711,10 +711,10 @@ where
 }
 
 /// Loads all persisted `stats`/`conversations` TUI preferences from `config.json`.
-pub fn load_saved_stats_tui_prefs(path: &Path) -> StatsTuiPrefs {
+pub fn load_tui_prefs(path: &Path) -> TuiPrefs {
     try_load_layout_config(path)
         .ok()
-        .map_or_else(StatsTuiPrefs::default, |cfg| StatsTuiPrefs {
+        .map_or_else(TuiPrefs::default, |cfg| TuiPrefs {
             metric: cfg.stats_metric.unwrap_or_default(),
             turn_sort: cfg.conv_turn_sort.unwrap_or_default(),
             conv_sort: cfg.conv_list_sort.unwrap_or_default(),
@@ -723,7 +723,7 @@ pub fn load_saved_stats_tui_prefs(path: &Path) -> StatsTuiPrefs {
 
 /// Persists changed `stats`/`conversations` TUI preferences into `config.json`
 /// without disturbing layout settings or clobbering corrupt files.
-pub fn save_stats_tui_prefs(
+pub fn save_tui_prefs(
     path: &Path,
     metric: Option<StatsMetric>,
     turn_sort: Option<TurnSort>,
@@ -776,7 +776,7 @@ mod tests {
             "speed_warn_threshold": 50.0
         }"#;
         let mut cfg: LayoutConfig = serde_json::from_str(old_json).unwrap();
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.style, VisualStyle::Plain);
         assert_eq!(cfg.glyph_mode, GlyphMode::Unicode);
         assert!(!cfg.stack_with_default);
@@ -798,34 +798,34 @@ mod tests {
     }
 
     #[test]
-    fn normalize_rows_resets_invalid_speed_warn_threshold() {
+    fn normalize_resets_invalid_speed_warn_threshold() {
         let mut cfg = LayoutConfig::preset_minimal();
         cfg.speed_warn_threshold = f64::NAN;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
 
         cfg.speed_warn_threshold = f64::INFINITY;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
 
         cfg.speed_warn_threshold = f64::NEG_INFINITY;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
 
         cfg.speed_warn_threshold = -1.0;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
 
         cfg.speed_warn_threshold = 0.0;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, 0.0);
 
         cfg.speed_warn_threshold = 35.5;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, 35.5);
 
         cfg.speed_warn_threshold = 500.0;
-        cfg.normalize_rows();
+        cfg.normalize();
         assert_eq!(cfg.speed_warn_threshold, MAX_SPEED_WARN_THRESHOLD);
     }
 
@@ -855,14 +855,14 @@ mod tests {
     }
 
     #[test]
-    fn stats_tui_prefs_persist_without_breaking_presets_custom_layout_or_corrupt_files() {
+    fn tui_prefs_persist_without_breaking_presets_custom_layout_or_corrupt_files() {
         use super::super::prefs::{ConversationSortField, SortDir, TurnSortField};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
 
         // Missing file -> defaults (total metric, turn ascending, modified descending).
-        let initial = load_saved_stats_tui_prefs(&path);
+        let initial = load_tui_prefs(&path);
         assert_eq!(initial.metric, StatsMetric::Total);
         assert_eq!(
             initial.turn_sort,
@@ -887,14 +887,14 @@ mod tests {
             field: ConversationSortField::Turns,
             dir: SortDir::Asc,
         };
-        save_stats_tui_prefs(
+        save_tui_prefs(
             &path,
             Some(StatsMetric::Cost),
             Some(cost_desc),
             Some(turns_asc),
         )
         .unwrap();
-        let loaded = load_saved_stats_tui_prefs(&path);
+        let loaded = load_tui_prefs(&path);
         assert_eq!(loaded.metric, StatsMetric::Cost, "saved metric");
         assert_eq!(loaded.turn_sort, cost_desc, "saved turn sort");
         assert_eq!(loaded.conv_sort, turns_asc, "saved conv sort");
@@ -908,7 +908,7 @@ mod tests {
         let mut custom = LayoutConfig::preset_powerline();
         custom.bar_length = 12;
         save_layout_config(&path, &custom).unwrap();
-        save_stats_tui_prefs(
+        save_tui_prefs(
             &path,
             Some(StatsMetric::InputOutput),
             Some(cost_desc),
@@ -937,7 +937,7 @@ mod tests {
             "legacy steps sort is ignored without invalidating config.json"
         );
         assert_eq!(
-            load_saved_stats_tui_prefs(&path).conv_sort,
+            load_tui_prefs(&path).conv_sort,
             ConversationSort::default(),
             "legacy steps sort falls back to default"
         );
@@ -955,12 +955,12 @@ mod tests {
         assert_eq!(degraded_cfg.stats_metric, None);
         assert_eq!(degraded_cfg.conv_turn_sort, None);
         assert_eq!(degraded_cfg.conv_list_sort, None);
-        let degraded = load_saved_stats_tui_prefs(&path);
-        assert_eq!(degraded, StatsTuiPrefs::default());
+        let degraded = load_tui_prefs(&path);
+        assert_eq!(degraded, TuiPrefs::default());
 
         // Corrupt config file is left untouched rather than clobbered.
         fs::write(&path, "{broken").unwrap();
-        save_stats_tui_prefs(&path, Some(StatsMetric::Turns), Some(cost_desc), None).unwrap();
+        save_tui_prefs(&path, Some(StatsMetric::Turns), Some(cost_desc), None).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
     }
 
@@ -981,7 +981,7 @@ mod tests {
         );
         assert_eq!(load_layout_config(&path), LayoutConfig::default());
 
-        save_stats_tui_prefs(&path, Some(StatsMetric::Cost), None, None).unwrap();
+        save_tui_prefs(&path, Some(StatsMetric::Cost), None, None).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), oversized.len() as u64);
     }
 

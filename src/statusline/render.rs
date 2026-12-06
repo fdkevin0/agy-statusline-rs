@@ -7,13 +7,14 @@ mod widgets;
 use std::collections::BTreeMap;
 use std::io::{self, Write as IoWrite};
 
-use crate::agy::db::{RetryAnomalySummary, SessionMetadata};
+use crate::agy::db::{ConversationMetrics, RetryAnomalySummary};
 use crate::agy::quota::BucketHistory;
 use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, MIN_BAR_LENGTH};
+use crate::stats::ConversationCost;
 use crate::statusline::metrics::{
     classify_credit_severity, current_context_tokens, resolve_effective_context_limit,
     resolve_primary_credit_from_map, resolve_quota_views_for_map, valid_cache_usage,
-    CreditSeverity, CreditView, QuotaView,
+    CreditSeverity, CreditView, QuotaWindowView,
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
@@ -138,7 +139,7 @@ enum ResolvedCost {
 /// Optional snapshot/cache enrichments passed from the statusline pipeline into the renderer.
 #[derive(Default)]
 pub(crate) struct RenderExtras<'a> {
-    pub(crate) unpriced_turns: u64,
+    pub(crate) estimated_cost: Option<ConversationCost>,
     pub(crate) quota_override: Option<&'a BTreeMap<String, QuotaBucket>>,
     pub(crate) quota_snapshot_ts: Option<u64>,
     pub(crate) quota_history: Option<&'a BTreeMap<String, BucketHistory>>,
@@ -171,8 +172,8 @@ struct RenderContext<'a> {
     ttft_secs: Option<f64>,
     thinking_tokens: Option<u64>,
     cost: Option<ResolvedCost>,
-    quota_5h: Option<QuotaView>,
-    quota_weekly: Option<QuotaView>,
+    quota_5h: Option<QuotaWindowView>,
+    quota_weekly: Option<QuotaWindowView>,
     primary_credit: Option<CreditView>,
     credit_placement: CreditPlacement,
     plan_tier_override: Option<&'a str>,
@@ -191,11 +192,11 @@ fn resolve_credit_placement(quotas: &ResolvedQuotas, cfg: &LayoutConfig) -> Cred
         && quotas
             .quota_5h
             .as_ref()
-            .is_none_or(QuotaView::has_remaining_capacity)
+            .is_none_or(QuotaWindowView::has_remaining_capacity)
         && quotas
             .quota_weekly
             .as_ref()
-            .is_none_or(QuotaView::has_remaining_capacity);
+            .is_none_or(QuotaWindowView::has_remaining_capacity);
     if credit.remaining_amount <= 0 && has_available_window_quota {
         return CreditPlacement::Hidden;
     }
@@ -226,15 +227,15 @@ fn resolve_credit_placement(quotas: &ResolvedQuotas, cfg: &LayoutConfig) -> Cred
 }
 
 struct ResolvedQuotas {
-    quota_5h: Option<QuotaView>,
-    quota_weekly: Option<QuotaView>,
+    quota_5h: Option<QuotaWindowView>,
+    quota_weekly: Option<QuotaWindowView>,
     primary_credit: Option<CreditView>,
 }
 
 impl<'a> RenderContext<'a> {
     fn build(
         payload: &StatuslinePayload,
-        meta: &SessionMetadata,
+        meta: &ConversationMetrics,
         git: &'a GitInfo,
         quotas: ResolvedQuotas,
         resolved_model: Option<&'a ResolvedModel>,
@@ -279,15 +280,15 @@ impl<'a> RenderContext<'a> {
                 estimated: payload_cost.is_some_and(|c| c.estimated == Some(true)),
             })
         } else {
-            meta.estimated_cost_usd
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(|total_usd| ResolvedCost::Estimated {
-                    total_usd,
-                    subagent_usd: meta
-                        .estimated_subagent_cost_usd
-                        .filter(|&s| s.is_finite() && s >= 0.01),
-                    unpriced_turns: extras.unpriced_turns,
-                })
+            extras.estimated_cost.and_then(|est| {
+                est.total_usd
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|total_usd| ResolvedCost::Estimated {
+                        total_usd,
+                        subagent_usd: est.subagent_usd.filter(|&s| s.is_finite() && s >= 0.01),
+                        unpriced_turns: est.unpriced_turns,
+                    })
+            })
         };
         let credit_placement = resolve_credit_placement(&quotas, cfg);
         Self {
@@ -351,7 +352,7 @@ fn build_progress_bar_with_chars(used_percentage: f64, bar_len: usize, chars: [c
 /// Renders all non-empty configured rows in `cfg` for `payload`, `meta`, and `git`.
 pub fn write_statusline<W: IoWrite>(
     payload: &StatuslinePayload,
-    meta: &SessionMetadata,
+    meta: &ConversationMetrics,
     git: &GitInfo,
     cfg: &LayoutConfig,
     out: &mut W,
@@ -369,7 +370,7 @@ pub fn write_statusline<W: IoWrite>(
 
 fn layout_statusline_rows<'a>(
     payload: &StatuslinePayload,
-    meta: &SessionMetadata,
+    meta: &ConversationMetrics,
     git: &'a GitInfo,
     extras: &RenderExtras<'a>,
     now_unix_secs: u64,
@@ -444,7 +445,7 @@ fn layout_statusline_rows<'a>(
 /// Renders all non-empty configured rows using explicit snapshot/cache enrichments and timestamp.
 pub(crate) fn write_statusline_with<W: IoWrite>(
     payload: &StatuslinePayload,
-    meta: &SessionMetadata,
+    meta: &ConversationMetrics,
     git: &GitInfo,
     extras: &RenderExtras<'_>,
     now_unix_secs: u64,
@@ -462,7 +463,7 @@ pub(crate) fn write_statusline_with<W: IoWrite>(
 /// Renders all non-empty configured rows directly into styled [`ratatui::text::Line`] values.
 pub(crate) fn render_statusline_lines(
     payload: &StatuslinePayload,
-    meta: &SessionMetadata,
+    meta: &ConversationMetrics,
     git: &GitInfo,
     cfg: &LayoutConfig,
 ) -> Vec<ratatui::text::Line<'static>> {
@@ -499,7 +500,7 @@ mod clamp_tests {
         let mut out = Vec::new();
         write_statusline(
             &payload,
-            &SessionMetadata::default(),
+            &ConversationMetrics::default(),
             &GitInfo::default(),
             &cfg,
             &mut out,
@@ -515,7 +516,7 @@ mod clamp_tests {
 
         let lines = render_statusline_lines(
             &payload,
-            &SessionMetadata::default(),
+            &ConversationMetrics::default(),
             &GitInfo::default(),
             &cfg,
         );

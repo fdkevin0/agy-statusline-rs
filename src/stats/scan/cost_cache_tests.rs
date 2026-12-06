@@ -54,7 +54,7 @@ fn make_dummy_shard(id: &str, usd: f64) -> ConvCostShard {
         topology_checked_at: 100,
         pricing_fp: PricingFileFingerprint::default(),
         cost: Some(ConversationCost {
-            usd: Some(usd),
+            total_usd: Some(usd),
             subagent_usd: None,
             unpriced_turns: 0,
         }),
@@ -108,7 +108,7 @@ fn estimate_conversation_cost_aggregates_descendant_subagents_and_guards_cycles(
     );
 
     let parent_only = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(parent_only.usd, Some(0.1));
+    assert_eq!(parent_only.total_usd, Some(0.1));
     assert_eq!(parent_only.subagent_usd, None);
     assert_eq!(parent_only.unpriced_turns, 0);
 
@@ -168,7 +168,7 @@ fn estimate_conversation_cost_aggregates_descendant_subagents_and_guards_cycles(
     drop(summaries);
 
     let combined = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(combined.usd, Some(0.45));
+    assert_eq!(combined.total_usd, Some(0.45));
     assert_eq!(combined.subagent_usd, Some(0.35));
     assert_eq!(combined.unpriced_turns, 1);
 }
@@ -257,7 +257,7 @@ fn estimate_conversation_cost_uses_turn_pricer_for_compaction_and_worker_inferen
     drop(summaries);
 
     let est = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(est.usd, Some(4.5));
+    assert_eq!(est.total_usd, Some(4.5));
     assert_eq!(est.subagent_usd, Some(1.5));
     assert_eq!(est.unpriced_turns, 0);
 }
@@ -353,7 +353,7 @@ fn estimate_conversation_cost_excludes_cloned_fork_turns() {
     );
 
     let est = estimate_conversation_cost_usd(&cli_dir, fork_id, &pricing).unwrap();
-    assert_eq!(est.usd, Some(0.25));
+    assert_eq!(est.total_usd, Some(0.25));
     assert_eq!(est.subagent_usd, None);
     assert_eq!(est.unpriced_turns, 0);
 }
@@ -388,7 +388,7 @@ fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan(
             resp_model: Some("gemini-flash-worker-agy"),
             disp_name: Some("Gemini 4 Hydrogen (Orchestrator)"),
             input_tok: 1_000_000,
-            id_11: Some("shared-turn"),
+            response_id: Some("shared-turn"),
             ..Default::default()
         }),
     );
@@ -403,7 +403,7 @@ fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan(
             resp_model: Some("gemini-flash-worker-agy"),
             disp_name: Some("Gemini Flash"),
             input_tok: 1_000_000,
-            id_11: Some("shared-turn"),
+            response_id: Some("shared-turn"),
             ..Default::default()
         }),
     );
@@ -552,7 +552,7 @@ fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan(
         StatsMetric::Total,
     )
     .unwrap();
-    assert_eq!(converged.usd, Some(report.totals.priced_usd));
+    assert_eq!(converged.total_usd, Some(report.totals.priced_usd));
     assert_eq!(
         converged.subagent_usd,
         Some(report.subagents_summary.priced_usd)
@@ -607,8 +607,8 @@ fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan(
     assert!(!stats_d3.summaries_opened);
     assert_eq!(stats_d3.descendants_opened, 1);
     assert_eq!(
-        cost_after_d3.unwrap().usd,
-        Some(round_usd_6(converged.usd.unwrap() + 1.0))
+        cost_after_d3.unwrap().total_usd,
+        Some(round_usd_6(converged.total_usd.unwrap() + 1.0))
     );
 }
 
@@ -669,7 +669,7 @@ fn uppercase_symlinked_db_or_wal_never_falls_back_to_lowercase_in_cost_cache() {
         0,
         ScanBudget::Unlimited,
     );
-    assert_eq!(initial.unwrap().usd, Some(0.50));
+    assert_eq!(initial.unwrap().total_usd, Some(0.50));
 
     // 1) Dangling symlink at <UPPER>.db must block fallback to <lower>.db in both lookup and estimate.
     let conv_dir = cli_dir.join("conversations");
@@ -782,7 +782,7 @@ fn unreadable_or_corrupt_summaries_db_preserves_cached_descendants_without_compl
         ScanBudget::Unlimited,
     );
     assert!(stats_warm.complete);
-    assert_eq!(warm.unwrap().usd, Some(1.0));
+    assert_eq!(warm.unwrap().total_usd, Some(1.0));
     let shard_before = read_cost_shard(&cache_dir, &cli_dir, parent).unwrap();
 
     // Corrupt conversation_summaries.db and force a topology recheck via conv_dir mtime bump.
@@ -832,7 +832,7 @@ fn unreadable_or_corrupt_summaries_db_preserves_cached_descendants_without_compl
     );
     assert!(stats_rec.complete);
     assert_eq!(stats_rec.descendants_opened, 0);
-    assert_eq!(recovered.unwrap().usd, Some(1.0));
+    assert_eq!(recovered.unwrap().total_usd, Some(1.0));
 }
 
 #[test]
@@ -868,9 +868,9 @@ fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_
             native_cost_usd: Some(0.42),
             decode_speed: None,
             ttft_secs: None,
-            id_11: None,
-            id_12: None,
-            id_7: None,
+            response_id: None,
+            message_id: None,
+            request_id: None,
         }],
         verified_fp: None,
     };
@@ -885,7 +885,7 @@ fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_
         0,
         ScanBudget::Unlimited,
     );
-    assert_eq!(live_cost.unwrap().usd, Some(0.42));
+    assert_eq!(live_cost.unwrap().total_usd, Some(0.42));
     assert!(!stats_race.complete);
 
     // Shard persisted on disk must be incomplete with parent left Pending, never Absent/Verified.
@@ -968,7 +968,7 @@ fn rejects_path_traversal_descendant_id_in_cost_shard() {
         0,
         ScanBudget::Unlimited,
     );
-    assert_eq!(clean.unwrap().usd, Some(1.00));
+    assert_eq!(clean.unwrap().total_usd, Some(1.00));
 
     let shard_path = cache_dir.join(shard_filename(parent));
     let mut pb = PbConvCostShard::decode(fs::read(&shard_path).unwrap().as_slice()).unwrap();
@@ -1002,7 +1002,7 @@ fn rejects_path_traversal_descendant_id_in_cost_shard() {
     );
     assert!(stats.complete);
     assert_eq!(stats.descendants_opened, 0);
-    assert_eq!(rebuilt.unwrap().usd, Some(1.00));
+    assert_eq!(rebuilt.unwrap().total_usd, Some(1.00));
     assert_eq!(rebuilt.unwrap().subagent_usd, None);
 }
 
@@ -1034,7 +1034,7 @@ fn self_heals_corrupt_nested_turns_pb_in_incomplete_shard() {
         0,
         ScanBudget::Unlimited,
     );
-    assert_eq!(clean.unwrap().usd, Some(1.25));
+    assert_eq!(clean.unwrap().total_usd, Some(1.25));
 
     // Corrupt nested `parent.turns_pb` while marking the shard incomplete.
     let shard_path = cache_dir.join(shard_filename(parent));
@@ -1058,7 +1058,7 @@ fn self_heals_corrupt_nested_turns_pb_in_incomplete_shard() {
     );
     assert!(stats.complete);
     assert!(stats.parent_opened);
-    assert_eq!(healed.unwrap().usd, Some(1.25));
+    assert_eq!(healed.unwrap().total_usd, Some(1.25));
     assert!(
         read_cost_shard(&cache_dir, &cli_dir, parent)
             .unwrap()
@@ -1126,7 +1126,7 @@ fn conversation_parents_table_resolves_descendants_in_cost_and_conversation_repo
 
     let est = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
     assert_eq!(
-        est.usd,
+        est.total_usd,
         Some(1.0),
         "cost estimate must include descendants linked via conversation_parents"
     );
@@ -1207,7 +1207,7 @@ fn empty_payload_subagents_still_rechecks_topology_for_swarm_children_after_inte
     );
     assert!(stats1.complete, "initial parent-only scan should complete");
     assert_eq!(
-        initial.unwrap().usd,
+        initial.unwrap().total_usd,
         Some(0.25),
         "initial cost should reflect parent only before swarm link lands"
     );
@@ -1282,7 +1282,7 @@ fn empty_payload_subagents_still_rechecks_topology_for_swarm_children_after_inte
         "newly discovered swarm worker DB should be scanned"
     );
     assert_eq!(
-        updated.unwrap().usd,
+        updated.unwrap().total_usd,
         Some(1.0),
         "updated cost must include swarm worker attributed via conversation_parents"
     );

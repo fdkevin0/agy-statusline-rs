@@ -433,11 +433,11 @@ fn tier2_doctor_cli_displays_live_hub_rpc_quota_and_multi_root_stores() {
 
     assert!(text.contains("Tools:    git="), "doctor stdout:\n{text}");
     assert!(
-        text.contains("Sessions (desktop):"),
+        text.contains("Conversations (desktop):"),
         "doctor stdout:\n{text}"
     );
     assert!(
-        text.contains("found, 1 session .db file"),
+        text.contains("found, 1 conversation .db file"),
         "doctor stdout:\n{text}"
     );
     assert!(

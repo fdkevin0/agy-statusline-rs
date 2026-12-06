@@ -30,7 +30,7 @@ use super::{
 };
 use crate::agy::db::compute_median;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
-use crate::agy::quota::view::{summarize_quota_snapshot, QuotaCapacity, QuotaView};
+use crate::agy::quota::view::{summarize_quota_snapshot, QuotaCapacity, QuotaWindowView};
 use crate::sys::time::{civil_date_from_unix_day, format_day, unix_secs_to_utc_date, TimeZoneSpec};
 
 pub(super) const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -332,7 +332,7 @@ impl StatsDataset {
     }
 }
 
-fn quota_view_to_report(v: QuotaView) -> QuotaWindowReport {
+fn quota_view_to_report(v: QuotaWindowView) -> QuotaWindowReport {
     match v.capacity {
         QuotaCapacity::Percent {
             remaining_pct,

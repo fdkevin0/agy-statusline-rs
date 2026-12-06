@@ -9,7 +9,9 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use agy_statusline::agy::db::{is_sqlite_db_ready_for_read, SpeedReader, SqliteSpeedReader};
+use agy_statusline::agy::db::{
+    is_sqlite_db_ready_for_read, ConversationReader, SqliteConversationReader,
+};
 use agy_statusline::agy::protobuf::{
     classify_retry_attempt, extract_gen_metadata_record, extract_step_metadata_record,
     RetryStatusClass,
@@ -17,7 +19,7 @@ use agy_statusline::agy::protobuf::{
 use agy_statusline::config::layout::{LayoutConfig, ThemeStyle, WidgetId};
 use agy_statusline::stats::{ConversationStatsReport, StatsReport};
 use agy_statusline::statusline::{
-    process_statusline, PricingSource, SessionSource, StatuslineRuntime,
+    process_statusline, ConversationSource, PricingSource, StatuslineRuntime,
 };
 use agy_statusline::sys::git::{GitInfo, GitProbe};
 use common::{isolated_agy_cmd, unix_now_secs};
@@ -361,8 +363,8 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
     drop(conn);
 
     // 1. Speed/context reader excludes cloned parent row.
-    let reader = SqliteSpeedReader::new(&cli_dir);
-    let meta = reader.session_metadata(fork_id);
+    let reader = SqliteConversationReader::new(&cli_dir);
+    let meta = reader.conversation_metrics(fork_id);
     assert_eq!(meta.speed, Some(50.0));
     assert_eq!(meta.max_context_tokens, Some(256_000));
 
@@ -375,7 +377,7 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
     fs::create_dir_all(&cache_dir).unwrap();
     let pricing = agy_statusline::stats::PricingCatalog::default();
     let runtime = StatuslineRuntime {
-        session: SessionSource::LocalDir(&cli_dir),
+        conversations: ConversationSource::LocalDir(&cli_dir),
         git_probe: &NoopGit,
         cache_dir: Some(&cache_dir),
         pricing: PricingSource::Catalog(&pricing),

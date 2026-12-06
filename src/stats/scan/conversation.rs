@@ -227,7 +227,7 @@ struct RolledUpConversationUsage {
     peak_context_tokens: Option<u64>,
     cache_hit_pct: Option<f64>,
     priced_usd: Option<f64>,
-    unpriced_requests: u64,
+    unpriced_turns: u64,
     duration_secs: Option<u64>,
     diagnostics: ScanDiagnostics,
 }
@@ -277,8 +277,8 @@ fn rollup_conversation_usage(
     let mut total_tokens = 0u64;
     let mut peak_context_tokens: Option<u64> = None;
     let mut priced_usd = 0.0f64;
-    let mut priced_requests = 0u64;
-    let mut unpriced_requests = 0u64;
+    let mut priced_turns = 0u64;
+    let mut unpriced_turns = 0u64;
     let mut first_ts: Option<i64> = None;
     let mut last_ts: Option<i64> = None;
     let mut model_totals: HashMap<String, (u64, i64)> = HashMap::new();
@@ -310,9 +310,9 @@ fn rollup_conversation_usage(
         match resolved.cost_usd {
             Some(usd) => {
                 priced_usd += usd;
-                priced_requests += 1;
+                priced_turns += 1;
             }
-            None => unpriced_requests += 1,
+            None => unpriced_turns += 1,
         }
         let entry = model_totals.entry(resolved.model_group).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(turn_total);
@@ -344,8 +344,8 @@ fn rollup_conversation_usage(
         total_tokens,
         peak_context_tokens,
         cache_hit_pct: cache_hit_pct(input_tokens, cache_read_tokens, cache_write_tokens),
-        priced_usd: (priced_requests > 0).then(|| round_usd_6(priced_usd)),
-        unpriced_requests,
+        priced_usd: (priced_turns > 0).then(|| round_usd_6(priced_usd)),
+        unpriced_turns,
         duration_secs,
         diagnostics,
     }
@@ -465,12 +465,12 @@ pub(in crate::stats) fn list_conversations(
         item.peak_context_tokens = rolled.peak_context_tokens;
         item.cache_hit_pct = rolled.cache_hit_pct;
         item.priced_usd = rolled.priced_usd;
-        item.unpriced_requests = rolled.unpriced_requests;
+        item.unpriced_requests = rolled.unpriced_turns;
         item.duration_secs = rolled.duration_secs;
         item.diagnostics = rolled.diagnostics;
     }
 
-    items.retain(|it| !it.is_empty_session());
+    items.retain(|it| !it.is_empty_conversation());
     items.sort_by(|a, b| {
         b.last_modified_secs
             .cmp(&a.last_modified_secs)
@@ -868,7 +868,7 @@ mod tests {
                     cache_read_tok: 8_000,
                     output_tok: 400,
                     thinking_tok: 100,
-                    id_11: Some("shared-turn"),
+                    response_id: Some("shared-turn"),
                     dur_secs: 2,
                     ttft_nanos: 500_000_000,
                     ..Default::default()
@@ -914,7 +914,7 @@ mod tests {
                     input_tok: 2_000,
                     cache_read_tok: 8_000,
                     output_tok: 400,
-                    id_11: Some("shared-turn"),
+                    response_id: Some("shared-turn"),
                     dur_secs: 2,
                     ..Default::default()
                 })],
@@ -931,7 +931,7 @@ mod tests {
                     input_tok: 1_000,
                     cache_read_tok: 3_000,
                     output_tok: 200,
-                    id_11: Some("child-only"),
+                    response_id: Some("child-only"),
                     dur_secs: 1,
                     ttft_nanos: 250_000_000,
                     ..Default::default()
@@ -1397,7 +1397,7 @@ mod tests {
                     output_tok: 500,
                     model_cost: Some(0.15),
                     dur_secs: 2,
-                    id_11: Some("shared-1"),
+                    response_id: Some("shared-1"),
                     ..Default::default()
                 })],
             )
@@ -1444,7 +1444,7 @@ mod tests {
                         output_tok: 500,
                         model_cost: Some(0.15),
                         dur_secs: 2,
-                        id_11: Some("shared-1"),
+                        response_id: Some("shared-1"),
                         ..Default::default()
                     }),
                     encode_gen_blob(GenBlobSpec {
@@ -1458,7 +1458,7 @@ mod tests {
                         output_tok: 200,
                         model_cost: Some(0.05),
                         dur_secs: 1,
-                        id_11: Some("sub-only-2"),
+                        response_id: Some("sub-only-2"),
                         retry_records: vec![RetrySpec {
                             error: Some("HTTP 429"),
                             reason_code: 429,

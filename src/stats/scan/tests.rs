@@ -173,9 +173,9 @@ fn project_sqlite_infers_unambiguous_response_model_without_crossing_ambiguous_o
         native_cost_usd: None,
         decode_speed: None,
         ttft_secs: None,
-        id_11: None,
-        id_12: None,
-        id_7: None,
+        response_id: None,
+        message_id: None,
+        request_id: None,
     };
 
     let turns = vec![
@@ -288,8 +288,8 @@ fn extract_sqlite_db_turns_merges_steps_f9_f28_f17_and_suppresses_keyless_covere
                 model_enum: 1669,
                 input_tok: 1_000,
                 output_tok: 300,
-                id_11: Some("r1"),
-                id_7: Some("c1"),
+                response_id: Some("r1"),
+                request_id: Some("c1"),
                 ..Default::default()
             }],
             ..Default::default()
@@ -324,14 +324,14 @@ fn extract_sqlite_db_turns_merges_steps_f9_f28_f17_and_suppresses_keyless_covere
             disp_name: Some("Gemini 4 Hydrogen (Orchestrator)"),
             input_tok: 1_200,
             output_tok: 200,
-            id_11: Some("r1"),
+            response_id: Some("r1"),
             dur_secs: 2,
             ttft_nanos: 500_000_000,
             retries: vec![UsageSpec {
                 model_enum: 1418,
                 input_tok: 600,
                 output_tok: 40,
-                id_11: Some("r-retry-other-model"),
+                response_id: Some("r-retry-other-model"),
                 ..Default::default()
             }],
             ..Default::default()
@@ -349,7 +349,7 @@ fn extract_sqlite_db_turns_merges_steps_f9_f28_f17_and_suppresses_keyless_covere
             disp_name: Some("Gemini 4 Argon"),
             input_tok: 500,
             output_tok: 50,
-            id_11: Some("r-traj-fallback"),
+            response_id: Some("r-traj-fallback"),
             ..Default::default()
         })],
     )
@@ -363,8 +363,8 @@ fn extract_sqlite_db_turns_merges_steps_f9_f28_f17_and_suppresses_keyless_covere
     assert_eq!(turns[0].ts_quality, TS_QUALITY_STEP_PRIMARY);
     assert_eq!(turns[0].input_tokens, 1_200);
     assert_eq!(turns[0].output_tokens, 300);
-    assert_eq!(turns[0].id_11.as_deref(), Some("r1"));
-    assert_eq!(turns[0].id_7.as_deref(), Some("c1"));
+    assert_eq!(turns[0].response_id.as_deref(), Some("r1"));
+    assert_eq!(turns[0].request_id.as_deref(), Some("c1"));
     assert_eq!(
         turns[0].model_display_name.as_deref(),
         Some("Gemini 4 Hydrogen (Orchestrator)")
@@ -409,9 +409,9 @@ fn project_sqlite_union_find_transitively_dedups_three_records_across_roots() {
         native_cost_usd: None,
         decode_speed: None,
         ttft_secs: None,
-        id_11: Some("r-shared".to_string()),
-        id_12: None,
-        id_7: None,
+        response_id: Some("r-shared".to_string()),
+        message_id: None,
+        request_id: None,
     }];
     let cli_b = vec![RawTurn {
         ts_secs: Some(1_795_001_500),
@@ -427,9 +427,9 @@ fn project_sqlite_union_find_transitively_dedups_three_records_across_roots() {
         native_cost_usd: None,
         decode_speed: Some(100.0),
         ttft_secs: Some(0.5),
-        id_11: Some("r-shared".to_string()),
-        id_12: None,
-        id_7: Some("c-shared".to_string()),
+        response_id: Some("r-shared".to_string()),
+        message_id: None,
+        request_id: Some("c-shared".to_string()),
     }];
     let desk_c = vec![RawTurn {
         ts_secs: Some(1_795_001_400),
@@ -445,9 +445,9 @@ fn project_sqlite_union_find_transitively_dedups_three_records_across_roots() {
         native_cost_usd: None,
         decode_speed: Some(80.0),
         ttft_secs: Some(0.9),
-        id_11: None,
-        id_12: Some("m-shared".to_string()),
-        id_7: Some("c-shared".to_string()),
+        response_id: None,
+        message_id: Some("m-shared".to_string()),
+        request_id: Some("c-shared".to_string()),
     }];
 
     let (stats, events) = project_sqlite_conversations(
@@ -496,9 +496,9 @@ fn turn_pricer_learns_model_enum_without_generic_poisoning_and_poisons_conflicts
         native_cost_usd: None,
         decode_speed: None,
         ttft_secs: None,
-        id_11: None,
-        id_12: None,
-        id_7: None,
+        response_id: None,
+        message_id: None,
+        request_id: None,
     };
 
     let turns = vec![

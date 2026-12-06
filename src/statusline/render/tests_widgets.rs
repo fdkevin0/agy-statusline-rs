@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn thinking_widget_renders_glyph_modes_and_smart_hide() {
     let render_thinking = |thinking_tokens: Option<u64>, glyph_mode, smart_hide| {
-        let meta = SessionMetadata {
+        let meta = ConversationMetrics {
             thinking_tokens,
             ..Default::default()
         };
@@ -46,7 +46,7 @@ fn thinking_widget_renders_glyph_modes_and_smart_hide() {
 
 #[test]
 fn state_widget_renders_confirm_alert_on_tool_confirmation_pending() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let pending = StatuslinePayload {
         agent_state: Some("idle".to_string()),
         tool_confirmation_pending: Some(true),
@@ -92,7 +92,7 @@ fn state_widget_renders_confirm_alert_on_tool_confirmation_pending() {
 
 #[test]
 fn vim_widget_renders_modes_trimming_and_smart_hide() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let render_vim = |mode: Option<&str>, smart_hide: bool| {
         let payload = StatuslinePayload {
             vim: mode.map(|m| VimInfo {
@@ -122,7 +122,7 @@ fn vim_widget_renders_modes_trimming_and_smart_hide() {
 
 #[test]
 fn queue_widget_renders_count_and_smart_hide() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let active = StatuslinePayload {
         pending_input_count: Some(3),
         ..Default::default()
@@ -166,7 +166,7 @@ fn queue_widget_renders_count_and_smart_hide() {
 
 #[test]
 fn battle_widget_renders_status_arm_and_smart_hide() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let with_arm = StatuslinePayload {
         battle: Some(BattleInfo {
             status: Some("active".to_string()),
@@ -226,7 +226,7 @@ fn battle_widget_renders_status_arm_and_smart_hide() {
 
 #[test]
 fn sandbox_widget_renders_allow_network_states() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let on_net = StatuslinePayload {
         sandbox: Some(SandboxInfo {
             enabled: Some(true),
@@ -312,7 +312,7 @@ fn sandbox_widget_renders_allow_network_states() {
 
 #[test]
 fn version_widget_renders_payload_version_and_handles_missing_or_prefixed() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let payload: StatuslinePayload =
         serde_json::from_str(r#"{"agent_state":"idle","version":"1.5.11"}"#).unwrap();
     assert_eq!(
@@ -358,7 +358,7 @@ fn version_widget_renders_payload_version_and_handles_missing_or_prefixed() {
 
 #[test]
 fn agy_payload_widgets_render_and_omit_when_absent() {
-    let empty_meta = SessionMetadata::default();
+    let empty_meta = ConversationMetrics::default();
     let payload: StatuslinePayload = serde_json::from_str(
         r#"{
             "session_id": "8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
@@ -435,7 +435,7 @@ fn responsive_compaction_shortens_subagents_account_and_title() {
 
     let rendered = render_mono(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
     );
@@ -464,7 +464,7 @@ fn cost_strip_suffix_runs_before_ctx_bar_compaction() {
         subagent_usd: Some(0.12),
         estimated: Some(true),
     });
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         max_context_tokens: Some(512_000),
         ..Default::default()
     };
@@ -510,7 +510,7 @@ fn subagents_label_drops_before_quota_reset_timer() {
         let mut out = Vec::new();
         write_statusline_with(
             &payload,
-            &SessionMetadata::default(),
+            &ConversationMetrics::default(),
             &GitInfo::default(),
             &RenderExtras::default(),
             0,
@@ -545,7 +545,7 @@ fn cache_hit_outlives_directory_on_narrow_row() {
             project_dir: None,
         }),
         context_window: Some(ContextWindow {
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(200),
                 output_tokens: None,
                 cache_read_input_tokens: Some(800),
@@ -561,7 +561,7 @@ fn cache_hit_outlives_directory_on_narrow_row() {
     // Even though CacheHit is rightmost, Directory (p2) drops before CacheHit (p3).
     let out = render_mono(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
     );
@@ -573,7 +573,7 @@ fn preset_full_fits_realistic_session_uncompacted_at_120_cols() {
     let cfg = LayoutConfig::preset_full();
     let mut payload = base_compaction_payload(120);
     payload.version = Some("1.5.16".to_string());
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(82.0),
         max_context_tokens: Some(512_000),
         ..Default::default()
@@ -677,7 +677,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out = Vec::new();
     write_statusline_with(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &extras,
         t0 + 3_600,
@@ -702,7 +702,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out_narrow = Vec::new();
     write_statusline_with(
         &narrow_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &extras,
         t0 + 3_600,
@@ -727,7 +727,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out_low = Vec::new();
     write_statusline(
         &low_credit_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_low,
@@ -753,7 +753,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out_crit = Vec::new();
     write_statusline(
         &crit_credit_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_crit,
@@ -772,7 +772,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     spd_cfg.no_color = false;
     spd_cfg.responsive = true;
     spd_cfg.rows = vec![vec![WidgetId::Speed]];
-    let meta_429 = SessionMetadata {
+    let meta_429 = ConversationMetrics {
         speed: Some(64.0),
         retry_anomaly: Some(RetryAnomalySummary {
             retry_count: 2,
@@ -827,7 +827,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
 
     let small_low = StatuslinePayload {
         context_window: Some(ContextWindow {
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(1_800),
                 cache_read_input_tokens: Some(200),
                 cache_creation_input_tokens: Some(0),
@@ -840,7 +840,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out_small = Vec::new();
     write_statusline(
         &small_low,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cache_cfg,
         &mut out_small,
@@ -854,7 +854,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
 
     let large_warn = StatuslinePayload {
         context_window: Some(ContextWindow {
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(32_500),
                 cache_read_input_tokens: Some(17_500),
                 cache_creation_input_tokens: Some(0),
@@ -867,7 +867,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out_warn = Vec::new();
     write_statusline(
         &large_warn,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cache_cfg,
         &mut out_warn,
@@ -881,7 +881,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
 
     let large_crit = StatuslinePayload {
         context_window: Some(ContextWindow {
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(45_000),
                 cache_read_input_tokens: Some(5_000),
                 cache_creation_input_tokens: Some(0),
@@ -894,7 +894,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut out_cache_crit = Vec::new();
     write_statusline(
         &large_crit,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cache_cfg,
         &mut out_cache_crit,
@@ -934,7 +934,7 @@ fn renders_custom_orchestrator_variants_and_compaction() {
         let mut out = Vec::new();
         write_statusline_with(
             payload,
-            &SessionMetadata::default(),
+            &ConversationMetrics::default(),
             &GitInfo::default(),
             &RenderExtras {
                 resolved_model: resolved,
@@ -1068,7 +1068,7 @@ fn suppresses_zero_ai_credits_while_window_quota_is_available() {
     let mut out_healthy = Vec::new();
     write_statusline(
         &healthy_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_healthy,
@@ -1112,7 +1112,7 @@ fn suppresses_zero_ai_credits_while_window_quota_is_available() {
     let mut out_short = Vec::new();
     write_statusline(
         &short_only_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_short,
@@ -1160,7 +1160,7 @@ fn suppresses_zero_ai_credits_while_window_quota_is_available() {
     let mut out_low = Vec::new();
     write_statusline(
         &low_credit_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_low,
@@ -1204,7 +1204,7 @@ fn suppresses_zero_ai_credits_while_window_quota_is_available() {
     let mut out_exhausted = Vec::new();
     write_statusline(
         &exhausted_payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_exhausted,
@@ -1214,5 +1214,47 @@ fn suppresses_zero_ai_credits_while_window_quota_is_available() {
     assert!(
         raw_exhausted.contains("\x1b[1m\x1b[38;5;203m5h 0%") && raw_exhausted.contains("cr:0"),
         "raw_exhausted: {raw_exhausted:?}"
+    );
+}
+
+#[test]
+fn ascii_cache_read_uses_distinct_prefix_from_quota_reset() {
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Mono;
+    cfg.glyph_mode = GlyphMode::Ascii;
+    cfg.rows = vec![vec![WidgetId::CacheRead, WidgetId::Quota5h]];
+
+    let payload = StatuslinePayload {
+        context_window: Some(ContextWindow {
+            current_usage: Some(CurrentUsage {
+                input_tokens: Some(200),
+                cache_read_input_tokens: Some(800),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        quota: Some(BTreeMap::from([(
+            "gemini-5h".to_string(),
+            QuotaBucket {
+                remaining_fraction: Some(0.80),
+                reset_in_seconds: Some(3_600),
+                ..Default::default()
+            },
+        )])),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    write_statusline(
+        &payload,
+        &ConversationMetrics::default(),
+        &GitInfo::default(),
+        &cfg,
+        &mut out,
+    )
+    .expect("rendering ASCII cache_read and quota_5h should succeed");
+    let text = String::from_utf8(out).expect("statusline output should be UTF-8");
+    assert_eq!(
+        text, "cr: 800 * 5h 80% r:1h\n",
+        "ASCII CacheRead should use 'cr:' distinct from quota reset 'r:'"
     );
 }

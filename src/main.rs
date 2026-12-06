@@ -8,29 +8,26 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
-use agy_statusline::agy::paths::{
-    agy_settings_path, resolve_agy_cli_dir, resolve_agy_daemon_dirs, resolve_agy_roots,
-    xdg_cache_dir, xdg_config_dir,
-};
+use agy_statusline::agy::paths as agy_paths;
 use agy_statusline::agy::settings::{resolve_invoked_binary_path, set_statusline_enabled};
 use agy_statusline::cli::apply::run_apply_command;
-use agy_statusline::cli::config::run_tui_config;
-use agy_statusline::cli::doctor::run_doctor;
+use agy_statusline::cli::config::run_config_tui;
+use agy_statusline::cli::doctor::run_doctor_command;
 use agy_statusline::config::layout::{
-    load_layout_config, load_saved_stats_tui_prefs, save_layout_config, save_stats_tui_prefs,
-    LayoutConfig, Preset,
+    load_layout_config, load_tui_prefs, save_layout_config, save_tui_prefs, LayoutConfig, Preset,
 };
 use agy_statusline::stats::{
     run_clean_empty_conversations_command, run_conversation_stats_command,
     run_conversation_stats_tui, run_conversations_command, run_conversations_tui,
     run_pricing_command, run_stats_command, run_stats_tui, CleanEmptyMode, CleanEmptyOptions,
-    ConversationsViewOptions, PricingAction, ScanBudget, StatsMetric, StatsOptions, StatsTuiPrefs,
-    SyncMode, DEFAULT_CLEAN_EMPTY_MIN_AGE_SECS,
+    ConversationsViewOptions, PricingAction, ScanBudget, StatsMetric, StatsOptions, SyncMode,
+    TuiPrefs, DEFAULT_CLEAN_EMPTY_MIN_AGE_SECS,
 };
 use agy_statusline::statusline::{
-    process_statusline, PricingSource, QuotaFallbackMode, SessionSource, StatuslineRuntime,
+    process_statusline, ConversationSource, PricingSource, QuotaFallbackMode, StatuslineRuntime,
 };
 use agy_statusline::sys::git::SystemGitProbe;
+use agy_statusline::sys::paths::{xdg_cache_dir, xdg_config_dir};
 use agy_statusline::unix_now_secs;
 
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
@@ -240,23 +237,21 @@ struct StatsContext {
     daemon_dirs: Vec<std::path::PathBuf>,
     cache_dir: Option<std::path::PathBuf>,
     config_path: Option<std::path::PathBuf>,
-    prefs: StatsTuiPrefs,
+    prefs: TuiPrefs,
 }
 
 fn resolve_stats_context(metric_override: Option<StatsMetric>) -> io::Result<StatsContext> {
-    let roots = resolve_agy_roots();
+    let roots = agy_paths::roots();
     if roots.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no AGY data roots found (set HOME, USERPROFILE, ANTIGRAVITY_CLI_HOME, or ANTIGRAVITY_DATA_DIR)",
         ));
     }
-    let daemon_dirs = resolve_agy_daemon_dirs();
+    let daemon_dirs = agy_paths::daemon_dirs();
     let cache_dir = xdg_cache_dir();
     let config_path = xdg_config_dir().ok().map(|d| d.join("config.json"));
-    let mut prefs = config_path
-        .as_deref()
-        .map_or_default(load_saved_stats_tui_prefs);
+    let mut prefs = config_path.as_deref().map_or_default(load_tui_prefs);
     if let Some(m) = metric_override {
         prefs.metric = m;
     }
@@ -278,7 +273,7 @@ fn make_prefs_saver(
 ) + 'static {
     move |metric, turn_sort, conv_sort| {
         if let Some(path) = config_path.as_deref() {
-            let _ = save_stats_tui_prefs(path, metric, turn_sort, conv_sort);
+            let _ = save_tui_prefs(path, metric, turn_sort, conv_sort);
         }
     }
 }
@@ -338,7 +333,7 @@ enum PricingCommand {
 fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
     match command {
         Command::Apply(args) => {
-            let settings_path = agy_settings_path()?;
+            let settings_path = agy_paths::settings_path()?;
             match args.into_action() {
                 ApplyAction::Disable => {
                     set_statusline_enabled(&settings_path, false)?;
@@ -370,11 +365,11 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
         }
         Command::Doctor => {
             let config_path = xdg_config_dir()?.join("config.json");
-            let settings_path = agy_settings_path()?;
+            let settings_path = agy_paths::settings_path()?;
             let cache_dir = xdg_cache_dir();
             let path_env = env::var_os("PATH");
             let mut stdout = io::stdout().lock();
-            run_doctor(
+            run_doctor_command(
                 &config_path,
                 &settings_path,
                 cache_dir.as_deref(),
@@ -459,7 +454,7 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             } else {
                 CleanEmptyMode::Interactive
             };
-            let roots = resolve_agy_roots();
+            let roots = agy_paths::roots();
             let cache_dir = xdg_cache_dir();
             let mut stdin = io::stdin().lock();
             let mut stdout = io::stdout().lock();
@@ -552,12 +547,12 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 save_layout_config(&config_path, &layout)?;
                 println!(
                     "Applied preset '{}' to {}",
-                    preset.name(),
+                    preset.as_str(),
                     config_path.display()
                 );
                 return Ok(());
             }
-            run_tui_config(&config_path)
+            run_config_tui(&config_path)
         }
         Command::Pricing { action } => {
             let cache_dir = xdg_cache_dir().ok_or_else(|| {
@@ -631,14 +626,14 @@ fn main() -> ExitCode {
     let git_probe = SystemGitProbe {
         cache_dir: cache_dir.clone(),
     };
-    let agy_cli_dir = resolve_agy_cli_dir();
+    let cli_dir = agy_paths::cli_dir();
     let auto_compact_override = env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE").ok();
     let gemini_api_key_set =
         env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let runtime = StatuslineRuntime {
-        session: agy_cli_dir
+        conversations: cli_dir
             .as_deref()
-            .map_or(SessionSource::None, SessionSource::LocalDir),
+            .map_or(ConversationSource::None, ConversationSource::LocalDir),
         git_probe: &git_probe,
         cache_dir: cache_dir.as_deref(),
         pricing: PricingSource::Effective(SyncMode::SpawnIfStale),
@@ -927,16 +922,16 @@ mod tests {
         }
     }
 
-    struct NoopSpeed;
-    impl agy_statusline::agy::db::SpeedReader for NoopSpeed {
-        fn session_metadata(&self, _id: &str) -> agy_statusline::agy::db::SessionMetadata {
-            agy_statusline::agy::db::SessionMetadata::default()
+    struct NoopConversationReader;
+    impl agy_statusline::agy::db::ConversationReader for NoopConversationReader {
+        fn conversation_metrics(&self, _id: &str) -> agy_statusline::agy::db::ConversationMetrics {
+            agy_statusline::agy::db::ConversationMetrics::default()
         }
     }
 
     #[test]
     fn statusline_exit_guard_absorbs_write_errors_and_returns_success() {
-        let reader = NoopSpeed;
+        let reader = NoopConversationReader;
         let git = NoopGit;
         let runtime = StatuslineRuntime::minimal(&reader, &git);
         let cfg = LayoutConfig::preset_minimal();

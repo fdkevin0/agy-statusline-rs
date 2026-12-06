@@ -5,13 +5,13 @@ use unicode_width::UnicodeWidthStr;
 use super::*;
 use crate::config::layout::{GlyphMode, ThemeStyle, VisualStyle};
 use crate::statusline::{
-    AgentInfo, BattleInfo, ContextWindow, CostInfo, JsonUsage, ModelInfo, QuotaBucket, SandboxInfo,
-    SubagentInfo, VcsInfo, VimInfo, WorkspaceInfo,
+    AgentInfo, BattleInfo, ContextWindow, CostInfo, CurrentUsage, ModelInfo, QuotaBucket,
+    SandboxInfo, SubagentInfo, VcsInfo, VimInfo, WorkspaceInfo,
 };
 
 fn render_mono(
     payload: &StatuslinePayload,
-    meta: &SessionMetadata,
+    meta: &ConversationMetrics,
     git: &GitInfo,
     cfg: &LayoutConfig,
 ) -> String {
@@ -23,7 +23,7 @@ fn render_mono(
 fn render_single(
     widget: WidgetId,
     payload: &StatuslinePayload,
-    meta: &SessionMetadata,
+    meta: &ConversationMetrics,
     glyph_mode: GlyphMode,
     smart_hide: bool,
 ) -> String {
@@ -75,7 +75,7 @@ fn base_compaction_payload(width: usize) -> StatuslinePayload {
             project_dir: Some("/work/agy-statusline".to_string()),
         }),
         context_window: Some(ContextWindow {
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(56_000),
                 output_tokens: None,
                 cache_read_input_tokens: Some(200_000),
@@ -115,7 +115,7 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
         }),
         context_window: Some(ContextWindow {
             used_percentage: Some(42.5),
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(200),
                 output_tokens: Some(50),
                 cache_read_input_tokens: Some(800),
@@ -134,7 +134,7 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
 
     let mut powerline_cfg = LayoutConfig::preset_powerline();
     powerline_cfg.responsive = false;
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(64.0),
         last_turn_speed: Some(64.0),
         e2e_speed: Some(45.0),
@@ -196,7 +196,7 @@ fn recomputes_used_pct_from_sniffed_compaction_threshold() {
         context_window: Some(ContextWindow {
             context_window_size: Some(2_000_000),
             used_percentage: Some(10.9),
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(56_000),
                 output_tokens: None,
                 cache_read_input_tokens: Some(200_000),
@@ -206,7 +206,7 @@ fn recomputes_used_pct_from_sniffed_compaction_threshold() {
         }),
         ..Default::default()
     };
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(80.0),
         max_context_tokens: Some(512_000),
         ..Default::default()
@@ -237,7 +237,7 @@ fn spacer_aligns_left_center_right_and_smart_hide_hides_zeros() {
     let mut out = Vec::new();
     write_statusline(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out,
@@ -262,7 +262,7 @@ fn spacer_aligns_left_center_right_and_smart_hide_hides_zeros() {
     let mut out3 = Vec::new();
     write_statusline(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg3,
         &mut out3,
@@ -321,7 +321,7 @@ fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
     let mut out = Vec::new();
     write_statusline(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out,
@@ -342,7 +342,7 @@ fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
     let mut out_done = Vec::new();
     write_statusline(
         &completed,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out_done,
@@ -368,7 +368,7 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
     let mut out1 = Vec::new();
     write_statusline(
         &model_xhigh,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out1,
@@ -390,7 +390,7 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
     let mut out2 = Vec::new();
     write_statusline(
         &model_m2,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out2,
@@ -409,7 +409,7 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
     let mut out3 = Vec::new();
     write_statusline(
         &model_high_vs_xhigh,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out3,
@@ -431,7 +431,7 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
     let mut out4 = Vec::new();
     write_statusline(
         &model_min,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out4,
@@ -450,7 +450,7 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
     let mut out5 = Vec::new();
     write_statusline(
         &model_turbo,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out5,
@@ -469,7 +469,7 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
     let mut out6 = Vec::new();
     write_statusline(
         &model_ultra,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out6,
@@ -484,7 +484,7 @@ fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
         context_window: Some(ContextWindow {
             context_window_size: Some(2_000_000),
             used_percentage: Some(26.8),
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(36_000),
                 output_tokens: None,
                 cache_read_input_tokens: Some(500_000),
@@ -494,7 +494,7 @@ fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
         }),
         ..Default::default()
     };
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         max_context_tokens: Some(512_000),
         ..Default::default()
     };
@@ -534,7 +534,7 @@ fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
     let payload_half = StatuslinePayload {
         context_window: Some(ContextWindow {
             context_window_size: Some(200_000),
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(15_000),
                 output_tokens: None,
                 cache_read_input_tokens: Some(70_000),
@@ -547,7 +547,7 @@ fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
     let mut out_rem_half = Vec::new();
     write_statusline(
         &payload_half,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg_rem,
         &mut out_rem_half,
@@ -587,7 +587,14 @@ fn nerd_font_credit_bucket_strips_reset_timer_in_stage2_compaction() {
     };
 
     let mut out = Vec::new();
-    write_statusline(&payload, &SessionMetadata::default(), &git, &cfg, &mut out).unwrap();
+    write_statusline(
+        &payload,
+        &ConversationMetrics::default(),
+        &git,
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("1h 450"), "text was: {text:?}");
     assert!(!text.contains('\u{f021}'), "reset glyph remained: {text:?}");
@@ -611,7 +618,7 @@ fn ctx_tokens_total_saturates_on_u64_max() {
     let mut out = Vec::new();
     write_statusline(
         &payload,
-        &SessionMetadata::default(),
+        &ConversationMetrics::default(),
         &GitInfo::default(),
         &cfg,
         &mut out,
@@ -622,39 +629,66 @@ fn ctx_tokens_total_saturates_on_u64_max() {
 }
 
 #[test]
-fn cost_widget_falls_back_to_meta_estimated_cost_when_payload_cost_missing() {
+fn cost_widget_falls_back_to_extras_estimated_cost_when_payload_cost_missing() {
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = ThemeStyle::Mono;
     cfg.rows = vec![vec![WidgetId::Cost]];
 
     let payload = StatuslinePayload::default();
-    let meta = SessionMetadata {
-        estimated_cost_usd: Some(1.2345),
-        ..Default::default()
-    };
+    let empty_metrics = ConversationMetrics::default();
     let mut out = Vec::new();
-    write_statusline(&payload, &meta, &GitInfo::default(), &cfg, &mut out).unwrap();
+    write_statusline_with(
+        &payload,
+        &empty_metrics,
+        &GitInfo::default(),
+        &RenderExtras {
+            estimated_cost: Some(ConversationCost {
+                total_usd: Some(1.2345),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0,
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "~$1.23\n");
 
-    let meta_sub = SessionMetadata {
-        estimated_cost_usd: Some(1.2345),
-        estimated_subagent_cost_usd: Some(0.25),
-        ..Default::default()
-    };
     let mut out_sub = Vec::new();
-    write_statusline(&payload, &meta_sub, &GitInfo::default(), &cfg, &mut out_sub).unwrap();
+    write_statusline_with(
+        &payload,
+        &empty_metrics,
+        &GitInfo::default(),
+        &RenderExtras {
+            estimated_cost: Some(ConversationCost {
+                total_usd: Some(1.2345),
+                subagent_usd: Some(0.25),
+                unpriced_turns: 0,
+            }),
+            ..Default::default()
+        },
+        0,
+        &cfg,
+        &mut out_sub,
+    )
+    .unwrap();
     assert_eq!(String::from_utf8(out_sub).unwrap(), "~$1.23 (sub $0.25)\n");
 
-    let meta_tiny_sub = SessionMetadata {
-        estimated_cost_usd: Some(1.2345),
-        estimated_subagent_cost_usd: Some(0.004),
-        ..Default::default()
-    };
     let mut out_tiny = Vec::new();
-    write_statusline(
+    write_statusline_with(
         &payload,
-        &meta_tiny_sub,
+        &empty_metrics,
         &GitInfo::default(),
+        &RenderExtras {
+            estimated_cost: Some(ConversationCost {
+                total_usd: Some(1.2345),
+                subagent_usd: Some(0.004),
+                unpriced_turns: 0,
+            }),
+            ..Default::default()
+        },
+        0,
         &cfg,
         &mut out_tiny,
     )
@@ -664,10 +698,14 @@ fn cost_widget_falls_back_to_meta_estimated_cost_when_payload_cost_missing() {
     let mut out_partial_sub = Vec::new();
     write_statusline_with(
         &payload,
-        &meta_sub,
+        &empty_metrics,
         &GitInfo::default(),
         &RenderExtras {
-            unpriced_turns: 2,
+            estimated_cost: Some(ConversationCost {
+                total_usd: Some(1.2345),
+                subagent_usd: Some(0.25),
+                unpriced_turns: 2,
+            }),
             ..Default::default()
         },
         0,
@@ -683,10 +721,14 @@ fn cost_widget_falls_back_to_meta_estimated_cost_when_payload_cost_missing() {
     let mut out_partial_only = Vec::new();
     write_statusline_with(
         &payload,
-        &meta,
+        &empty_metrics,
         &GitInfo::default(),
         &RenderExtras {
-            unpriced_turns: 2,
+            estimated_cost: Some(ConversationCost {
+                total_usd: Some(1.2345),
+                subagent_usd: None,
+                unpriced_turns: 2,
+            }),
             ..Default::default()
         },
         0,
@@ -755,7 +797,14 @@ fn render_widgets_strip_escape_sequences_and_newlines_from_untrusted_fields() {
     ]];
 
     let mut out = Vec::new();
-    write_statusline(&payload, &SessionMetadata::default(), &git, &cfg, &mut out).unwrap();
+    write_statusline(
+        &payload,
+        &ConversationMetrics::default(),
+        &git,
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
     assert_eq!(text.lines().count(), 1, "newline leaked: {text:?}");
@@ -787,14 +836,28 @@ fn non_finite_and_negative_floats_fail_closed_in_cost_speed_and_ttft() {
         }),
         ..Default::default()
     };
-    let bad_meta = SessionMetadata {
+    let bad_meta = ConversationMetrics {
         speed: Some(f64::NAN),
         ttft_secs: Some(-0.5),
-        estimated_cost_usd: Some(-2.0),
         ..Default::default()
     };
     let mut out = Vec::new();
-    write_statusline(&bad_payload, &bad_meta, &GitInfo::default(), &cfg, &mut out).unwrap();
+    write_statusline_with(
+        &bad_payload,
+        &bad_meta,
+        &GitInfo::default(),
+        &RenderExtras {
+            estimated_cost: Some(ConversationCost {
+                total_usd: Some(-2.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0,
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
     let text = String::from_utf8(out).unwrap();
     assert_eq!(text, "spd -- * ttft --\n");
 
@@ -806,7 +869,7 @@ fn non_finite_and_negative_floats_fail_closed_in_cost_speed_and_ttft() {
         }),
         ..Default::default()
     };
-    let partial_meta = SessionMetadata {
+    let partial_meta = ConversationMetrics {
         speed: Some(-10.0),
         ttft_secs: Some(f64::INFINITY),
         ..Default::default()
@@ -839,7 +902,7 @@ fn write_statusline_falls_back_to_estimated_context_tokens() {
         }),
         ..Default::default()
     };
-    let meta_est = SessionMetadata {
+    let meta_est = ConversationMetrics {
         estimated_context_tokens: Some(128_000),
         max_context_tokens: Some(512_000),
         ..Default::default()
@@ -852,7 +915,7 @@ fn write_statusline_falls_back_to_estimated_context_tokens() {
     // Actual current_usage takes precedence over estimated_context_tokens.
     let payload_with_usage = StatuslinePayload {
         context_window: Some(ContextWindow {
-            current_usage: Some(JsonUsage {
+            current_usage: Some(CurrentUsage {
                 input_tokens: Some(56_000),
                 output_tokens: None,
                 cache_read_input_tokens: Some(200_000),
@@ -866,7 +929,7 @@ fn write_statusline_falls_back_to_estimated_context_tokens() {
     assert!(rendered_actual.contains("50.0% (256K/512K)"));
 
     // Zero estimated_context_tokens falls back to showing only the limit in ctx_bar.
-    let meta_zero = SessionMetadata {
+    let meta_zero = ConversationMetrics {
         estimated_context_tokens: Some(0),
         max_context_tokens: Some(512_000),
         ..Default::default()
@@ -880,7 +943,7 @@ fn stage1_vcs_strips_diff_stats_then_caps_at_20_cols() {
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = ThemeStyle::Mono;
     cfg.rows = vec![vec![WidgetId::Vcs, WidgetId::Speed]];
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(64.0),
         ..Default::default()
     };
@@ -927,7 +990,7 @@ fn stage2_quota_strips_timer_before_dropping_widgets() {
         branch: Some("main".to_string()),
         ..Default::default()
     };
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(64.0),
         ..Default::default()
     };
@@ -963,7 +1026,7 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
         deleted: 3,
         ..Default::default()
     };
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(82.0),
         max_context_tokens: Some(512_000),
         ..Default::default()
@@ -998,7 +1061,7 @@ fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
         WidgetId::Speed,
         WidgetId::Cost,
     ]];
-    let meta = SessionMetadata {
+    let meta = ConversationMetrics {
         speed: Some(75.0),
         max_context_tokens: Some(512_000),
         ..Default::default()

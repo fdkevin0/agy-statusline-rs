@@ -26,7 +26,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::metric::{ConversationSort, SortDir, StatsMetric, StatsTuiPrefs, TurnSort};
+use super::metric::{ConversationSort, SortDir, StatsMetric, TuiPrefs, TurnSort};
 use super::pricing::{
     fetch_models_dev_via_curl, PricingCatalog, SyncMode, DEFAULT_PRICING_TTL_SECS,
 };
@@ -903,7 +903,7 @@ struct StatsApp {
     current_dir: Option<PathBuf>,
     tz: TimeZoneSpec,
     timezone: String,
-    prefs: StatsTuiPrefs,
+    prefs: TuiPrefs,
     on_prefs_change: Option<PrefsChangeCallback>,
     pricing: Option<PricingCatalog>,
     screen: Screen,
@@ -937,7 +937,7 @@ impl StatsApp {
         roots: Vec<(&'static str, PathBuf)>,
         opts: &super::StatsOptions<'_>,
         tz: TimeZoneSpec,
-        prefs: StatsTuiPrefs,
+        prefs: TuiPrefs,
         on_prefs_change: F,
         origin: Screen,
     ) -> Self
@@ -952,7 +952,7 @@ impl StatsApp {
             current_dir: std::env::current_dir().ok(),
             tz,
             timezone,
-            prefs: StatsTuiPrefs {
+            prefs: TuiPrefs {
                 metric: opts.metric,
                 ..prefs
             },
@@ -973,7 +973,7 @@ impl StatsApp {
         roots: Vec<(&'static str, PathBuf)>,
         opts: &super::StatsOptions<'_>,
         tz: TimeZoneSpec,
-        prefs: StatsTuiPrefs,
+        prefs: TuiPrefs,
         on_prefs_change: F,
         dashboard: DashboardScreen,
     ) -> Self
@@ -993,7 +993,7 @@ impl StatsApp {
         roots: Vec<(&'static str, PathBuf)>,
         opts: &super::StatsOptions<'_>,
         tz: TimeZoneSpec,
-        prefs: StatsTuiPrefs,
+        prefs: TuiPrefs,
         on_prefs_change: F,
         pricing: PricingCatalog,
         detail: DetailScreen,
@@ -1017,7 +1017,7 @@ impl StatsApp {
         roots: Vec<(&'static str, PathBuf)>,
         opts: &super::StatsOptions<'_>,
         tz: TimeZoneSpec,
-        prefs: StatsTuiPrefs,
+        prefs: TuiPrefs,
         on_prefs_change: F,
         current_dir: Option<PathBuf>,
         pricing: PricingCatalog,
@@ -1415,7 +1415,7 @@ impl StatsApp {
         false
     }
 
-    fn run(mut self, pal: &Palette) -> io::Result<StatsTuiPrefs> {
+    fn run(mut self, pal: &Palette) -> io::Result<TuiPrefs> {
         let (guard, mut terminal) = enter_tui()?;
         self.transition_to(self.screen);
         let mut dirty = true;
@@ -1538,9 +1538,9 @@ fn require_tty(msg: &'static str) -> io::Result<()> {
 pub fn run_stats_tui<F>(
     roots: Vec<(&'static str, PathBuf)>,
     opts: &super::StatsOptions<'_>,
-    prefs: StatsTuiPrefs,
+    prefs: TuiPrefs,
     on_prefs_change: F,
-) -> io::Result<StatsTuiPrefs>
+) -> io::Result<TuiPrefs>
 where
     F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
 {
@@ -1566,9 +1566,9 @@ pub fn run_conversation_stats_tui<F>(
     roots: &[(&'static str, PathBuf)],
     conversation_query: &str,
     opts: &super::StatsOptions<'_>,
-    prefs: StatsTuiPrefs,
+    prefs: TuiPrefs,
     on_prefs_change: F,
-) -> io::Result<StatsTuiPrefs>
+) -> io::Result<TuiPrefs>
 where
     F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
 {
@@ -1616,9 +1616,9 @@ pub fn run_conversations_tui<F>(
     roots: &[(&'static str, PathBuf)],
     view: &ConversationsViewOptions<'_>,
     opts: &super::StatsOptions<'_>,
-    prefs: StatsTuiPrefs,
+    prefs: TuiPrefs,
     on_prefs_change: F,
-) -> io::Result<StatsTuiPrefs>
+) -> io::Result<TuiPrefs>
 where
     F: FnMut(Option<StatsMetric>, Option<TurnSort>, Option<ConversationSort>) + 'static,
 {
@@ -1672,7 +1672,7 @@ mod tests {
             current_dir: None,
             tz: TimeZoneSpec::utc(),
             timezone: "UTC".to_string(),
-            prefs: StatsTuiPrefs::default(),
+            prefs: TuiPrefs::default(),
             on_prefs_change: None,
             pricing: Some(PricingCatalog::load_effective_with(
                 None,

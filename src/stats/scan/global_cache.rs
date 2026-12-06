@@ -62,11 +62,11 @@ struct PbRawTurn {
     #[prost(double, optional, tag = "13")]
     ttft_secs: Option<f64>,
     #[prost(string, tag = "14")]
-    id_11: String,
+    response_id: String,
     #[prost(string, tag = "15")]
-    id_12: String,
+    message_id: String,
     #[prost(string, tag = "16")]
-    id_7: String,
+    request_id: String,
 }
 
 impl PbRawTurn {
@@ -85,9 +85,9 @@ impl PbRawTurn {
             native_cost_usd: turn.native_cost_usd,
             decode_speed: turn.decode_speed,
             ttft_secs: turn.ttft_secs,
-            id_11: turn.id_11.clone().unwrap_or_default(),
-            id_12: turn.id_12.clone().unwrap_or_default(),
-            id_7: turn.id_7.clone().unwrap_or_default(),
+            response_id: turn.response_id.clone().unwrap_or_default(),
+            message_id: turn.message_id.clone().unwrap_or_default(),
+            request_id: turn.request_id.clone().unwrap_or_default(),
         }
     }
 
@@ -113,9 +113,9 @@ impl PbRawTurn {
             native_cost_usd: self.native_cost_usd,
             decode_speed: self.decode_speed,
             ttft_secs: self.ttft_secs,
-            id_11: non_empty(self.id_11),
-            id_12: non_empty(self.id_12),
-            id_7: non_empty(self.id_7),
+            response_id: non_empty(self.response_id),
+            message_id: non_empty(self.message_id),
+            request_id: non_empty(self.request_id),
         })
     }
 }
@@ -254,7 +254,7 @@ impl GlobalStatsCache {
         }
         let mut entries = BTreeMap::new();
         for entry in parsed.entries {
-            let fingerprint = entry.fingerprint?.into_domain();
+            let fingerprint = entry.fingerprint?.into();
             let mut turns = Vec::with_capacity(entry.turns.len());
             for raw in entry.turns {
                 turns.push(raw.into_domain(&parsed.strings)?);
@@ -359,19 +359,19 @@ mod tests {
     use super::*;
     use crate::stats::scan::{RawTurn, ScanDiagnostics};
 
-    fn sample_fp(size: u64, wal_size: u64, wal_ts: i64) -> DbFileFingerprint {
+    fn sample_fp(size_bytes: u64, wal_size_bytes: u64, wal_ts: i64) -> DbFileFingerprint {
         DbFileFingerprint {
             db_mtime_secs: 1_795_000_000,
             db_mtime_nanos: 0,
             db_ctime_secs: 1_795_000_000,
             db_ctime_nanos: 0,
-            db_size: size,
+            db_size_bytes: size_bytes,
             change_counter: Some(42),
             wal_mtime_secs: wal_ts,
             wal_mtime_nanos: 0,
             wal_ctime_secs: wal_ts,
             wal_ctime_nanos: 0,
-            wal_size,
+            wal_size_bytes,
         }
     }
 
@@ -391,9 +391,9 @@ mod tests {
                 native_cost_usd: None,
                 decode_speed: Some(50.0),
                 ttft_secs: Some(0.5),
-                id_11: Some("turn-1".to_string()),
-                id_12: None,
-                id_7: None,
+                response_id: Some("turn-1".to_string()),
+                message_id: None,
+                request_id: None,
             }],
             diagnostics: ScanDiagnostics {
                 retry_count: 1,
@@ -414,7 +414,7 @@ mod tests {
             let mut json_turns = Vec::with_capacity(turns_per_db);
             for turn_idx in 0..turns_per_db {
                 let ts_secs = 1_795_000_000 + (db_idx * 100 + turn_idx) as i64;
-                let id_11 = format!("11111111-1111-4111-8111-{db_idx:06x}{turn_idx:06x}");
+                let response_id = format!("11111111-1111-4111-8111-{db_idx:06x}{turn_idx:06x}");
                 turns.push(RawTurn {
                     ts_secs: Some(ts_secs),
                     ts_quality: 4,
@@ -429,9 +429,9 @@ mod tests {
                     native_cost_usd: None,
                     decode_speed: Some(85.5),
                     ttft_secs: Some(0.65),
-                    id_11: Some(id_11.clone()),
-                    id_12: None,
-                    id_7: None,
+                    response_id: Some(response_id.clone()),
+                    message_id: None,
+                    request_id: None,
                 });
                 json_turns.push(serde_json::json!({
                     "ts_secs": ts_secs,
@@ -446,7 +446,7 @@ mod tests {
                     "thinking_tokens": 400,
                     "decode_speed": 85.5,
                     "ttft_secs": 0.65,
-                    "id_11": id_11,
+                    "id_11": response_id,
                 }));
             }
             let key = format!("/home/user/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-{db_idx:012x}.db");
@@ -459,13 +459,13 @@ mod tests {
                         "db_mtime_nanos": fp.db_mtime_nanos,
                         "db_ctime_secs": fp.db_ctime_secs,
                         "db_ctime_nanos": fp.db_ctime_nanos,
-                        "db_size": fp.db_size,
+                        "db_size": fp.db_size_bytes,
                         "change_counter": fp.change_counter,
                         "wal_mtime_secs": fp.wal_mtime_secs,
                         "wal_mtime_nanos": fp.wal_mtime_nanos,
                         "wal_ctime_secs": fp.wal_ctime_secs,
                         "wal_ctime_nanos": fp.wal_ctime_nanos,
-                        "wal_size": fp.wal_size,
+                        "wal_size": fp.wal_size_bytes,
                     },
                     "data": {
                         "turns": json_turns,

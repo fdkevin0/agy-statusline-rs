@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 pub(crate) use crate::agy::quota::view::{
     classify_credit_severity, format_quota_pct, resolve_primary_credit_from_map, CreditSeverity,
-    CreditView, QuotaCapacity, QuotaSeverity, QuotaView,
+    CreditView, QuotaCapacity, QuotaSeverity, QuotaWindowView,
 };
 #[cfg(test)]
 use crate::agy::quota::view::{
@@ -113,7 +113,7 @@ pub(crate) fn resolve_quota_views_for_map(
     history: Option<&BTreeMap<String, BucketHistory>>,
     snapshot_ts: u64,
     now_unix_secs: u64,
-) -> (Option<QuotaView>, Option<QuotaView>) {
+) -> (Option<QuotaWindowView>, Option<QuotaWindowView>) {
     crate::agy::quota::view::resolve_quota_views_for_model(
         model.and_then(|m| m.quota_id.as_deref()),
         model.and_then(|m| m.display_name.as_deref()),
@@ -128,7 +128,7 @@ pub(crate) fn resolve_quota_views_for_map(
 mod tests {
     use super::*;
     use crate::agy::quota::view::parse_window_token;
-    use crate::statusline::{ContextWindow, JsonUsage, ModelInfo};
+    use crate::statusline::{ContextWindow, CurrentUsage, ModelInfo};
     use crate::sys::fmt::format_duration_compact;
     use std::collections::BTreeMap;
 
@@ -137,35 +137,35 @@ mod tests {
     fn resolve_quota_views(
         payload: &StatuslinePayload,
         now_unix_secs: u64,
-    ) -> (Option<QuotaView>, Option<QuotaView>) {
+    ) -> (Option<QuotaWindowView>, Option<QuotaWindowView>) {
         let model = payload.model.as_ref().and_then(ResolvedModel::from_payload);
         payload.quota.as_ref().map_or((None, None), |q| {
             resolve_quota_views_for_map(model.as_ref(), q, None, now_unix_secs, now_unix_secs)
         })
     }
 
-    fn pct_of(view: &QuotaView) -> f64 {
+    fn pct_of(view: &QuotaWindowView) -> f64 {
         match view.capacity {
             QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct,
             QuotaCapacity::Credits(amt) => panic!("expected Percent capacity, got Credits({amt})"),
         }
     }
 
-    fn credits_of(view: &QuotaView) -> Option<i64> {
+    fn credits_of(view: &QuotaWindowView) -> Option<i64> {
         match view.capacity {
             QuotaCapacity::Credits(amt) => Some(amt),
             QuotaCapacity::Percent { .. } => None,
         }
     }
 
-    fn pace_behind_of(view: &QuotaView) -> bool {
+    fn pace_behind_of(view: &QuotaWindowView) -> bool {
         match view.capacity {
             QuotaCapacity::Percent { pace_behind, .. } => pace_behind,
             QuotaCapacity::Credits(_) => false,
         }
     }
 
-    fn will_exhaust_of(view: &QuotaView) -> bool {
+    fn will_exhaust_of(view: &QuotaWindowView) -> bool {
         match view.capacity {
             QuotaCapacity::Percent {
                 will_exhaust_before_reset,
@@ -175,28 +175,31 @@ mod tests {
         }
     }
 
-    fn burn_rate_of(view: &QuotaView) -> Option<f64> {
+    fn burn_rate_of(view: &QuotaWindowView) -> Option<f64> {
         match view.capacity {
             QuotaCapacity::Percent { burn, .. } => burn.burn_rate_pct_per_hr,
             QuotaCapacity::Credits(_) => None,
         }
     }
 
-    fn eta_secs_of(view: &QuotaView) -> Option<i64> {
+    fn eta_secs_of(view: &QuotaWindowView) -> Option<i64> {
         match view.capacity {
             QuotaCapacity::Percent { burn, .. } => burn.eta_secs,
             QuotaCapacity::Credits(_) => None,
         }
     }
 
-    fn resolve_quota_5h_at(payload: &StatuslinePayload, now_unix_secs: u64) -> Option<QuotaView> {
+    fn resolve_quota_5h_at(
+        payload: &StatuslinePayload,
+        now_unix_secs: u64,
+    ) -> Option<QuotaWindowView> {
         resolve_quota_views(payload, now_unix_secs).0
     }
 
     fn resolve_quota_weekly_at(
         payload: &StatuslinePayload,
         now_unix_secs: u64,
-    ) -> Option<QuotaView> {
+    ) -> Option<QuotaWindowView> {
         resolve_quota_views(payload, now_unix_secs).1
     }
 
@@ -204,7 +207,7 @@ mod tests {
     fn cache_usage_accounts_for_cache_creation_and_missing_field() {
         let with_create = StatuslinePayload {
             context_window: Some(ContextWindow {
-                current_usage: Some(JsonUsage {
+                current_usage: Some(CurrentUsage {
                     input_tokens: Some(200),
                     output_tokens: Some(50),
                     cache_read_input_tokens: Some(800),
@@ -218,7 +221,7 @@ mod tests {
 
         let without_create = StatuslinePayload {
             context_window: Some(ContextWindow {
-                current_usage: Some(JsonUsage {
+                current_usage: Some(CurrentUsage {
                     input_tokens: Some(200),
                     output_tokens: None,
                     cache_read_input_tokens: Some(800),
@@ -689,7 +692,7 @@ mod tests {
     fn current_context_tokens_saturates_on_i64_max() {
         let payload = StatuslinePayload {
             context_window: Some(ContextWindow {
-                current_usage: Some(JsonUsage {
+                current_usage: Some(CurrentUsage {
                     input_tokens: Some(i64::MAX),
                     output_tokens: None,
                     cache_read_input_tokens: Some(i64::MAX),

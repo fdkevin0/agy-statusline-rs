@@ -18,9 +18,9 @@ use super::{
     TurnPricingView,
 };
 use crate::agy::db::{
-    is_valid_uuid, query_session_snapshot_for_id, read_db_with_seqlock,
+    is_valid_uuid, query_conversation_snapshot_for_id, read_db_with_seqlock,
     resolve_conversation_db_path, resolve_conversation_db_status, ActiveOrchestratorTurn,
-    ConversationDbResolution, SessionMetadata,
+    ConversationDbResolution, ConversationMetrics,
 };
 use crate::stats::pricing::{
     round_usd_6, ModelPricingRate, PricingCatalog, PricingFileFingerprint,
@@ -52,54 +52,58 @@ impl ScanBudget {
     }
 }
 
-/// Parent DB turns pre-extracted during the shared session-metadata seqlock pass.
+/// Parent DB turns pre-extracted during the shared conversation-metrics seqlock pass.
 pub(crate) struct PreScannedParent {
     turns: Vec<RawTurn>,
     verified_fp: Option<DbFileFingerprint>,
 }
 
-/// Reads session metadata, optional active Orchestrator turn, and parent `RawTurn`s in a single
+/// Reads conversation metrics, optional active Orchestrator turn, and parent `RawTurn`s in a single
 /// seqlock-verified pass over `<cli_dir>/conversations/<conversation_id>.db`.
-pub(crate) fn read_parent_session_snapshot_and_turns(
+pub(crate) fn read_parent_conversation_snapshot_and_turns(
     cli_dir: &Path,
     conversation_id: &str,
-    needs_meta: bool,
+    needs_metrics: bool,
     wants_live_orch: bool,
 ) -> (
-    SessionMetadata,
+    ConversationMetrics,
     ActiveOrchestratorTurn,
     Option<PreScannedParent>,
 ) {
     let Some(db_path) = resolve_conversation_db_path(cli_dir, conversation_id) else {
         return (
-            SessionMetadata::default(),
+            ConversationMetrics::default(),
             ActiveOrchestratorTurn::default(),
             None,
         );
     };
     match read_db_with_seqlock(&db_path, |conn| {
-        let (meta, live_turn) =
-            query_session_snapshot_for_id(conn, Some(conversation_id), needs_meta, wants_live_orch);
+        let (metrics, live_turn) = query_conversation_snapshot_for_id(
+            conn,
+            Some(conversation_id),
+            needs_metrics,
+            wants_live_orch,
+        );
         let turns = extract_sqlite_db_turns(conn, None, Some(conversation_id));
-        Some((meta, live_turn, turns))
+        Some((metrics, live_turn, turns))
     }) {
-        Some(((meta, live_turn, Some(turns)), verified_fp)) => (
-            meta,
+        Some(((metrics, live_turn, Some(turns)), verified_fp)) => (
+            metrics,
             live_turn,
             Some(PreScannedParent { turns, verified_fp }),
         ),
-        Some(((meta, live_turn, None), _)) => (meta, live_turn, None),
+        Some(((metrics, live_turn, None), _)) => (metrics, live_turn, None),
         None => (
-            SessionMetadata::default(),
+            ConversationMetrics::default(),
             ActiveOrchestratorTurn::default(),
             None,
         ),
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct ConversationCost {
-    pub(crate) usd: Option<f64>,
+    pub(crate) total_usd: Option<f64>,
     pub(crate) subagent_usd: Option<f64>,
     pub(crate) unpriced_turns: u64,
 }
@@ -167,11 +171,11 @@ struct CostTurn {
     #[prost(double, optional, tag = "8")]
     native_cost_usd: Option<f64>,
     #[prost(fixed64, tag = "9")]
-    id_11: u64,
+    response_id: u64,
     #[prost(fixed64, tag = "10")]
-    id_12: u64,
+    message_id: u64,
     #[prost(fixed64, tag = "11")]
-    id_7: u64,
+    request_id: u64,
 }
 
 #[derive(prost::Message)]
@@ -189,7 +193,7 @@ struct PbPricingFingerprint {
     #[prost(uint32, tag = "3")]
     mtime_nanos: u32,
     #[prost(uint64, tag = "4")]
-    len: u64,
+    size_bytes: u64,
 }
 
 impl From<PricingFileFingerprint> for PbPricingFingerprint {
@@ -198,18 +202,18 @@ impl From<PricingFileFingerprint> for PbPricingFingerprint {
             exists: fp.exists,
             mtime_secs: fp.mtime_secs,
             mtime_nanos: fp.mtime_nanos,
-            len: fp.len,
+            size_bytes: fp.size_bytes,
         }
     }
 }
 
-impl PbPricingFingerprint {
-    fn into_domain(self) -> PricingFileFingerprint {
-        PricingFileFingerprint {
-            exists: self.exists,
-            mtime_secs: self.mtime_secs,
-            mtime_nanos: self.mtime_nanos,
-            len: self.len,
+impl From<PbPricingFingerprint> for PricingFileFingerprint {
+    fn from(pb: PbPricingFingerprint) -> Self {
+        Self {
+            exists: pb.exists,
+            mtime_secs: pb.mtime_secs,
+            mtime_nanos: pb.mtime_nanos,
+            size_bytes: pb.size_bytes,
         }
     }
 }
@@ -217,7 +221,7 @@ impl PbPricingFingerprint {
 #[derive(Clone, Copy, prost::Message)]
 struct PbConversationCost {
     #[prost(double, optional, tag = "1")]
-    usd: Option<f64>,
+    total_usd: Option<f64>,
     #[prost(double, optional, tag = "2")]
     subagent_usd: Option<f64>,
     #[prost(uint64, tag = "3")]
@@ -227,7 +231,7 @@ struct PbConversationCost {
 impl From<ConversationCost> for PbConversationCost {
     fn from(c: ConversationCost) -> Self {
         Self {
-            usd: c.usd,
+            total_usd: c.total_usd,
             subagent_usd: c.subagent_usd,
             unpriced_turns: c.unpriced_turns,
         }
@@ -237,7 +241,7 @@ impl From<ConversationCost> for PbConversationCost {
 impl From<PbConversationCost> for ConversationCost {
     fn from(c: PbConversationCost) -> Self {
         Self {
-            usd: c.usd,
+            total_usd: c.total_usd,
             subagent_usd: c.subagent_usd,
             unpriced_turns: c.unpriced_turns,
         }
@@ -304,7 +308,7 @@ impl PbDbEntryHeader {
         match self.state {
             PB_DB_STATE_ABSENT => DbStatSummary::Absent,
             PB_DB_STATE_VERIFIED => self.fp.map_or(DbStatSummary::Pending, |fp| {
-                DbStatSummary::Verified(fp.into_domain())
+                DbStatSummary::Verified(fp.into())
             }),
             _ => DbStatSummary::Pending,
         }
@@ -378,7 +382,7 @@ impl PbConvCostShardHeader {
     fn topology_snapshot(&self) -> TopologySnapshot {
         TopologySnapshot {
             conv_dir_mtime: self.conv_dir_mtime.map(|t| (t.secs, t.nanos)),
-            summaries_fp: self.summaries_fp.map(PbDbFingerprint::into_domain),
+            summaries_fp: self.summaries_fp.map(DbFileFingerprint::from),
             topology_checked_at: self.topology_checked_at,
             descendant_count: self.descendants.len(),
         }
@@ -394,9 +398,9 @@ impl TurnIdentities for CostTurn {
             (hash != 0).then(|| hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tag)
         };
         [
-            tag_key(11, self.id_11),
-            tag_key(12, self.id_12),
-            tag_key(7, self.id_7),
+            tag_key(11, self.response_id),
+            tag_key(12, self.message_id),
+            tag_key(7, self.request_id),
         ]
     }
 }
@@ -412,9 +416,9 @@ impl CostTurn {
             cache_write_tokens: turn.cache_write_tokens,
             output_tokens: turn.output_tokens,
             native_cost_usd: turn.native_cost_usd,
-            id_11: hash_opt_id(turn.id_11.as_deref()),
-            id_12: hash_opt_id(turn.id_12.as_deref()),
-            id_7: hash_opt_id(turn.id_7.as_deref()),
+            response_id: hash_opt_id(turn.response_id.as_deref()),
+            message_id: hash_opt_id(turn.message_id.as_deref()),
+            request_id: hash_opt_id(turn.request_id.as_deref()),
         }
     }
 
@@ -477,9 +481,9 @@ fn merge_cost_turn(dst: &mut CostTurn, other: CostTurn, strings: &[String]) {
             response_model: &mut dst.resp_idx,
             model_display_name: &mut dst.disp_idx,
             native_cost_usd: &mut dst.native_cost_usd,
-            id_11: &mut dst.id_11,
-            id_12: &mut dst.id_12,
-            id_7: &mut dst.id_7,
+            response_id: &mut dst.response_id,
+            message_id: &mut dst.message_id,
+            request_id: &mut dst.request_id,
         },
         TurnMergeSource {
             input_tokens: other.input_tokens,
@@ -490,9 +494,9 @@ fn merge_cost_turn(dst: &mut CostTurn, other: CostTurn, strings: &[String]) {
             response_model: other.resp_idx,
             model_display_name: other.disp_idx,
             native_cost_usd: other.native_cost_usd,
-            id_11: other.id_11,
-            id_12: other.id_12,
-            id_7: other.id_7,
+            response_id: other.response_id,
+            message_id: other.message_id,
+            request_id: other.request_id,
         },
         strings,
         |id| *id == 0,
@@ -572,7 +576,7 @@ impl DbSlotState {
             PB_DB_STATE_ABSENT => Self::Absent,
             PB_DB_STATE_VERIFIED => match entry.fp {
                 Some(fp) => Self::Verified {
-                    fp: fp.into_domain(),
+                    fp: fp.into(),
                     turns_pb: entry.turns_pb,
                 },
                 None => Self::Pending,
@@ -659,11 +663,9 @@ impl ConvCostShard {
             conversation_id: pb.conversation_id,
             complete: pb.complete,
             conv_dir_mtime: pb.conv_dir_mtime.map(|t| (t.secs, t.nanos)),
-            summaries_fp: pb.summaries_fp.map(PbDbFingerprint::into_domain),
+            summaries_fp: pb.summaries_fp.map(DbFileFingerprint::from),
             topology_checked_at: pb.topology_checked_at,
-            pricing_fp: pb
-                .pricing_fp
-                .map_or_default(PbPricingFingerprint::into_domain),
+            pricing_fp: pb.pricing_fp.map_or_default(PricingFileFingerprint::from),
             cost: pb.cost.map(Into::into),
             strings: pb.strings,
             tuple_rates,
@@ -744,7 +746,7 @@ fn is_valid_cost(cost: Option<ConversationCost>) -> bool {
     match cost {
         None => true,
         Some(c) => {
-            c.usd.is_none_or(|v| v.is_finite() && v >= 0.0)
+            c.total_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
                 && c.subagent_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
         }
     }
@@ -938,7 +940,7 @@ pub(crate) fn lookup_cached_conversation_cost(
 
     let cached_pricing_fp = header
         .pricing_fp
-        .map_or_default(PbPricingFingerprint::into_domain);
+        .map_or_default(PricingFileFingerprint::from);
     let cached_cost = header.cost.map(ConversationCost::from);
 
     let conv_dir = cli_dir.join("conversations");
@@ -1130,7 +1132,7 @@ fn price_deduped_turns(
     let total_unpriced = parent_unpriced + sub_unpriced;
     let total_usd = parent_usd + sub_usd;
     (total_priced > 0 || total_unpriced > 0).then(|| ConversationCost {
-        usd: (total_priced > 0 && total_usd.is_finite()).then(|| round_usd_6(total_usd)),
+        total_usd: (total_priced > 0 && total_usd.is_finite()).then(|| round_usd_6(total_usd)),
         subagent_usd: (sub_priced > 0 && sub_usd.is_finite()).then(|| round_usd_6(sub_usd)),
         unpriced_turns: total_unpriced,
     })
