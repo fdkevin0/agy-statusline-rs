@@ -28,7 +28,7 @@ pub(crate) use pricing::{
 pub use pricing::{run_pricing_command, PricingAction, PricingCatalog, SyncMode};
 pub(crate) use scan::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
-    read_parent_session_snapshot_and_turns, CostCacheLookup,
+    read_parent_session_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
 };
 pub use scan::{
     run_clean_empty_conversations_command, CleanEmptyMode, CleanEmptyOptions, ScanBudget,
@@ -201,7 +201,7 @@ fn collect_stats_with_tz(
 /// Shared runtime options for `agy-statusline stats` (static output and interactive TUI).
 #[derive(Debug, Clone, Copy)]
 pub struct StatsOptions<'a> {
-    /// Optional XDG cache directory for `models_dev_pricing.json`, `stats_scan_cache.json`, and `quota_snapshot.json`.
+    /// Optional XDG cache directory for `models_dev_pricing.json`, `stats_scan_cache.pb`, and `quota_snapshot.json`.
     pub cache_dir: Option<&'a Path>,
     /// Candidate AGY `daemon/` directories for opportunistic loopback Hub RPC quota probing.
     pub daemon_dirs: &'a [PathBuf],

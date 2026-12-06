@@ -1,6 +1,6 @@
 //! Safe discovery and cleanup of empty AGY conversation databases (`steps = 0`, `gen_metadata = 0`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -8,11 +8,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::{discover_sqlite_db_targets, table_columns};
-use crate::agy::db::{
-    is_safe_sqlite_file, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
-    safe_sqlite_metadata, sidecar_path,
-};
+use super::discover_sqlite_db_targets;
+use super::summaries::{load_root_safety_index, RootSafetyIndex};
+use crate::agy::db::{read_db_with_seqlock, safe_sqlite_metadata, sidecar_path};
 use crate::sys::fs::{is_real_dir, modified_timestamp};
 use crate::sys::time::TimeZoneSpec;
 
@@ -91,99 +89,6 @@ pub(crate) struct CleanEmptyReport {
     pub(crate) conversations: Vec<EmptyConversationCandidate>,
 }
 
-#[derive(Default)]
-struct RootSafetyIndex {
-    parent_ids: HashSet<String>,
-    active_ids: HashSet<String>,
-}
-
-fn load_root_safety_index(root: &Path) -> RootSafetyIndex {
-    let mut index = RootSafetyIndex::default();
-    let summaries_path = root.join("conversation_summaries.db");
-    if !is_safe_sqlite_file(&summaries_path) {
-        return index;
-    }
-    let Ok(conn) = open_readonly_db(&summaries_path) else {
-        return index;
-    };
-
-    let cols = table_columns(&conn, "conversation_summaries");
-    if cols.contains("conversation_id") {
-        let parent_expr = if cols.contains("parent_conversation_id") {
-            "parent_conversation_id"
-        } else {
-            "NULL"
-        };
-        let status_expr = if cols.contains("status") {
-            "status"
-        } else {
-            "NULL"
-        };
-        let not_idle_expr = if cols.contains("not_fully_idle") {
-            "not_fully_idle"
-        } else {
-            "NULL"
-        };
-        let sql = format!(
-            "SELECT conversation_id, {parent_expr}, {status_expr}, {not_idle_expr} FROM conversation_summaries"
-        );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    let Ok(cid_raw) = row.get::<_, String>(0) else {
-                        continue;
-                    };
-                    if let Ok(Some(parent_raw)) = row.get::<_, Option<String>>(1) {
-                        let parent = parent_raw.trim().to_ascii_lowercase();
-                        if is_valid_uuid(&parent) {
-                            index.parent_ids.insert(parent);
-                        }
-                    }
-                    let status_active =
-                        row.get::<_, Option<String>>(2)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|s| {
-                                let upper = s.trim().to_ascii_uppercase();
-                                upper.contains("RUNNING") || upper.contains("WAITING")
-                            });
-                    let not_idle = row
-                        .get::<_, Option<i64>>(3)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|flag| flag != 0);
-                    if status_active || not_idle {
-                        let cid = cid_raw.trim().to_ascii_lowercase();
-                        if is_valid_uuid(&cid) {
-                            index.active_ids.insert(cid);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let parent_cols = table_columns(&conn, "conversation_parents");
-    if parent_cols.contains("parent_id") {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT parent_id FROM conversation_parents WHERE parent_id IS NOT NULL",
-        ) {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    if let Ok(parent_raw) = row.get::<_, String>(0) {
-                        let parent = parent_raw.trim().to_ascii_lowercase();
-                        if is_valid_uuid(&parent) {
-                            index.parent_ids.insert(parent);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    index
-}
-
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -225,17 +130,23 @@ fn is_conversation_db_empty(conn: &Connection) -> bool {
     true
 }
 
-/// Checks whether `dir` is a real non-symlink directory containing zero files and zero symlinks
-/// (only empty subdirectories, bounded by depth and entry count).
-fn is_empty_brain_skeleton_dir(dir: &Path) -> bool {
+/// Collects all directories in `dir` in post-order (children before parents) iff `dir` is a
+/// real non-symlink tree containing zero files and zero symlinks (bounded by depth and entry count).
+fn collect_empty_brain_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
     if !is_real_dir(dir) {
-        return false;
+        return None;
     }
     let mut visited = 0usize;
-    is_empty_dir_tree(dir, 0, &mut visited)
+    let mut post_order = Vec::new();
+    collect_empty_dir_tree(dir, 0, &mut visited, &mut post_order).then_some(post_order)
 }
 
-fn is_empty_dir_tree(dir: &Path, depth: usize, visited: &mut usize) -> bool {
+fn collect_empty_dir_tree(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    post_order: &mut Vec<PathBuf>,
+) -> bool {
     if depth > MAX_BRAIN_SCAN_DEPTH {
         return false;
     }
@@ -258,43 +169,27 @@ fn is_empty_dir_tree(dir: &Path, depth: usize, visited: &mut usize) -> bool {
         if ft.is_symlink() || !ft.is_dir() {
             return false;
         }
-        if !is_empty_dir_tree(&path, depth + 1, visited) {
+        if !collect_empty_dir_tree(&path, depth + 1, visited, post_order) {
             return false;
         }
     }
+    post_order.push(dir.to_path_buf());
     true
 }
 
-/// Removes an already-verified empty directory tree bottom-up using only `fs::remove_dir`,
-/// which refuses to delete any non-empty directory or regular file.
-fn remove_empty_dir_tree(dir: &Path, depth: usize, visited: &mut usize) -> bool {
-    if depth > MAX_BRAIN_SCAN_DEPTH || !is_real_dir(dir) {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
+/// Checks whether `dir` is a real non-symlink directory containing zero files and zero symlinks
+/// (only empty subdirectories, bounded by depth and entry count).
+fn is_empty_brain_skeleton_dir(dir: &Path) -> bool {
+    collect_empty_brain_dirs(dir).is_some()
+}
+
+/// Removes a verified empty directory tree bottom-up using only `fs::remove_dir`, which refuses
+/// to delete any non-empty directory or regular file.
+fn remove_empty_brain_skeleton_dir(dir: &Path) -> bool {
+    let Some(dirs) = collect_empty_brain_dirs(dir) else {
         return false;
     };
-    for entry in entries {
-        *visited += 1;
-        if *visited > MAX_BRAIN_SCAN_ENTRIES {
-            return false;
-        }
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            return false;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() || !ft.is_dir() {
-            return false;
-        }
-        if !remove_empty_dir_tree(&path, depth + 1, visited) {
-            return false;
-        }
-    }
-    fs::remove_dir(dir).is_ok()
+    dirs.into_iter().all(|d| fs::remove_dir(d).is_ok())
 }
 
 fn remove_regular_file_if_present(path: &Path) -> u64 {
@@ -433,6 +328,14 @@ fn delete_candidate(
         .join("conversations_precompact")
         .join(format!("{}.db", cand.conversation_id));
     freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&precompact));
+    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&sidecar_path(
+        &precompact,
+        "-wal",
+    )));
+    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&sidecar_path(
+        &precompact,
+        "-shm",
+    )));
 
     if let Some(cdir) = cache_dir {
         let shard = cdir.join(format!("cost_{}.pb", cand.conversation_id));
@@ -440,9 +343,7 @@ fn delete_candidate(
     }
 
     let brain_dir = cand.root.join("brain").join(&cand.conversation_id);
-    let mut visited = 0usize;
-    let removed_brain = is_empty_brain_skeleton_dir(&brain_dir)
-        && remove_empty_dir_tree(&brain_dir, 0, &mut visited);
+    let removed_brain = remove_empty_brain_skeleton_dir(&brain_dir);
 
     Some(DeletedEntry {
         freed_bytes,
@@ -709,8 +610,13 @@ mod tests {
         )
         .unwrap();
 
-        // Stale cost shard for id_empty.
+        // Stale cost shard and precompact backup (+ -wal/-shm sidecars) for id_empty.
         fs::write(cache_dir.join(format!("cost_{id_empty}.pb")), b"shard").unwrap();
+        let precompact_dir = cli_root.join("conversations_precompact");
+        fs::create_dir_all(&precompact_dir).unwrap();
+        fs::write(precompact_dir.join(format!("{id_empty}.db")), b"backup").unwrap();
+        fs::write(precompact_dir.join(format!("{id_empty}.db-wal")), b"wal").unwrap();
+        fs::write(precompact_dir.join(format!("{id_empty}.db-shm")), b"shm").unwrap();
 
         // Mark id_parent as a parent in conversation_summaries.db.
         let sum_conn = Connection::open(cli_root.join("conversation_summaries.db")).unwrap();
@@ -793,6 +699,18 @@ mod tests {
         assert!(!conv_dir.join(format!("{id_empty}.db")).exists());
         assert!(!cli_root.join("brain").join(id_empty).exists());
         assert!(!cache_dir.join(format!("cost_{id_empty}.pb")).exists());
+        assert!(
+            !precompact_dir.join(format!("{id_empty}.db")).exists(),
+            "precompact backup db should be removed"
+        );
+        assert!(
+            !precompact_dir.join(format!("{id_empty}.db-wal")).exists(),
+            "precompact -wal sidecar should be removed"
+        );
+        assert!(
+            !precompact_dir.join(format!("{id_empty}.db-shm")).exists(),
+            "precompact -shm sidecar should be removed"
+        );
         assert!(!conv_dir.join(format!("{id_keep_brain}.db")).exists());
         assert!(cli_root
             .join("brain")

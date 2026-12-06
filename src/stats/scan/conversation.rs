@@ -5,26 +5,26 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::summaries::{load_conversation_summaries, IndexedSummaryRow};
 use super::{
     bfs_descendant_ids, db_file_fingerprint, deduplicate_parent_priority_turns,
     discover_sqlite_db_targets, extract_sqlite_db_data, merge_raw_turn,
-    scan_sqlite_targets_indexed, table_columns, valid_decode_speed, valid_ttft_secs,
-    DbFileFingerprint, RawTurn, ScanDiagnostics, ScannedDbData, TurnPricer, STATS_SCAN_CACHE_FILE,
+    scan_sqlite_targets_indexed, valid_decode_speed, valid_ttft_secs, DbFileFingerprint, RawTurn,
+    ScanDiagnostics, ScannedDbData, TurnPricer, STATS_SCAN_CACHE_FILE,
 };
 use crate::agy::db::{
-    compute_median, is_safe_sqlite_file, is_valid_uuid, open_readonly_db, read_db_with_seqlock,
-    resolve_conversation_db_path, safe_sqlite_metadata,
+    compute_median, is_valid_uuid, read_db_with_seqlock, resolve_conversation_db_path,
+    safe_sqlite_metadata,
 };
 use crate::stats::metric::{cache_hit_pct, StatsMetric};
 use crate::stats::pricing::{round_usd_6, PricingCatalog};
 use crate::stats::{
-    finalize_models, ConversationDiagnostics, ConversationListItem, ConversationStatsReport,
-    ConversationStatus, ConversationTurnStats, ModelAccumulator, PeriodSummary, SqliteStats,
+    finalize_models, mid_session_miss_flags, ConversationDiagnostics, ConversationListItem,
+    ConversationStatsReport, ConversationTurnStats, ModelAccumulator, PeriodSummary, SqliteStats,
     SubagentConversationStats, UsageDelta,
 };
-use crate::sys::fmt::sanitize_inline_text;
 use crate::sys::fs::modified_timestamp;
-use crate::sys::time::{parse_rfc3339_unix_secs, TimeZoneSpec};
+use crate::sys::time::TimeZoneSpec;
 
 /// Lightweight metadata-only fingerprint for live-watching a single conversation and its subagents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,187 +218,6 @@ fn resolve_conversation_target(
     ))
 }
 
-#[derive(Debug, Clone, Default)]
-struct IndexedSummaryRow {
-    title: Option<String>,
-    preview: Option<String>,
-    workspace: Option<String>,
-    workspace_paths: Vec<String>,
-    agent_name: Option<String>,
-    parent_conversation_id: Option<String>,
-    nesting_depth: Option<u32>,
-    step_count: Option<u64>,
-    status: Option<ConversationStatus>,
-    last_modified_secs: Option<i64>,
-}
-
-impl IndexedSummaryRow {
-    fn display_title(&self) -> Option<String> {
-        self.title.clone().or_else(|| self.preview.clone())
-    }
-}
-
-fn parse_summary_timestamp_secs(raw: Option<String>) -> Option<i64> {
-    let raw = raw?;
-    let trimmed = raw.trim();
-    if trimmed.as_bytes().get(10) == Some(&b' ') {
-        let normalized = format!("{}T{}", &trimmed[..10], &trimmed[11..]);
-        parse_rfc3339_unix_secs(&normalized)
-    } else {
-        parse_rfc3339_unix_secs(trimmed)
-    }
-}
-
-fn extract_workspace_info(raw_uris: Option<String>) -> (Option<String>, Vec<String>) {
-    let Some(raw) = raw_uris else {
-        return (None, Vec::new());
-    };
-    let Ok(uris) = serde_json::from_str::<Vec<String>>(&raw) else {
-        return (None, Vec::new());
-    };
-    let mut primary_name: Option<String> = None;
-    let mut paths: Vec<String> = Vec::new();
-    for uri in uris {
-        let trimmed = uri.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let path_part = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        let Some(clean_path) = sanitize_summary_text(Some(path_part.to_string())) else {
-            continue;
-        };
-        if primary_name.is_none() {
-            if let Some(name) = path_part.rsplit('/').find(|seg| !seg.is_empty()) {
-                primary_name = sanitize_summary_text(Some(name.to_string()));
-            }
-        }
-        if !paths.contains(&clean_path) {
-            paths.push(clean_path);
-        }
-    }
-    (primary_name, paths)
-}
-
-fn normalize_conversation_status(
-    raw_status: Option<&str>,
-    not_fully_idle: bool,
-    killed: bool,
-) -> Option<ConversationStatus> {
-    let is_running = not_fully_idle
-        || raw_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("CASCADE_RUN_STATUS_RUNNING"));
-    if is_running {
-        Some(ConversationStatus::Running)
-    } else if killed {
-        Some(ConversationStatus::Killed)
-    } else {
-        None
-    }
-}
-
-fn load_conversation_summaries(
-    root: &Path,
-    only_ids: Option<&HashSet<String>>,
-) -> HashMap<String, IndexedSummaryRow> {
-    let mut out = HashMap::new();
-    let summaries_path = root.join("conversation_summaries.db");
-    if !is_safe_sqlite_file(&summaries_path) {
-        return out;
-    }
-    let Ok(conn) = open_readonly_db(&summaries_path) else {
-        return out;
-    };
-
-    // Probe schema columns so older/minimal conversation_summaries tables remain compatible.
-    let cols = table_columns(&conn, "conversation_summaries");
-    if !cols.contains("conversation_id") {
-        return out;
-    }
-
-    let col_or = |name: &'static str, fallback: &'static str| -> &'static str {
-        if cols.contains(name) {
-            name
-        } else {
-            fallback
-        }
-    };
-    let sql = format!(
-        "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
-        col_or("title", "''"),
-        col_or("preview", "''"),
-        col_or("workspace_uris", "''"),
-        col_or("agent_name", "''"),
-        col_or("parent_conversation_id", "''"),
-        col_or("step_count", "NULL"),
-        col_or("last_modified_time", "''"),
-        col_or("status", "''"),
-        col_or("not_fully_idle", "0"),
-        col_or("killed", "0"),
-        col_or("nesting_depth", "0"),
-    );
-
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return out;
-    };
-    let Ok(mut rows) = stmt.query([]) else {
-        return out;
-    };
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(id) = row.get::<_, String>(0) else {
-            continue;
-        };
-        if !is_valid_uuid(&id) {
-            continue;
-        }
-        let lower_id = id.to_ascii_lowercase();
-        if only_ids.is_some_and(|wanted| !wanted.contains(&lower_id)) {
-            continue;
-        }
-        let step_count = row
-            .get::<_, Option<i64>>(6)
-            .ok()
-            .flatten()
-            .filter(|&v| v > 0)
-            .map(|v| v as u64);
-        let (workspace, workspace_paths) =
-            extract_workspace_info(row.get::<_, Option<String>>(3).ok().flatten());
-        let not_fully_idle = row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0) != 0;
-        let killed = row.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0) != 0;
-        let status = normalize_conversation_status(
-            row.get::<_, Option<String>>(8).ok().flatten().as_deref(),
-            not_fully_idle,
-            killed,
-        );
-        let nesting_depth = row
-            .get::<_, Option<i64>>(11)
-            .ok()
-            .flatten()
-            .filter(|&v| v > 0)
-            .and_then(|v| u32::try_from(v).ok());
-        out.insert(
-            lower_id,
-            IndexedSummaryRow {
-                title: sanitize_summary_text(row.get::<_, Option<String>>(1).ok().flatten()),
-                preview: sanitize_summary_text(row.get::<_, Option<String>>(2).ok().flatten()),
-                workspace,
-                workspace_paths,
-                agent_name: sanitize_summary_text(row.get::<_, Option<String>>(4).ok().flatten()),
-                parent_conversation_id: sanitize_summary_text(
-                    row.get::<_, Option<String>>(5).ok().flatten(),
-                )
-                .filter(|p| is_valid_uuid(p))
-                .map(|p| p.to_ascii_lowercase()),
-                nesting_depth,
-                step_count,
-                status,
-                last_modified_secs: parse_summary_timestamp_secs(
-                    row.get::<_, Option<String>>(7).ok().flatten(),
-                ),
-            },
-        );
-    }
-    out
-}
-
 #[derive(Default)]
 struct RolledUpConversationUsage {
     model: Option<String>,
@@ -533,7 +352,7 @@ fn rollup_conversation_usage(
 }
 
 /// Lists all discoverable historical conversations across `roots`, enriched from
-/// `conversation_summaries.db` and `stats_scan_cache.json` (incrementally scanning
+/// `conversation_summaries.db` and `stats_scan_cache.pb` (incrementally scanning
 /// missing/stale DBs and rolling up main + descendant subagent usage), sorted newest first.
 pub(in crate::stats) fn list_conversations(
     roots: &[(&'static str, PathBuf)],
@@ -561,7 +380,7 @@ pub(in crate::stats) fn list_conversations(
     for (idx, target) in targets.iter().enumerate() {
         let summaries = summaries_by_root
             .entry(target.root.clone())
-            .or_insert_with(|| load_conversation_summaries(&target.root, None));
+            .or_insert_with(|| load_conversation_summaries(&target.root));
         let indexed = summaries.get(&target.conversation_id);
         let title = indexed.and_then(IndexedSummaryRow::display_title);
         let parent_id = indexed.and_then(|s| s.parent_conversation_id.clone());
@@ -660,11 +479,6 @@ pub(in crate::stats) fn list_conversations(
     items
 }
 
-fn sanitize_summary_text(raw: Option<String>) -> Option<String> {
-    let cleaned = sanitize_inline_text(&raw?);
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
 /// Walks descendant conversation IDs in memory (BFS, depth <= 8, cycle-safe) from a
 /// preloaded `conversation_summaries.db` map so callers never open the summary DB twice.
 fn descendant_ids_from_summaries(
@@ -761,20 +575,20 @@ fn load_conversation_turn_slots(
 }
 
 /// Scans a single conversation (and any descendant subagent conversations) and produces
-/// both the [`ConversationStatsReport`] and [`ConversationDiagnostics`].
-pub(crate) fn collect_conversation_stats_with_diagnostics(
+/// a complete [`ConversationStatsReport`] including its [`ConversationDiagnostics`].
+pub(in crate::stats) fn collect_conversation_stats_report(
     roots: &[(&'static str, PathBuf)],
     conversation_query: &str,
     now_unix_secs: u64,
     tz: &TimeZoneSpec,
     pricing: &PricingCatalog,
     sort_metric: StatsMetric,
-) -> io::Result<(ConversationStatsReport, ConversationDiagnostics)> {
+) -> io::Result<ConversationStatsReport> {
     let target = resolve_conversation_target(roots, conversation_query)?;
     let timezone = tz.format_offset_at(i64::try_from(now_unix_secs).unwrap_or(i64::MAX));
 
     // Open `conversation_summaries.db` once to resolve both descendants and display metadata.
-    let summary_meta = load_conversation_summaries(&target.root, None);
+    let summary_meta = load_conversation_summaries(&target.root);
     let desc_ids = descendant_ids_from_summaries(&summary_meta, &target.conversation_id);
     let (tagged_turns, active_subagent_ids, db_files, diagnostics) =
         load_conversation_turn_slots(&target, &desc_ids);
@@ -814,9 +628,6 @@ pub(crate) fn collect_conversation_stats_with_diagnostics(
     let mut first_ts: Option<i64> = None;
     let mut last_ts: Option<i64> = None;
     let mut peak_context_tokens: Option<u64> = None;
-    let mut seen_prompt_convs: HashSet<String> = HashSet::new();
-    let mut mid_session_misses: u64 = 0;
-    let mut mid_session_miss_usd: f64 = 0.0;
     let mut turns_out: Vec<ConversationTurnStats> = Vec::new();
 
     for slot in &deduped {
@@ -854,16 +665,6 @@ pub(crate) fn collect_conversation_stats_with_diagnostics(
         }
         let total_tokens = prompt_tokens.saturating_add(turn.output_tokens);
         let resolved = pricer.price_turn(turn);
-
-        if prompt_tokens > 0 {
-            let had_earlier_prompt = !seen_prompt_convs.insert(slot.conversation_id.clone());
-            if had_earlier_prompt && turn.cache_read_tokens == 0 {
-                mid_session_misses += 1;
-                if let Some(usd) = resolved.cost_usd {
-                    mid_session_miss_usd += usd;
-                }
-            }
-        }
 
         let delta = UsageDelta {
             input_tokens: turn.input_tokens,
@@ -934,6 +735,18 @@ pub(crate) fn collect_conversation_stats_with_diagnostics(
         });
     }
 
+    let miss_flags = mid_session_miss_flags(&turns_out);
+    let mut mid_session_misses: u64 = 0;
+    let mut mid_session_miss_usd: f64 = 0.0;
+    for (turn, is_miss) in turns_out.iter().zip(miss_flags) {
+        if is_miss {
+            mid_session_misses += 1;
+            if let Some(usd) = turn.priced_usd {
+                mid_session_miss_usd += usd;
+            }
+        }
+    }
+
     totals.priced_usd = round_usd_6(totals.priced_usd);
     main.priced_usd = round_usd_6(main.priced_usd);
     subagents_summary.priced_usd = round_usd_6(subagents_summary.priced_usd);
@@ -971,56 +784,32 @@ pub(crate) fn collect_conversation_stats_with_diagnostics(
     });
 
     let root_meta = summary_meta.get(&target.conversation_id);
-    Ok((
-        ConversationStatsReport {
-            conversation_id: target.conversation_id,
-            title: root_meta.and_then(IndexedSummaryRow::display_title),
-            parent_conversation_id: root_meta.and_then(|m| m.parent_conversation_id.clone()),
-            agent_name: root_meta.and_then(|m| m.agent_name.clone()),
-            source: target.source.to_string(),
-            timezone,
-            first_turn_local: first_ts.map(|ts| tz.local_datetime_string(ts)),
-            last_turn_local: last_ts.map(|ts| tz.local_datetime_string(ts)),
-            duration_secs,
-            peak_context_tokens,
-            mid_session_misses,
-            mid_session_miss_usd: round_usd_6(mid_session_miss_usd),
-            totals,
-            main,
-            subagents_summary,
-            main_median_tok_per_sec: compute_median(&main_speeds),
-            main_median_ttft_secs: compute_median(&main_ttfts),
-            subagents_median_tok_per_sec: compute_median(&sub_speeds),
-            subagents_median_ttft_secs: compute_median(&sub_ttfts),
-            models,
-            subagents,
-            turns: turns_out,
-            sqlite,
-            diagnostics,
-        },
+    Ok(ConversationStatsReport {
+        conversation_id: target.conversation_id,
+        title: root_meta.and_then(IndexedSummaryRow::display_title),
+        parent_conversation_id: root_meta.and_then(|m| m.parent_conversation_id.clone()),
+        agent_name: root_meta.and_then(|m| m.agent_name.clone()),
+        source: target.source.to_string(),
+        timezone,
+        first_turn_local: first_ts.map(|ts| tz.local_datetime_string(ts)),
+        last_turn_local: last_ts.map(|ts| tz.local_datetime_string(ts)),
+        duration_secs,
+        peak_context_tokens,
+        mid_session_misses,
+        mid_session_miss_usd: round_usd_6(mid_session_miss_usd),
+        totals,
+        main,
+        subagents_summary,
+        main_median_tok_per_sec: compute_median(&main_speeds),
+        main_median_ttft_secs: compute_median(&main_ttfts),
+        subagents_median_tok_per_sec: compute_median(&sub_speeds),
+        subagents_median_ttft_secs: compute_median(&sub_ttfts),
+        models,
+        subagents,
+        turns: turns_out,
+        sqlite,
         diagnostics,
-    ))
-}
-
-/// Scans a single conversation (and any descendant subagent conversations) and produces
-/// a complete [`ConversationStatsReport`].
-pub(in crate::stats) fn collect_conversation_stats_report(
-    roots: &[(&'static str, PathBuf)],
-    conversation_query: &str,
-    now_unix_secs: u64,
-    tz: &TimeZoneSpec,
-    pricing: &PricingCatalog,
-    sort_metric: StatsMetric,
-) -> io::Result<ConversationStatsReport> {
-    collect_conversation_stats_with_diagnostics(
-        roots,
-        conversation_query,
-        now_unix_secs,
-        tz,
-        pricing,
-        sort_metric,
-    )
-    .map(|(report, _)| report)
+    })
 }
 
 #[cfg(test)]
@@ -1029,6 +818,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::stats::ConversationStatus;
     use crate::sys::time::parse_rfc3339_unix_secs;
 
     #[test]
@@ -1531,7 +1321,7 @@ mod tests {
             DEFAULT_PRICING_TTL_SECS,
             |_| unreachable!(),
         );
-        let (report, diag) = collect_conversation_stats_with_diagnostics(
+        let report = collect_conversation_stats_report(
             &roots,
             fork_id,
             ts as u64,
@@ -1540,6 +1330,7 @@ mod tests {
             StatsMetric::Total,
         )
         .unwrap();
+        let diag = report.diagnostics;
 
         assert_eq!(report.totals.requests, 1);
         assert_eq!(report.totals.input_tokens, 1_000);

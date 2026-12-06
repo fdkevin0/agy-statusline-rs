@@ -60,7 +60,7 @@ fn make_dummy_shard(id: &str, usd: f64) -> ConvCostShard {
         }),
         strings: Vec::new(),
         tuple_rates: Vec::new(),
-        parent: Some(CachedDbState::Absent),
+        parent: DbSlotState::Absent,
         descendants: BTreeMap::new(),
     }
 }
@@ -888,11 +888,18 @@ fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_
     assert_eq!(live_cost.unwrap().usd, Some(0.42));
     assert!(!stats_race.complete);
 
-    // Shard persisted on disk must be incomplete with parent left dirty (None), never Absent/Verified.
+    // Shard persisted on disk must be incomplete with parent left Pending, never Absent/Verified.
     let shard = read_cost_shard(&cache_dir, &cli_dir, parent).unwrap();
-    assert!(!shard.complete);
-    assert_eq!(shard.cost, None);
-    assert_eq!(shard.parent, None);
+    assert!(
+        !shard.complete,
+        "shard with unverified parent must be incomplete"
+    );
+    assert_eq!(shard.cost, None, "incomplete shard must not persist cost");
+    assert_eq!(
+        shard.parent,
+        DbSlotState::Pending,
+        "unverified parent must serialize as Pending"
+    );
 
     // If the DB is deleted next, lookup must miss (never serve phantom turns via Absent match).
     fs::remove_file(cli_dir.join("conversations").join(format!("{parent}.db"))).unwrap();
@@ -1055,6 +1062,270 @@ fn self_heals_corrupt_nested_turns_pb_in_incomplete_shard() {
     assert!(
         read_cost_shard(&cache_dir, &cli_dir, parent)
             .unwrap()
-            .complete
+            .complete,
+        "rebuilt shard should be complete after self-healing"
+    );
+}
+
+#[test]
+fn conversation_parents_table_resolves_descendants_in_cost_and_conversation_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli_dir = dir.path().join(".gemini/antigravity-cli");
+    let parent = "11111111-1111-4111-8111-aaaaaaaaaaaa";
+    let child = "22222222-2222-4222-8222-bbbbbbbbbbbb";
+    let grandchild = "33333333-3333-4333-8333-cccccccccccc";
+    let pricing = PricingCatalog::default();
+
+    seed_cost_db(
+        &cli_dir,
+        parent,
+        1,
+        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(0.20)),
+    );
+    seed_cost_db(
+        &cli_dir,
+        child,
+        1,
+        build_gen_blob(None, 10, "m-c", "", 100, 0, 50, 0, 1, 100, Some(0.30)),
+    );
+    seed_cost_db(
+        &cli_dir,
+        grandchild,
+        1,
+        build_gen_blob(None, 10, "m-g", "", 100, 0, 50, 0, 1, 100, Some(0.50)),
+    );
+
+    // Parent->child is only in `conversation_parents` (no parent_conversation_id in summaries);
+    // child->grandchild is also in `conversation_parents`.
+    let summaries = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+    summaries
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+             CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;",
+        )
+        .unwrap();
+    summaries
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Swarm Coordinator')",
+            [parent],
+        )
+        .unwrap();
+    summaries
+        .execute(
+            "INSERT INTO conversation_parents VALUES (?1, ?2)",
+            [child, parent],
+        )
+        .unwrap();
+    summaries
+        .execute(
+            "INSERT INTO conversation_parents VALUES (?1, ?2)",
+            [grandchild, child],
+        )
+        .unwrap();
+    drop(summaries);
+
+    let est = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
+    assert_eq!(
+        est.usd,
+        Some(1.0),
+        "cost estimate must include descendants linked via conversation_parents"
+    );
+    assert_eq!(
+        est.subagent_usd,
+        Some(0.8),
+        "subagent subtotal must sum child + grandchild from conversation_parents"
+    );
+
+    let report = collect_conversation_stats_report(
+        &[("cli", cli_dir)],
+        parent,
+        1_795_000_000,
+        &TimeZoneSpec::utc(),
+        &pricing,
+        StatsMetric::Total,
+    )
+    .unwrap();
+    assert_eq!(
+        report.totals.priced_usd, 1.0,
+        "conversation report must include descendants linked via conversation_parents"
+    );
+    assert_eq!(
+        report.subagents.len(),
+        2,
+        "conversation report must list both descendants from conversation_parents"
+    );
+}
+
+#[test]
+fn empty_payload_subagents_still_rechecks_topology_for_swarm_children_after_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli_dir = dir.path().join(".gemini/antigravity-cli");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let parent = "11111111-1111-4111-8111-dddddddddddd";
+    let swarm_worker = "22222222-2222-4222-8222-eeeeeeeeeeee";
+    let pricing = PricingCatalog::default();
+    let pricing_fp = PricingFileFingerprint::default();
+    let now = 1_795_000_000u64;
+
+    // Both DB files already exist before the parent-child link lands in conversation_summaries.db,
+    // so conversations/ dir mtime does NOT change when the link is written later.
+    seed_cost_db(
+        &cli_dir,
+        parent,
+        1,
+        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(0.25)),
+    );
+    seed_cost_db(
+        &cli_dir,
+        swarm_worker,
+        1,
+        build_gen_blob(None, 10, "m-w", "", 100, 0, 50, 0, 1, 100, Some(0.75)),
+    );
+    let summaries_path = cli_dir.join("conversation_summaries.db");
+    let sum_conn = Connection::open(&summaries_path).unwrap();
+    sum_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT);
+             CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;",
+        )
+        .unwrap();
+    drop(sum_conn);
+
+    // Tick 1: payload_total_subagents == 0 (swarm workers are omitted from payload.subagents).
+    let (initial, stats1) = estimate_conversation_cost_detailed(
+        &cli_dir,
+        parent,
+        || Cow::Borrowed(&pricing),
+        None,
+        Some((&cache_dir, pricing_fp)),
+        None,
+        now,
+        0,
+        ScanBudget::Unlimited,
+    );
+    assert!(stats1.complete, "initial parent-only scan should complete");
+    assert_eq!(
+        initial.unwrap().usd,
+        Some(0.25),
+        "initial cost should reflect parent only before swarm link lands"
+    );
+
+    // Swarm worker parent link is written to conversation_summaries.db while conversations/ mtime stays unchanged.
+    let conv_dir_mtime = fs::metadata(cli_dir.join("conversations"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let sum_conn = Connection::open(&summaries_path).unwrap();
+    sum_conn
+        .execute(
+            "INSERT INTO conversation_parents VALUES (?1, ?2)",
+            [swarm_worker, parent],
+        )
+        .unwrap();
+    drop(sum_conn);
+    set_file_mtime(&summaries_path, now + 10);
+    fs::File::open(cli_dir.join("conversations"))
+        .unwrap()
+        .set_modified(conv_dir_mtime)
+        .unwrap();
+
+    // Within throttle window (< 5s), lookup still hits cache to avoid hammering summaries DB.
+    let within_throttle = lookup_cached_conversation_cost(
+        &cache_dir,
+        &cli_dir,
+        parent,
+        pricing_fp,
+        now + TOPOLOGY_RECHECK_INTERVAL_SECS - 1,
+        0,
+    );
+    assert_eq!(
+        lookup_hit_cost(&within_throttle),
+        initial,
+        "within throttle interval lookup should still reuse cached cost"
+    );
+
+    // After throttle window (>= 5s) with payload_total_subagents == 0, lookup MUST NOT short-circuit
+    // on `0 >= 0`; it must miss so the swarm worker child is discovered and attributed.
+    let after_throttle = lookup_cached_conversation_cost(
+        &cache_dir,
+        &cli_dir,
+        parent,
+        pricing_fp,
+        now + TOPOLOGY_RECHECK_INTERVAL_SECS,
+        0,
+    );
+    assert!(
+        matches!(after_throttle, CostCacheLookup::Miss(Some(_))),
+        "after throttle interval with 0 payload subagents, mutated summaries DB must trigger topology recheck"
+    );
+
+    let (updated, stats2) = estimate_conversation_cost_detailed(
+        &cli_dir,
+        parent,
+        || Cow::Borrowed(&pricing),
+        None,
+        Some((&cache_dir, pricing_fp)),
+        None,
+        now + TOPOLOGY_RECHECK_INTERVAL_SECS,
+        0,
+        ScanBudget::Unlimited,
+    );
+    assert!(stats2.complete, "rechecked scan should complete");
+    assert!(
+        stats2.summaries_opened,
+        "topology recheck must open conversation_summaries.db"
+    );
+    assert_eq!(
+        stats2.descendants_opened, 1,
+        "newly discovered swarm worker DB should be scanned"
+    );
+    assert_eq!(
+        updated.unwrap().usd,
+        Some(1.0),
+        "updated cost must include swarm worker attributed via conversation_parents"
+    );
+    assert_eq!(
+        updated.unwrap().subagent_usd,
+        Some(0.75),
+        "subagent cost must reflect swarm worker spend"
+    );
+}
+
+#[test]
+fn db_slot_state_unverified_is_available_for_live_render_and_serializes_as_pending() {
+    let slot = DbSlotState::Unverified(vec![CostTurn {
+        input_tokens: 100,
+        output_tokens: 50,
+        native_cost_usd: Some(0.15),
+        ..Default::default()
+    }]);
+    assert!(
+        slot.is_available(),
+        "Unverified slot should be available for live cost calculation"
+    );
+    assert!(
+        !slot.is_persisted_complete(),
+        "Unverified slot must not count as persisted-complete"
+    );
+    assert!(
+        !slot.matches_stat(None),
+        "Unverified slot must never match an Absent DB stat"
+    );
+
+    let pb = slot.to_pb("child-id".to_string());
+    assert_eq!(
+        pb.state, PB_DB_STATE_PENDING,
+        "Unverified slot must serialize to PB_DB_STATE_PENDING"
+    );
+    assert!(
+        pb.turns_pb.is_empty(),
+        "Unverified slot must not serialize turn payloads to disk"
+    );
+    assert_eq!(
+        DbSlotState::from_pb(pb),
+        DbSlotState::Pending,
+        "serialized Unverified slot must decode back as Pending"
     );
 }

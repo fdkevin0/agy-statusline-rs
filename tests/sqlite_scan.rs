@@ -2,7 +2,7 @@
 //! - Zero-lock 100-byte SQLite header readiness check (0-byte, journal, uninitialized, WAL, non-WAL)
 //! - Fork / side-question `origin_cascade_id` exclusion across statusline, cost, single-conv, and global stats
 //! - `RetryAttempt` (`429`/`503`/5xx/timeout) and `step_type` (`17`/`23`) decoding
-//! - Persistent global per-DB scan cache (`stats_scan_cache.json`) hit, dynamic pricing, WAL invalidation, and pruning
+//! - Persistent global per-DB scan cache (`stats_scan_cache.pb`) hit, dynamic pricing, WAL invalidation, and pruning
 
 mod common;
 
@@ -513,32 +513,53 @@ fn retry_attempt_and_step_type_diagnostics_and_global_cache_hit_and_wal_invalida
     )
     .unwrap();
 
-    // Run 1: populates stats_scan_cache.json with raw turns and diagnostics.
+    // Run 1: populates stats_scan_cache.pb with raw turns and diagnostics.
     let out1 = isolated_agy_cmd(home)
         .args(["stats", "--json"])
         .output()
         .unwrap();
     assert!(out1.status.success(), "{out1:?}");
     let rep1: StatsReport = serde_json::from_slice(&out1.stdout).unwrap();
-    assert_eq!(rep1.totals.requests, 1);
-    assert!((rep1.totals.priced_usd - 1.0).abs() < 1e-6);
+    assert_eq!(rep1.totals.requests, 1, "run 1 should count 1 turn");
+    assert!(
+        (rep1.totals.priced_usd - 1.0).abs() < 1e-6,
+        "run 1 should price turn at $1.00"
+    );
+    assert_eq!(
+        rep1.diagnostics.retry_count, 2,
+        "run 1 should capture 2 retries"
+    );
+    assert_eq!(
+        rep1.diagnostics.retries_429, 1,
+        "run 1 should capture 1x 429 retry"
+    );
+    assert_eq!(
+        rep1.diagnostics.retries_503, 1,
+        "run 1 should capture 1x 503 retry"
+    );
+    assert_eq!(
+        rep1.diagnostics.error_steps, 1,
+        "run 1 should capture 1 error step"
+    );
+    assert_eq!(
+        rep1.diagnostics.compaction_steps, 1,
+        "run 1 should capture 1 compaction step"
+    );
+    assert!(
+        (rep1.diagnostics.total_retry_delay_secs - 3.5).abs() < 1e-6,
+        "run 1 should capture 3.5s total retry delay"
+    );
 
-    let cache_path = app_cache.join("stats_scan_cache.json");
-    assert!(cache_path.is_file());
-    let cache_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-    assert_eq!(cache_json["schema_version"], 1);
-    let canonical_db_key = fs::canonicalize(&db_path)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let cached_diag = &cache_json["entries"][&canonical_db_key]["data"]["diagnostics"];
-    assert_eq!(cached_diag["retry_count"], 2);
-    assert_eq!(cached_diag["retries_429"], 1);
-    assert_eq!(cached_diag["retries_503"], 1);
-    assert_eq!(cached_diag["error_steps"], 1);
-    assert_eq!(cached_diag["compaction_steps"], 1);
-    assert!((cached_diag["total_retry_delay_secs"].as_f64().unwrap() - 3.5).abs() < 1e-6);
+    let cache_path = app_cache.join("stats_scan_cache.pb");
+    assert!(
+        cache_path.is_file(),
+        "stats_scan_cache.pb should be created on first global stats scan"
+    );
+    let cache_size_populated = fs::metadata(&cache_path).unwrap().len();
+    assert!(
+        cache_size_populated > 0,
+        "populated stats_scan_cache.pb should be non-empty"
+    );
 
     // Run 2: change pricing to $3.00 / Mtok while DB is unchanged -> cache hits raw turns, dynamic pricing yields $3.00!
     fs::write(
@@ -554,8 +575,15 @@ fn retry_attempt_and_step_type_diagnostics_and_global_cache_hit_and_wal_invalida
         .unwrap();
     assert!(out2.status.success(), "{out2:?}");
     let rep2: StatsReport = serde_json::from_slice(&out2.stdout).unwrap();
-    assert_eq!(rep2.totals.requests, 1);
-    assert!((rep2.totals.priced_usd - 3.0).abs() < 1e-6);
+    assert_eq!(rep2.totals.requests, 1, "run 2 should hit cached 1 turn");
+    assert!(
+        (rep2.totals.priced_usd - 3.0).abs() < 1e-6,
+        "run 2 should reprice cached turn dynamically at $3.00"
+    );
+    assert_eq!(
+        rep2.diagnostics, rep1.diagnostics,
+        "run 2 should preserve cached diagnostics on cache hit"
+    );
 
     // Run 3: WAL mutation on open writer connection invalidates cache and picks up turn 2 ($6.00 total).
     conn.execute(
@@ -579,10 +607,13 @@ fn retry_attempt_and_step_type_diagnostics_and_global_cache_hit_and_wal_invalida
         .unwrap();
     assert!(out3.status.success(), "{out3:?}");
     let rep3: StatsReport = serde_json::from_slice(&out3.stdout).unwrap();
-    assert_eq!(rep3.totals.requests, 2);
-    assert!((rep3.totals.priced_usd - 6.0).abs() < 1e-6);
+    assert_eq!(rep3.totals.requests, 2, "run 3 should see new WAL turn");
+    assert!(
+        (rep3.totals.priced_usd - 6.0).abs() < 1e-6,
+        "run 3 should price both turns at $6.00"
+    );
 
-    // Run 4: deleting DB prunes its entry from stats_scan_cache.json.
+    // Run 4: deleting DB prunes its entry from stats_scan_cache.pb.
     drop(conn);
     fs::remove_file(&db_path).unwrap();
     let out4 = isolated_agy_cmd(home)
@@ -591,8 +622,13 @@ fn retry_attempt_and_step_type_diagnostics_and_global_cache_hit_and_wal_invalida
         .unwrap();
     assert!(out4.status.success(), "{out4:?}");
     let rep4: StatsReport = serde_json::from_slice(&out4.stdout).unwrap();
-    assert_eq!(rep4.totals.requests, 0);
-    let pruned_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-    assert!(pruned_json["entries"][&canonical_db_key].is_null());
+    assert_eq!(
+        rep4.totals.requests, 0,
+        "run 4 should report 0 requests after deleting DB"
+    );
+    let cache_size_pruned = fs::metadata(&cache_path).unwrap().len();
+    assert!(
+        cache_size_pruned < cache_size_populated,
+        "pruned stats_scan_cache.pb ({cache_size_pruned} B) should shrink below populated size ({cache_size_populated} B)"
+    );
 }

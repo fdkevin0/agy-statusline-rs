@@ -6,8 +6,8 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::sys::fs::{
-    atomic_write_cache, canonical_or_self, is_real_dir, is_safe_cache_target, modified_timestamp,
-    read_bounded_file_to_string, read_bounded_regular_file,
+    atomic_write_cache, canonical_or_self, collect_regular_files_with_mtime, evict_oldest_files,
+    is_safe_cache_target, read_bounded_file_to_string, read_bounded_regular_file,
 };
 use crate::sys::process::run_command_stdout_bounded;
 use crate::sys::time::{unix_now_secs, SECS_PER_DAY, SECS_PER_HOUR};
@@ -192,57 +192,27 @@ fn is_diff_cache_filename(name: &str) -> bool {
 /// orphans (left by `SIGKILL`-interrupted `NamedTempFile` writes) on cold/hourly misses
 /// without scanning the directory on hot cache hits or normal 3s TTL refreshes.
 fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_secs: u64) {
-    if !is_real_dir(cache_dir) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
-    };
-    let mut active: Vec<(i64, PathBuf)> = Vec::new();
-    for entry in entries.flatten().take(MAX_DIFF_PRUNE_SCAN) {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str == current_file {
-            continue;
-        }
-        let is_tmp_orphan = name_str.starts_with(".tmp");
-        let is_diff_file = !is_tmp_orphan && is_diff_cache_filename(name_str);
-        if !is_tmp_orphan && !is_diff_file {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() || !ft.is_file() {
-            continue;
-        }
-        let (mtime_secs, _) = modified_timestamp(&meta);
-        if is_tmp_orphan {
-            if mtime_secs >= 0
-                && now_secs.saturating_sub(mtime_secs as u64) >= TMP_ORPHAN_STALE_SECS
-            {
-                let _ = fs::remove_file(&path);
-            }
-        } else if mtime_secs >= 0
-            && now_secs.saturating_sub(mtime_secs as u64) >= DIFF_CACHE_STALE_SECS
-        {
-            let _ = fs::remove_file(&path);
+    let candidates = collect_regular_files_with_mtime(cache_dir, MAX_DIFF_PRUNE_SCAN, |name| {
+        name != current_file && (name.starts_with(".tmp") || is_diff_cache_filename(name))
+    });
+    let mut active = Vec::new();
+    for ((mtime_secs, mtime_nanos), path) in candidates {
+        let is_tmp_orphan = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".tmp"));
+        let stale_threshold = if is_tmp_orphan {
+            TMP_ORPHAN_STALE_SECS
         } else {
-            active.push((mtime_secs, path));
+            DIFF_CACHE_STALE_SECS
+        };
+        if mtime_secs >= 0 && now_secs.saturating_sub(mtime_secs as u64) >= stale_threshold {
+            let _ = fs::remove_file(&path);
+        } else if !is_tmp_orphan {
+            active.push(((mtime_secs, mtime_nanos), path));
         }
     }
-    let max_others = MAX_DIFF_CACHE_FILES.saturating_sub(1);
-    if active.len() > max_others {
-        active.sort_by_key(|(mtime, _)| *mtime);
-        let remove_count = active.len() - max_others;
-        for (_, path) in active.into_iter().take(remove_count) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    evict_oldest_files(active, MAX_DIFF_CACHE_FILES.saturating_sub(1));
 }
 
 /// Reads or refreshes cached diff stats keyed by repo path, `.git/index` mtime, and `ttl_secs`.

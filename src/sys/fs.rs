@@ -173,6 +173,52 @@ pub(crate) fn modified_timestamp(meta: &fs::Metadata) -> (i64, u32) {
     }
 }
 
+/// Collects up to `max_scan` non-symlink regular files in `dir` whose UTF-8 filename matches
+/// `predicate`, returning `(modified_timestamp, path)` pairs.
+pub(crate) fn collect_regular_files_with_mtime(
+    dir: &Path,
+    max_scan: usize,
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Vec<((i64, u32), PathBuf)> {
+    if !is_real_dir(dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for entry in entries.flatten().take(max_scan) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !predicate(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        matched.push((modified_timestamp(&meta), path));
+    }
+    matched
+}
+
+/// Removes the oldest files (ascending by mtime key) so at most `max_keep` remain.
+pub(crate) fn evict_oldest_files<K: Ord>(mut files: Vec<(K, PathBuf)>, max_keep: usize) {
+    if files.len() > max_keep {
+        files.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let remove_count = files.len() - max_keep;
+        for (_, path) in files.into_iter().take(remove_count) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn atomic_write_impl(
     target: &Path,
     bytes: &[u8],

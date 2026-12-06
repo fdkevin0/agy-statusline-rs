@@ -154,7 +154,7 @@ Both screens watch local SQLite `.db` / `-wal` changes (`● Live` — Conversat
 | :--- | :--- |
 | `$XDG_CONFIG_HOME/agy-statusline/config.json` | Layout rows, style/theme settings, and persisted `stats`/`conversations` TUI preferences |
 | `$XDG_CACHE_HOME/agy-statusline/models_dev_pricing.json` | 24h TTL cached `models.dev` rate catalog (`.err` marker records fetch failure backoff) |
-| `$XDG_CACHE_HOME/agy-statusline/stats_scan_cache.json` | Persistent per-DB unpriced SQLite scan cache for global `stats` (invalidated by DB/WAL fingerprints) |
+| `$XDG_CACHE_HOME/agy-statusline/stats_scan_cache.pb` | Persistent per-DB unpriced SQLite scan cache (compact protobuf) for global `stats` (invalidated by DB/WAL fingerprints) |
 | `$XDG_CACHE_HOME/agy-statusline/quota_snapshot.json` | Atomic dirty-gated multi-pool quota, AI credits, Ultra tier, and burn-rate history snapshot |
 | `$XDG_CACHE_HOME/agy-statusline/cost_<uuid>.pb` | Sharded per-conversation incremental DB-turn cost cache (`<= 32` MRU protobuf files) for the statusline `cost` widget |
 | `$XDG_CACHE_HOME/agy-statusline/diff_*.txt` | Short-TTL per-repository `git diff --numstat` cache |
