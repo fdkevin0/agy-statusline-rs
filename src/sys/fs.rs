@@ -89,13 +89,11 @@ pub(crate) fn safe_regular_metadata(path: &Path) -> Result<fs::Metadata, Bounded
     Ok(meta)
 }
 
-/// Reads a non-symlink regular file under a non-symlink parent directory up to `max_bytes`,
-/// enforcing the size cap both via `symlink_metadata` and a bounded `Read::take(max_bytes + 1)`.
-pub(crate) fn read_bounded_regular_file(
+fn read_open_bounded(
     path: &Path,
+    meta: &fs::Metadata,
     max_bytes: u64,
-) -> Result<(Vec<u8>, fs::Metadata), BoundedReadError> {
-    let meta = safe_regular_metadata(path)?;
+) -> Result<Vec<u8>, BoundedReadError> {
     if meta.len() > max_bytes {
         return Err(BoundedReadError::Oversized(meta.len()));
     }
@@ -108,6 +106,17 @@ pub(crate) fn read_bounded_regular_file(
     if (bytes.len() as u64) > max_bytes {
         return Err(BoundedReadError::Oversized(bytes.len() as u64));
     }
+    Ok(bytes)
+}
+
+/// Reads a non-symlink regular file under a non-symlink parent directory up to `max_bytes`,
+/// enforcing the size cap both via `symlink_metadata` and a bounded `Read::take(max_bytes + 1)`.
+pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, fs::Metadata), BoundedReadError> {
+    let meta = safe_regular_metadata(path)?;
+    let bytes = read_open_bounded(path, &meta, max_bytes)?;
     Ok((bytes, meta))
 }
 
@@ -124,30 +133,21 @@ pub(crate) fn read_bounded_file_to_string(path: &Path, max_bytes: u64) -> io::Re
             format!("{} is not a regular file", path.display()),
         ));
     }
-    if meta.len() > max_bytes {
-        return Err(io::Error::new(
+    let bytes = read_open_bounded(path, &meta, max_bytes).map_err(|err| match err {
+        BoundedReadError::Oversized(size) => io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "{} exceeds size limit ({} > {max_bytes} bytes)",
+                "{} exceeds size limit ({size} > {max_bytes} bytes)",
                 path.display(),
-                meta.len()
             ),
-        ));
-    }
-    let file = fs::File::open(path)?;
-    let cap = meta.len().min(max_bytes).min(64 * 1024) as usize;
-    let mut bytes = Vec::with_capacity(cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} exceeds size limit (> {max_bytes} bytes)",
-                path.display()
-            ),
-        ));
-    }
+        ),
+        BoundedReadError::Io(e) => e,
+        BoundedReadError::Missing => io::Error::new(io::ErrorKind::NotFound, "file not found"),
+        BoundedReadError::Symlink | BoundedReadError::NotAFile => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ),
+    })?;
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 

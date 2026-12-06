@@ -8,6 +8,7 @@ mod dashboard_state;
 mod detail;
 mod picker;
 
+use std::cmp::Ordering;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -212,6 +213,16 @@ impl Palette {
             })
             .border_style(border_style)
             .title(Span::styled(title, title_style))
+    }
+}
+
+/// Compares optional floats with `None` always placed last regardless of direction.
+pub(super) fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, dir: SortDir) -> Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => dir.apply(va.total_cmp(&vb)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 
@@ -579,8 +590,13 @@ pub(super) struct TableChrome {
     pub(super) border: bool,
 }
 
-/// Renders a stateful table, clamps stale scroll offsets, attaches a right-border scrollbar
-/// when `item_count > visible_rows`, and returns its mouse [`TableHit`] geometry.
+/// Renders a stateful table (full or virtualized via `slice_offset`), clamps stale scroll
+/// offsets, attaches a right-border scrollbar when `item_count > visible_rows`, and returns its
+/// mouse [`TableHit`] geometry.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared TUI table + scrollbar renderer taking frame, table, areas, state, selection, and chrome"
+)]
 pub(super) fn render_table_with_scrollbar(
     frame: &mut Frame<'_>,
     table: Table<'_>,
@@ -588,13 +604,10 @@ pub(super) fn render_table_with_scrollbar(
     table_state: &mut TableState,
     selected_idx: usize,
     item_count: usize,
+    slice_offset: Option<usize>,
     chrome: TableChrome,
 ) -> TableHit {
     let (table_area, scrollbar_area) = areas;
-    *table_state.offset_mut() = table_state.offset().min(selected_idx);
-    table_state.select(chrome.highlight.then_some(selected_idx));
-    frame.render_stateful_widget(table, table_area, table_state);
-
     let border_top = u16::from(chrome.border);
     let chrome_v =
         usize::from(chrome.border) * 2 + usize::from(chrome.header) + usize::from(chrome.footer);
@@ -602,6 +615,20 @@ pub(super) fn render_table_with_scrollbar(
     let data_y0 = table_area
         .y
         .saturating_add(border_top + u16::from(chrome.header));
+
+    if let Some(offset) = slice_offset {
+        let local_sel = chrome
+            .highlight
+            .then(|| selected_idx.checked_sub(offset))
+            .flatten()
+            .filter(|&rel| rel < visible_rows.max(1));
+        *table_state.offset_mut() = 0;
+        table_state.select(local_sel);
+    } else {
+        *table_state.offset_mut() = table_state.offset().min(selected_idx);
+        table_state.select(chrome.highlight.then_some(selected_idx));
+    }
+    frame.render_stateful_widget(table, table_area, table_state);
 
     if item_count > visible_rows && scrollbar_area.height > border_top + u16::from(chrome.header) {
         let mut sb = ScrollbarState::new(item_count).position(selected_idx);
@@ -880,8 +907,7 @@ struct StatsApp {
     on_prefs_change: Option<PrefsChangeCallback>,
     pricing: Option<PricingCatalog>,
     screen: Screen,
-    origin: Screen,
-    opened_from_picker: bool,
+    history: Vec<Screen>,
     dashboard: Option<DashboardScreen>,
     picker: Option<PickerScreen>,
     detail: Option<DetailScreen>,
@@ -933,8 +959,7 @@ impl StatsApp {
             on_prefs_change: Some(Box::new(on_prefs_change)),
             pricing: None,
             screen: origin,
-            origin,
-            opened_from_picker: false,
+            history: Vec::new(),
             dashboard: None,
             picker: None,
             detail: None,
@@ -1132,19 +1157,30 @@ impl StatsApp {
     }
 
     fn back_screen(&self) -> Option<Screen> {
-        match (self.origin, self.screen) {
-            (Screen::Dashboard | Screen::Conversations, Screen::Detail) => {
-                Some(Screen::Conversations)
+        self.history.last().copied()
+    }
+
+    fn transition_to(&mut self, target: Screen) {
+        let changed = self.screen != target;
+        self.screen = target;
+        match target {
+            Screen::Conversations => {
+                if let (Some(p), Some(d)) = (self.picker.as_mut(), self.detail.as_ref()) {
+                    p.set_active_id(Some(d.conversation_id()));
+                }
+                self.ensure_picker_watcher();
             }
-            (Screen::Dashboard, Screen::Conversations) => Some(Screen::Dashboard),
-            (Screen::Detail, Screen::Detail) if self.opened_from_picker => {
-                Some(Screen::Conversations)
+            Screen::Detail => {
+                self.stop_picker_watcher();
+                if changed || self.detail_watch_fp.is_none() {
+                    self.refresh_detail_watch_fp();
+                }
             }
-            (Screen::Detail, Screen::Conversations) if !self.opened_from_picker => {
-                Some(Screen::Detail)
+            Screen::Dashboard => {
+                self.stop_picker_watcher();
             }
-            _ => None,
         }
+        self.last_watch_check = Instant::now();
     }
 
     fn ensure_pricing(&mut self) -> &PricingCatalog {
@@ -1195,9 +1231,14 @@ impl StatsApp {
                 self.prefs.conv_sort,
             ));
         }
-        self.ensure_picker_watcher();
-        self.last_watch_check = Instant::now();
-        self.screen = Screen::Conversations;
+        if self.screen != Screen::Conversations {
+            if self.history.last() == Some(&Screen::Conversations) {
+                self.history.pop();
+            } else {
+                self.history.push(self.screen);
+            }
+        }
+        self.transition_to(Screen::Conversations);
     }
 
     fn open_conversation(&mut self, conv_id: &str) {
@@ -1214,12 +1255,12 @@ impl StatsApp {
                 }
                 let mut detail = DetailScreen::new(report, self.prefs.turn_sort);
                 detail.set_status_msg(msg);
+                if self.screen != Screen::Detail {
+                    self.history.push(self.screen);
+                }
                 self.detail = Some(detail);
-                self.stop_picker_watcher();
-                self.refresh_detail_watch_fp();
-                self.last_watch_check = Instant::now();
-                self.opened_from_picker = true;
-                self.screen = Screen::Detail;
+                self.detail_watch_fp = None;
+                self.transition_to(Screen::Detail);
             }
             Err(err) => {
                 if let Some(p) = self.picker.as_mut() {
@@ -1230,22 +1271,10 @@ impl StatsApp {
     }
 
     fn pop_or_quit(&mut self) -> bool {
-        let Some(prev) = self.back_screen() else {
+        let Some(prev) = self.history.pop() else {
             return true;
         };
-        if prev == Screen::Conversations {
-            if let (Some(p), Some(d)) = (self.picker.as_mut(), self.detail.as_ref()) {
-                p.set_active_id(Some(d.conversation_id()));
-            }
-            self.ensure_picker_watcher();
-        } else {
-            self.stop_picker_watcher();
-            if prev == Screen::Detail {
-                self.refresh_detail_watch_fp();
-            }
-        }
-        self.last_watch_check = Instant::now();
-        self.screen = prev;
+        self.transition_to(prev);
         false
     }
 
@@ -1388,9 +1417,7 @@ impl StatsApp {
 
     fn run(mut self, pal: &Palette) -> io::Result<StatsTuiPrefs> {
         let (guard, mut terminal) = enter_tui()?;
-        if self.screen == Screen::Conversations {
-            self.ensure_picker_watcher();
-        }
+        self.transition_to(self.screen);
         let mut dirty = true;
         let mut was_scanning = false;
 
@@ -1647,10 +1674,15 @@ mod tests {
             timezone: "UTC".to_string(),
             prefs: StatsTuiPrefs::default(),
             on_prefs_change: None,
-            pricing: None,
+            pricing: Some(PricingCatalog::load_effective_with(
+                None,
+                SyncMode::Offline,
+                1_795_500_100,
+                DEFAULT_PRICING_TTL_SECS,
+                |_| unreachable!(),
+            )),
             screen: origin,
-            origin,
-            opened_from_picker: false,
+            history: Vec::new(),
             dashboard: None,
             picker: None,
             detail: None,
@@ -1661,44 +1693,104 @@ mod tests {
     }
 
     #[test]
-    fn navigation_hierarchy_handles_all_three_entries_without_ping_pong() {
-        // Entry 1: Dashboard -> Conversations -> Detail -> Conversations -> Dashboard.
+    fn navigation_stack_handles_all_three_entries_and_detail_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cli");
+        let conv_dir = root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let id_a = "11111111-1111-4111-8111-111111111111";
+        let conn = Connection::open(conv_dir.join(format!("{id_a}.db"))).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Entry 1: Dashboard -> Conversations -> Detail -> back -> back -> quit.
         let mut app = test_app(Screen::Dashboard);
-        assert_eq!(app.back_screen(), None);
-        app.screen = Screen::Conversations;
-        assert_eq!(app.back_screen(), Some(Screen::Dashboard));
-        app.screen = Screen::Detail;
-        app.opened_from_picker = true;
-        assert_eq!(app.back_screen(), Some(Screen::Conversations));
-        assert!(!app.pop_or_quit());
-        assert_eq!(app.screen, Screen::Conversations);
-        assert!(!app.pop_or_quit());
-        assert_eq!(app.screen, Screen::Dashboard);
+        app.roots = vec![("cli", root.clone())];
+        assert_eq!(app.back_screen(), None, "Dashboard origin has no back");
+        app.open_conversations();
+        assert_eq!(app.screen, Screen::Conversations, "opened picker");
+        assert_eq!(
+            app.back_screen(),
+            Some(Screen::Dashboard),
+            "picker returns to Dashboard"
+        );
+        app.open_conversation(id_a);
+        assert_eq!(app.screen, Screen::Detail, "opened conversation detail");
+        assert_eq!(
+            app.back_screen(),
+            Some(Screen::Conversations),
+            "detail returns to Conversations"
+        );
+        assert!(!app.pop_or_quit(), "first back pops to Conversations");
+        assert_eq!(app.screen, Screen::Conversations, "back on Conversations");
+        assert!(!app.pop_or_quit(), "second back pops to Dashboard");
+        assert_eq!(app.screen, Screen::Dashboard, "back on Dashboard");
+        assert!(app.pop_or_quit(), "back at root quits");
 
-        // Entry 2: Conversations -> Detail -> Conversations -> quit.
+        // Entry 2: Conversations -> Detail -> back -> quit.
         let mut conv = test_app(Screen::Conversations);
-        assert_eq!(conv.back_screen(), None);
-        conv.screen = Screen::Detail;
-        conv.opened_from_picker = true;
-        assert_eq!(conv.back_screen(), Some(Screen::Conversations));
-        assert!(!conv.pop_or_quit());
-        assert_eq!(conv.screen, Screen::Conversations);
-        assert!(conv.pop_or_quit());
+        conv.roots = vec![("cli", root.clone())];
+        assert_eq!(conv.back_screen(), None, "Conversations origin has no back");
+        conv.open_conversation(id_a);
+        assert_eq!(conv.screen, Screen::Detail, "opened detail from picker");
+        assert_eq!(
+            conv.back_screen(),
+            Some(Screen::Conversations),
+            "detail returns to picker"
+        );
+        assert!(!conv.pop_or_quit(), "first back pops to Conversations");
+        assert_eq!(conv.screen, Screen::Conversations, "back on Conversations");
+        assert!(conv.pop_or_quit(), "second back quits");
 
-        // Entry 3: Detail -> Conversations (back returns to Detail) -> select new Detail -> back to Conversations -> quit.
+        // Entry 3 (H4 regression): Detail -> Conversations -> open -> back -> back -> Detail -> quit.
         let mut det = test_app(Screen::Detail);
-        assert_eq!(det.back_screen(), None);
-        det.screen = Screen::Conversations;
-        assert_eq!(det.back_screen(), Some(Screen::Detail));
-        assert!(!det.pop_or_quit());
-        assert_eq!(det.screen, Screen::Detail);
-        det.screen = Screen::Conversations;
-        det.screen = Screen::Detail;
-        det.opened_from_picker = true;
-        assert_eq!(det.back_screen(), Some(Screen::Conversations));
-        assert!(!det.pop_or_quit());
-        assert_eq!(det.screen, Screen::Conversations);
-        assert!(det.pop_or_quit());
+        det.roots = vec![("cli", root)];
+        assert_eq!(det.back_screen(), None, "Detail origin has no back");
+        det.open_conversations();
+        assert_eq!(
+            det.screen,
+            Screen::Conversations,
+            "opened picker from Detail"
+        );
+        assert_eq!(
+            det.back_screen(),
+            Some(Screen::Detail),
+            "picker remembers Detail origin"
+        );
+        det.open_conversation(id_a);
+        assert_eq!(det.screen, Screen::Detail, "opened selected conversation");
+        assert_eq!(
+            det.back_screen(),
+            Some(Screen::Conversations),
+            "selected Detail returns to Conversations"
+        );
+        assert!(!det.pop_or_quit(), "first back pops to Conversations");
+        assert_eq!(det.screen, Screen::Conversations, "back on Conversations");
+        assert_eq!(
+            det.back_screen(),
+            Some(Screen::Detail),
+            "Conversations still returns to original Detail instead of quitting"
+        );
+        assert!(!det.pop_or_quit(), "second back pops to Detail");
+        assert_eq!(det.screen, Screen::Detail, "returned to Detail");
+        assert!(det.pop_or_quit(), "third back quits from origin");
+
+        // Pressing `c` on Detail after opening from Conversations collapses back without ping-pong.
+        det.open_conversations();
+        det.open_conversation(id_a);
+        det.open_conversations();
+        assert_eq!(
+            det.screen,
+            Screen::Conversations,
+            "collapsed back to picker"
+        );
+        assert!(!det.pop_or_quit(), "back returns to Detail origin");
+        assert_eq!(det.screen, Screen::Detail, "back at Detail origin");
+        assert!(det.pop_or_quit(), "origin quits cleanly without ping-pong");
     }
 
     #[test]

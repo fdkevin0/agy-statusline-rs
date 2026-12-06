@@ -44,7 +44,7 @@ impl SettingField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActivePane {
-    Canvas,
+    Canvas { grabbed: bool },
     Catalog,
     Settings,
 }
@@ -52,18 +52,26 @@ pub(super) enum ActivePane {
 impl ActivePane {
     pub(super) const fn next(self) -> Self {
         match self {
-            Self::Canvas => Self::Catalog,
+            Self::Canvas { .. } => Self::Catalog,
             Self::Catalog => Self::Settings,
-            Self::Settings => Self::Canvas,
+            Self::Settings => Self::Canvas { grabbed: false },
         }
     }
 
     pub(super) const fn prev(self) -> Self {
         match self {
-            Self::Canvas => Self::Settings,
-            Self::Catalog => Self::Canvas,
+            Self::Canvas { .. } => Self::Settings,
+            Self::Catalog => Self::Canvas { grabbed: false },
             Self::Settings => Self::Catalog,
         }
+    }
+
+    pub(super) const fn is_canvas(self) -> bool {
+        matches!(self, Self::Canvas { .. })
+    }
+
+    pub(super) const fn is_grabbed(self) -> bool {
+        matches!(self, Self::Canvas { grabbed: true })
     }
 }
 
@@ -115,7 +123,6 @@ pub(super) struct TuiEditorState {
     /// Active Canvas row (`0..MAX_ROWS`); also the target row when toggling in Catalog.
     pub(super) canvas_row: usize,
     pub(super) canvas_col: usize,
-    pub(super) grabbed: bool,
     pub(super) catalog_idx: usize,
     pub(super) settings_idx: usize,
     pub(super) preset: Preset,
@@ -128,14 +135,23 @@ impl TuiEditorState {
         let preset = config.matching_preset().unwrap_or(Preset::Full);
         Self {
             config,
-            active_pane: ActivePane::Canvas,
+            active_pane: ActivePane::Canvas { grabbed: false },
             canvas_row: 0,
             canvas_col: 0,
-            grabbed: false,
             catalog_idx: 0,
             settings_idx: 0,
             preset,
             preview_width: PreviewWidth::Auto,
+        }
+    }
+
+    pub(super) const fn is_grabbed(&self) -> bool {
+        self.active_pane.is_grabbed()
+    }
+
+    pub(super) fn drop_grabbed(&mut self) {
+        if let ActivePane::Canvas { grabbed } = &mut self.active_pane {
+            *grabbed = false;
         }
     }
 
@@ -144,7 +160,7 @@ impl TuiEditorState {
         self.preset = preset;
         self.canvas_row = 0;
         self.canvas_col = 0;
-        self.grabbed = false;
+        self.drop_grabbed();
     }
 
     fn clamp_canvas_col(&mut self) {
@@ -184,10 +200,9 @@ impl TuiEditorState {
         }
     }
 
-    /// Switches focus to `pane` and clears Move Mode so `grabbed` is never stranded off-Canvas.
+    /// Switches focus to `pane`.
     pub(super) fn focus_pane(&mut self, pane: ActivePane) {
         self.active_pane = pane;
-        self.grabbed = false;
     }
 
     /// Adjusts `setting_idx` by `dir` (`-1` or `+1`).
@@ -205,12 +220,12 @@ impl TuiEditorState {
         if row >= MAX_ROWS {
             return;
         }
-        let was_canvas = self.active_pane == ActivePane::Canvas;
-        self.active_pane = ActivePane::Canvas;
+        let was_canvas = self.active_pane.is_canvas();
+        let was_grabbed = self.is_grabbed();
+        self.active_pane = ActivePane::Canvas { grabbed: false };
         let same_pill = was_canvas && self.canvas_row == row && col == Some(self.canvas_col);
-        if self.grabbed {
+        if was_grabbed {
             if same_pill || (self.canvas_row == row && col.is_none()) {
-                self.grabbed = false;
                 return;
             }
             if self.canvas_col < self.config.rows[self.canvas_row].len() {
@@ -221,13 +236,12 @@ impl TuiEditorState {
                 self.canvas_row = row;
                 self.canvas_col = insert_idx;
             }
-            self.grabbed = false;
             return;
         }
         self.canvas_row = row;
         if let Some(c) = col.filter(|&c| c < self.config.rows[row].len()) {
             self.canvas_col = c;
-            self.grabbed = same_pill;
+            self.active_pane = ActivePane::Canvas { grabbed: same_pill };
         } else {
             self.clamp_canvas_col();
         }
@@ -235,8 +249,7 @@ impl TuiEditorState {
 
     /// Moves the Canvas row selection by `delta` (`-1` or `+1`) without moving a grabbed pill.
     pub(super) fn scroll_canvas(&mut self, delta: isize) {
-        self.active_pane = ActivePane::Canvas;
-        self.grabbed = false;
+        self.active_pane = ActivePane::Canvas { grabbed: false };
         let next = (self.canvas_row as isize + delta).clamp(0, (MAX_ROWS - 1) as isize);
         self.canvas_row = next as usize;
         self.clamp_canvas_col();
@@ -245,10 +258,9 @@ impl TuiEditorState {
     /// Removes the pill at `(row, col)` if present.
     pub(super) fn remove_canvas_pill(&mut self, row: usize, col: usize) {
         if row < MAX_ROWS && col < self.config.rows[row].len() {
-            self.active_pane = ActivePane::Canvas;
+            self.active_pane = ActivePane::Canvas { grabbed: false };
             self.canvas_row = row;
             self.config.rows[row].remove(col);
-            self.grabbed = false;
             self.clamp_canvas_col();
         }
     }
@@ -279,25 +291,9 @@ impl TuiEditorState {
 
     fn toggle_catalog_widget(&mut self) {
         let widget = WidgetId::ALL[self.catalog_idx];
-        if widget == WidgetId::Spacer {
-            if let Some(c) = self.config.rows[self.canvas_row]
-                .iter()
-                .rposition(|&w| w == WidgetId::Spacer)
-            {
-                self.config.rows[self.canvas_row].remove(c);
-                self.clamp_canvas_col();
-            } else {
-                self.config.rows[self.canvas_row].push(WidgetId::Spacer);
-                self.canvas_col = self.config.rows[self.canvas_row].len() - 1;
-            }
-            return;
-        }
-        if let Some((r, c)) = self.config.locate_widget(widget) {
-            self.config.rows[r].remove(c);
-            self.clamp_canvas_col();
-        } else {
-            self.config.rows[self.canvas_row].push(widget);
-            self.canvas_col = self.config.rows[self.canvas_row].len() - 1;
+        match self.config.toggle_widget_in_row(widget, self.canvas_row) {
+            Some(col) => self.canvas_col = col,
+            None => self.clamp_canvas_col(),
         }
     }
 
@@ -329,16 +325,14 @@ impl TuiEditorState {
         }
     }
 
-    fn handle_canvas_key(&mut self, code: KeyCode) {
-        if self.grabbed {
+    fn handle_canvas_key(&mut self, code: KeyCode, grabbed: bool) {
+        if grabbed {
             match code {
                 KeyCode::Left | KeyCode::Char('h') => self.swap_canvas_left(),
                 KeyCode::Right | KeyCode::Char('l') => self.swap_canvas_right(),
                 KeyCode::Up | KeyCode::Char('k') => self.move_grabbed_row(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.move_grabbed_row(1),
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ' | 'm') => {
-                    self.grabbed = false;
-                }
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ' | 'm') => self.drop_grabbed(),
                 _ => {}
             }
             return;
@@ -367,7 +361,7 @@ impl TuiEditorState {
                 if self.config.rows[self.canvas_row].is_empty() {
                     self.active_pane = ActivePane::Catalog;
                 } else {
-                    self.grabbed = true;
+                    self.active_pane = ActivePane::Canvas { grabbed: true };
                 }
             }
             KeyCode::Char(' ' | 'x') | KeyCode::Backspace | KeyCode::Delete => {
@@ -393,16 +387,10 @@ impl TuiEditorState {
                 self.catalog_idx += 1;
             }
             KeyCode::Char(' ') | KeyCode::Enter => self.toggle_catalog_widget(),
-            KeyCode::Char('+')
-                if WidgetId::ALL[self.catalog_idx] == WidgetId::Spacer
-                    && self.config.rows[self.canvas_row]
-                        .iter()
-                        .filter(|&&w| w == WidgetId::Spacer)
-                        .count()
-                        < 2 =>
-            {
-                self.config.rows[self.canvas_row].push(WidgetId::Spacer);
-                self.canvas_col = self.config.rows[self.canvas_row].len() - 1;
+            KeyCode::Char('+') if WidgetId::ALL[self.catalog_idx] == WidgetId::Spacer => {
+                if let Some(col) = self.config.add_extra_spacer(self.canvas_row) {
+                    self.canvas_col = col;
+                }
             }
             _ => {}
         }
@@ -433,19 +421,17 @@ impl TuiEditorState {
         }
         match code {
             KeyCode::Tab => {
-                self.grabbed = false;
                 self.active_pane = self.active_pane.next();
                 return ExitOutcome::Continue;
             }
             KeyCode::BackTab => {
-                self.grabbed = false;
                 self.active_pane = self.active_pane.prev();
                 return ExitOutcome::Continue;
             }
             _ => {}
         }
 
-        if !self.grabbed {
+        if !self.is_grabbed() {
             match code {
                 KeyCode::Char('s') if mods.contains(KeyModifiers::CONTROL) => {
                     return ExitOutcome::SaveOnly
@@ -468,7 +454,7 @@ impl TuiEditorState {
         }
 
         match self.active_pane {
-            ActivePane::Canvas => self.handle_canvas_key(code),
+            ActivePane::Canvas { grabbed } => self.handle_canvas_key(code, grabbed),
             ActivePane::Catalog => self.handle_catalog_key(code),
             ActivePane::Settings => self.handle_settings_key(code),
         }
@@ -488,15 +474,19 @@ mod tests {
             ed.handle_key(KeyCode::Enter, KeyModifiers::NONE),
             ExitOutcome::Continue
         );
-        assert!(ed.grabbed);
+        assert!(ed.is_grabbed(), "Enter grabs selected pill");
         ed.handle_key(KeyCode::Right, KeyModifiers::NONE);
-        assert_eq!(ed.config.rows[0][1], WidgetId::State);
+        assert_eq!(ed.config.rows[0][1], WidgetId::State, "swapped right");
 
         ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        assert_eq!(ed.canvas_row, 1);
-        assert_eq!(ed.config.rows[1].last().copied(), Some(WidgetId::State));
+        assert_eq!(ed.canvas_row, 1, "moved down to row 1");
+        assert_eq!(
+            ed.config.rows[1].last().copied(),
+            Some(WidgetId::State),
+            "appended to row 1"
+        );
         ed.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!ed.grabbed);
+        assert!(!ed.is_grabbed(), "Enter drops grabbed pill");
     }
 
     #[test]
@@ -552,10 +542,11 @@ mod tests {
             ExitOutcome::SaveAndApply
         );
         // Ctrl+C always exits even while a pill is grabbed in Move Mode.
-        ed.grabbed = true;
+        ed.active_pane = ActivePane::Canvas { grabbed: true };
         assert_eq!(
             ed.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            ExitOutcome::Quit
+            ExitOutcome::Quit,
+            "Ctrl+C exits from Move Mode"
         );
     }
 
@@ -563,11 +554,11 @@ mod tests {
     fn mouse_helpers_select_toggle_and_scroll() {
         let mut ed = TuiEditorState::new(LayoutConfig::preset_minimal());
         ed.click_canvas(0, Some(1));
-        assert!(!ed.grabbed);
+        assert!(!ed.is_grabbed(), "first click selects without grabbing");
         ed.click_canvas(0, Some(1));
-        assert!(ed.grabbed);
+        assert!(ed.is_grabbed(), "second click grabs selected pill");
         ed.remove_canvas_pill(0, 1);
-        assert!(!ed.grabbed);
+        assert!(!ed.is_grabbed(), "removing pill clears grab state");
 
         ed.click_catalog(2);
         assert_eq!(ed.active_pane, ActivePane::Catalog);

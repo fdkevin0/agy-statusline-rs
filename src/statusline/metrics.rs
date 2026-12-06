@@ -1177,7 +1177,7 @@ mod tests {
     #[test]
     fn orchestrator_custom_role_matches_carbon_and_3p_quota_pools() {
         use crate::agy::db::OrchestratorPhase;
-        use crate::statusline::ResolvedModel;
+        use crate::statusline::{ModelEffort, ResolvedModel};
 
         let now = 1_000_000;
         let quota = BTreeMap::from([
@@ -1218,7 +1218,7 @@ mod tests {
         let carbon_planner = ResolvedModel {
             phase: Some(OrchestratorPhase::Planner),
             display_name: Some("Gemini 4 Carbon".to_string()),
-            effort: Some("high".to_string()),
+            effort: Some(ModelEffort::Separate("high".to_string())),
             quota_id: None,
         };
         let carbon_view =
@@ -1231,7 +1231,7 @@ mod tests {
         let claude_executor = ResolvedModel {
             phase: Some(OrchestratorPhase::Executor),
             display_name: Some("Claude Opus 5.5".to_string()),
-            effort: Some("high".to_string()),
+            effort: Some(ModelEffort::Separate("high".to_string())),
             quota_id: Some("claude-opus-5-5".to_string()),
         };
         let claude_view =

@@ -24,14 +24,13 @@ pub(crate) use global_cache::STATS_SCAN_CACHE_FILE;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::hash::{BuildHasher, Hash};
 use std::path::{Path, PathBuf};
 
 use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
 use super::SqliteStats;
 use crate::agy::db::{
-    compute_median, db_file_fingerprint, is_valid_uuid, read_db_with_seqlock, safe_sqlite_metadata,
+    compute_median, db_file_fingerprint, list_safe_session_dbs_in_dir, read_db_with_seqlock,
     DbFileFingerprint,
 };
 use crate::agy::protobuf::{
@@ -650,37 +649,22 @@ fn discover_sqlite_db_targets(roots: &[(&'static str, PathBuf)]) -> Vec<DbTarget
         if !is_real_dir(&conv_dir) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&conv_dir) else {
+        let Ok(dbs) = list_safe_session_dbs_in_dir(&conv_dir) else {
             continue;
         };
-        let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
-        sorted.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in sorted {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            let Some(stem) = name_str.strip_suffix(".db") else {
-                continue;
-            };
-            if !is_valid_uuid(stem) {
+        for db in dbs {
+            let real = canonical_or_self(&db.path);
+            if !seen_dbs.insert(real) || !seen_ids.insert(db.conversation_id.clone()) {
                 continue;
             }
-            let path = entry.path();
-            let Some(meta) = safe_sqlite_metadata(&path) else {
-                continue;
-            };
-            let real = canonical_or_self(&path);
-            let conversation_id = stem.to_ascii_lowercase();
-            if !seen_dbs.insert(real) || !seen_ids.insert(conversation_id.clone()) {
-                continue;
-            }
-            let db_mtime_secs = Some(modified_timestamp(&meta).0).filter(|&secs| secs > 0);
+            let db_mtime_secs = Some(modified_timestamp(&db.metadata).0).filter(|&secs| secs > 0);
             targets.push(DbTarget {
                 source,
                 root: root.clone(),
-                conversation_id,
-                path,
+                conversation_id: db.conversation_id,
+                path: db.path,
                 db_mtime_secs,
-                db_size_bytes: meta.len(),
+                db_size_bytes: db.metadata.len(),
             });
         }
     }

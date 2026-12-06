@@ -359,7 +359,6 @@ pub enum ConversationSortField {
     CacheHit,
     Cost,
     Duration,
-    Steps,
     Subagents,
     Source,
 }
@@ -373,7 +372,6 @@ impl ConversationSortField {
             | Self::CacheHit
             | Self::Cost
             | Self::Duration
-            | Self::Steps
             | Self::Subagents => SortDir::Desc,
             Self::Id | Self::Title | Self::Model | Self::Workspace | Self::Source => SortDir::Asc,
         }
@@ -391,7 +389,6 @@ impl ConversationSortField {
             Self::CacheHit => "Hit%",
             Self::Cost => "Cost",
             Self::Duration => "Dur",
-            Self::Steps => "Steps",
             Self::Subagents => "Sub",
             Self::Source => "Src",
         }
@@ -411,7 +408,6 @@ impl fmt::Display for ConversationSortField {
             Self::CacheHit => f.write_str("cache_hit"),
             Self::Cost => f.write_str("cost"),
             Self::Duration => f.write_str("duration"),
-            Self::Steps => f.write_str("steps"),
             Self::Subagents => f.write_str("subagents"),
             Self::Source => f.write_str("source"),
         }
@@ -433,7 +429,6 @@ impl FromStr for ConversationSortField {
             "cache_hit" | "hit" | "cache" => Ok(Self::CacheHit),
             "cost" | "usd" => Ok(Self::Cost),
             "duration" | "dur" => Ok(Self::Duration),
-            "steps" => Ok(Self::Steps),
             "subagents" | "sub" => Ok(Self::Subagents),
             "source" | "src" => Ok(Self::Source),
             _ => Err(format!("unknown conversation sort field '{raw}'")),

@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::sys::fmt::sanitize_inline_text;
+use crate::sys::fmt::{sanitize_inline_text, tokenize_alnum_lower};
 use crate::sys::fs::{
     atomic_write_cache, is_safe_cache_target, modified_timestamp, read_bounded_regular_file,
     safe_regular_metadata, BoundedReadError,
@@ -560,21 +560,7 @@ fn parse_canonical_gemini_codename_entry(entry: &IndexedEntry) -> Option<((u32, 
 }
 
 pub(super) fn normalize_model_key(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    tokenize_alnum_lower(raw).join(" ")
 }
 
 fn rates_valid(vals: [f64; 4]) -> bool {

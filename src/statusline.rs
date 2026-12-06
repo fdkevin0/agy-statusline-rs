@@ -1,7 +1,5 @@
 //! Null-safe AGY statusline JSON schema and pipeline orchestration.
 
-pub mod format;
-pub use crate::sys::git;
 pub(crate) mod metrics;
 pub mod render;
 pub(crate) mod theme;
@@ -19,14 +17,14 @@ use crate::agy::db::{
 };
 use crate::agy::model::{
     display_includes_effort, is_orchestrator_model_id, is_orchestrator_placeholder_label,
-    split_sanitized_model_and_effort,
+    split_parenthetical_effort_suffix, split_sanitized_model_and_effort,
 };
 use crate::agy::quota::view::resolve_credit_views;
 use crate::agy::quota::{
     is_primary_ai_credits_key, load_quota_snapshot, save_quota_snapshot, BucketHistory,
     QuotaSnapshot, QuotaSource,
 };
-use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings};
+use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings, RoleSpec};
 use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
     estimate_conversation_cost_usd_with_pre_scanned_parent, is_pricing_fingerprint_fresh,
@@ -34,9 +32,9 @@ use crate::stats::{
     read_parent_session_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
     PricingCatalog, ScanBudget, SyncMode,
 };
-use crate::statusline::git::{GitInfo, GitProbe};
 use crate::statusline::render::{write_statusline_with, RenderExtras};
 use crate::sys::fmt::{sanitize_inline_text, trimmed_non_empty};
+use crate::sys::git::{GitInfo, GitProbe};
 
 /// Maximum age (6 hours) for falling back to cached `quota_snapshot.json` on empty statusline ticks.
 pub(crate) const MAX_QUOTA_FALLBACK_AGE_SECS: u64 = 6 * 3_600;
@@ -531,12 +529,28 @@ fn layout_needs_quota_or_plan(cfg: &LayoutConfig) -> bool {
     })
 }
 
+/// Structured thinking/reasoning effort attached to a [`ResolvedModel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelEffort {
+    /// Separate effort suffix rendered with the widget joiner (` · high` / ` / high`).
+    Separate(String),
+    /// Original parenthetical effort stripped from `display_name` (` (High)`), plus an optional
+    /// distinct explicit effort suffix (` · high`).
+    Parenthetical {
+        raw_suffix: String,
+        extra_effort: Option<String>,
+    },
+}
+
 /// Normalized active model resolved once at the `statusline` boundary for rendering and quota affinity.
+///
+/// Invariant: `display_name` never embeds a trailing parenthetical effort tier; any effort is
+/// carried explicitly in `effort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedModel {
     pub(crate) phase: Option<OrchestratorPhase>,
     pub(crate) display_name: Option<String>,
-    pub(crate) effort: Option<String>,
+    pub(crate) effort: Option<ModelEffort>,
     pub(crate) quota_id: Option<String>,
 }
 
@@ -561,18 +575,34 @@ fn sanitize_concrete_model(raw: &str, reject_spaced_orchestrator_id: bool) -> Op
 
 impl ResolvedModel {
     pub(crate) fn from_payload(model: &ModelInfo) -> Option<Self> {
-        let display_name = model
+        let raw_display = model
             .display_name
             .as_deref()
             .map(sanitize_inline_text)
             .filter(|s| !s.is_empty());
-        let effort = display_name.as_deref().and_then(|name| {
+        let explicit_effort = raw_display.as_deref().and_then(|name| {
             model
                 .effort
                 .as_deref()
                 .map(sanitize_inline_text)
                 .filter(|e| !e.is_empty() && !display_includes_effort(name, e))
         });
+        let (display_name, effort) = match raw_display {
+            Some(raw) => {
+                let (base, parenthetical) = split_parenthetical_effort_suffix(&raw);
+                match parenthetical {
+                    Some(suffix) => (
+                        Some(base.to_string()),
+                        Some(ModelEffort::Parenthetical {
+                            raw_suffix: suffix.to_string(),
+                            extra_effort: explicit_effort,
+                        }),
+                    ),
+                    None => (Some(raw), explicit_effort.map(ModelEffort::Separate)),
+                }
+            }
+            None => (None, None),
+        };
         // Drop wrapper Orchestrator IDs once `display_name` already resolves a concrete model so
         // its tokens (e.g. `gemini`) cannot poison 3p quota affinity.
         let quota_id = model.id.as_deref().map(sanitize_inline_text).filter(|id| {
@@ -622,13 +652,9 @@ pub(crate) fn resolve_active_model(
     let model_info = payload.model.as_ref()?;
     if is_orchestrator_placeholder(model_info) {
         let resolved_orch = if is_payload_idle(payload) {
-            settings.and_then(|s| s.planner.as_deref()).map(|p| {
-                (
-                    Some(OrchestratorPhase::Planner),
-                    sanitize_inline_text(p),
-                    None,
-                )
-            })
+            settings
+                .and_then(|s| s.planner.clone())
+                .map(|role| (Some(OrchestratorPhase::Planner), role, None))
         } else {
             let db_disp = active_turn
                 .and_then(|t| t.model_display_name.as_deref())
@@ -636,46 +662,42 @@ pub(crate) fn resolve_active_model(
             let db_resp = active_turn
                 .and_then(|t| t.response_model.as_deref())
                 .and_then(|m| sanitize_concrete_model(m, true));
-            let db_live = db_disp.or_else(|| db_resp.clone());
+            let db_role = db_disp.or_else(|| db_resp.clone()).and_then(|raw| {
+                let (model, effort) = split_sanitized_model_and_effort(&raw);
+                (!model.is_empty()).then_some(RoleSpec { model, effort })
+            });
             match active_turn.and_then(|t| t.phase) {
                 Some(phase) => {
                     let cfg_role = settings.and_then(|s| match phase {
-                        OrchestratorPhase::Planner => s.planner.as_deref(),
-                        OrchestratorPhase::Executor => s.executor.as_deref(),
+                        OrchestratorPhase::Planner => s.planner.clone(),
+                        OrchestratorPhase::Executor => s.executor.clone(),
                     });
-                    db_live
-                        .or_else(|| cfg_role.map(sanitize_inline_text))
-                        .map(|chosen| (Some(phase), chosen, db_resp))
+                    db_role
+                        .or(cfg_role)
+                        .map(|role| (Some(phase), role, db_resp))
                 }
-                None => match db_live {
-                    Some(live_model) => Some((None, live_model, db_resp)),
-                    None => settings.and_then(|s| s.planner.as_deref()).map(|p| {
-                        (
-                            Some(OrchestratorPhase::Planner),
-                            sanitize_inline_text(p),
-                            None,
-                        )
-                    }),
+                None => match db_role {
+                    Some(role) => Some((None, role, db_resp)),
+                    None => settings
+                        .and_then(|s| s.planner.clone())
+                        .map(|role| (Some(OrchestratorPhase::Planner), role, None)),
                 },
             }
         };
 
-        if let Some((phase, chosen_clean, db_resp)) = resolved_orch {
-            let (base, effort) = split_sanitized_model_and_effort(&chosen_clean);
-            if !base.is_empty() {
-                let effective_phase =
-                    if settings.is_some_and(OrchestratorSettings::is_degenerate_single_agent) {
-                        None
-                    } else {
-                        phase
-                    };
-                return Some(ResolvedModel {
-                    phase: effective_phase,
-                    display_name: Some(base),
-                    effort,
-                    quota_id: db_resp,
-                });
-            }
+        if let Some((phase, role, db_resp)) = resolved_orch {
+            let effective_phase =
+                if settings.is_some_and(OrchestratorSettings::is_degenerate_single_agent) {
+                    None
+                } else {
+                    phase
+                };
+            return Some(ResolvedModel {
+                phase: effective_phase,
+                display_name: Some(role.model),
+                effort: role.effort.map(ModelEffort::Separate),
+                quota_id: db_resp,
+            });
         }
     }
 
@@ -1105,7 +1127,7 @@ fn resolve_session_state(
 /// ```
 /// use std::path::Path;
 /// use agy_statusline::agy::db::{SessionMetadata, SpeedReader};
-/// use agy_statusline::statusline::git::{GitInfo, GitProbe};
+/// use agy_statusline::sys::git::{GitInfo, GitProbe};
 /// use agy_statusline::config::layout::LayoutConfig;
 /// use agy_statusline::statusline::{process_statusline, StatuslineRuntime};
 ///

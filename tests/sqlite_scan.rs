@@ -16,10 +16,10 @@ use agy_statusline::agy::protobuf::{
 };
 use agy_statusline::config::layout::{LayoutConfig, ThemeStyle, WidgetId};
 use agy_statusline::stats::{ConversationStatsReport, StatsReport};
-use agy_statusline::statusline::git::{GitInfo, GitProbe};
 use agy_statusline::statusline::{
     process_statusline, PricingSource, SessionSource, StatuslineRuntime,
 };
+use agy_statusline::sys::git::{GitInfo, GitProbe};
 use common::{isolated_agy_cmd, unix_now_secs};
 use prost::Message;
 use rusqlite::Connection;

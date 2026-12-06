@@ -45,11 +45,6 @@ use render::{
 };
 use scan::{collect_conversation_stats_report, list_conversations, UsageEvent};
 
-/// Formats a Unix epoch timestamp (seconds) as a UTC `YYYY-MM-DD` date string.
-pub fn unix_secs_to_utc_date(unix_secs: u64) -> String {
-    crate::sys::time::unix_secs_to_utc_date(i64::try_from(unix_secs).unwrap_or(i64::MAX))
-}
-
 const DAYS_PER_WEEK: i64 = 7;
 const ACTIVITY_WEEKS: usize = 20;
 

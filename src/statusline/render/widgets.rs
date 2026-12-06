@@ -6,7 +6,6 @@ use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agy::db::{OrchestratorPhase, RetryAnomalySummary};
-use crate::agy::model::split_parenthetical_effort;
 use crate::agy::protobuf::RetryStatusClass;
 use crate::config::layout::{GlyphMode, WidgetId};
 use crate::statusline::metrics::{
@@ -14,7 +13,7 @@ use crate::statusline::metrics::{
 };
 use crate::statusline::theme::Palette;
 use crate::statusline::{
-    single_active_subagent_label, subagent_count, workspace_basename, ResolvedModel,
+    single_active_subagent_label, subagent_count, workspace_basename, ModelEffort, ResolvedModel,
     StatuslinePayload,
 };
 use crate::sys::fmt::{
@@ -952,20 +951,37 @@ fn format_model_segment_texts(model: &ResolvedModel, ascii: bool) -> Option<Mode
     let full_base = with_prefix(name);
     let abbrev_base = with_prefix(&abbreviate_leading_word(name));
 
-    if let Some(effort) = model.effort.as_deref() {
-        return Some(ModelDisplayTexts {
-            full: format!("{full_base}{joiner}{effort}"),
-            abbrev: format!("{abbrev_base}{joiner}{}", abbreviate_effort_compact(effort)),
-            no_effort: Some(abbrev_base),
-        });
-    }
-
-    let (stripped_base, embedded_eff) = split_parenthetical_effort(name);
-    let no_effort = embedded_eff.map(|_| with_prefix(&abbreviate_leading_word(stripped_base)));
+    let (full, abbrev, no_effort) = match model.effort.as_ref() {
+        Some(ModelEffort::Separate(effort)) => (
+            format!("{full_base}{joiner}{effort}"),
+            format!("{abbrev_base}{joiner}{}", abbreviate_effort_compact(effort)),
+            Some(abbrev_base),
+        ),
+        Some(ModelEffort::Parenthetical {
+            raw_suffix,
+            extra_effort: None,
+        }) => (
+            format!("{full_base}{raw_suffix}"),
+            format!("{abbrev_base}{raw_suffix}"),
+            Some(abbrev_base),
+        ),
+        Some(ModelEffort::Parenthetical {
+            raw_suffix,
+            extra_effort: Some(extra),
+        }) => (
+            format!("{full_base}{raw_suffix}{joiner}{extra}"),
+            format!(
+                "{abbrev_base}{raw_suffix}{joiner}{}",
+                abbreviate_effort_compact(extra)
+            ),
+            Some(abbrev_base),
+        ),
+        None => (full_base, abbrev_base, None),
+    };
 
     Some(ModelDisplayTexts {
-        full: full_base,
-        abbrev: abbrev_base,
+        full,
+        abbrev,
         no_effort,
     })
 }

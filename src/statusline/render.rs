@@ -10,7 +10,6 @@ use std::io::{self, Write as IoWrite};
 use crate::agy::db::{RetryAnomalySummary, SessionMetadata};
 use crate::agy::quota::BucketHistory;
 use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, MIN_BAR_LENGTH};
-use crate::statusline::git::GitInfo;
 use crate::statusline::metrics::{
     classify_credit_severity, current_context_tokens, resolve_effective_context_limit,
     resolve_primary_credit_from_map, resolve_quota_views_for_map, valid_cache_usage,
@@ -18,6 +17,7 @@ use crate::statusline::metrics::{
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
+use crate::sys::git::GitInfo;
 use crate::sys::time::unix_now_secs;
 
 use emit::{compute_geometry, StyleGeometry};

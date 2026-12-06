@@ -12,9 +12,8 @@ use agy_statusline::agy::paths::{
     agy_settings_path, resolve_agy_cli_dir, resolve_agy_daemon_dirs, resolve_agy_roots,
     xdg_cache_dir, xdg_config_dir,
 };
-use agy_statusline::cli::apply::{
-    resolve_invoked_binary_path, run_apply_command, set_statusline_enabled,
-};
+use agy_statusline::agy::settings::{resolve_invoked_binary_path, set_statusline_enabled};
+use agy_statusline::cli::apply::run_apply_command;
 use agy_statusline::cli::config::run_tui_config;
 use agy_statusline::cli::doctor::run_doctor;
 use agy_statusline::config::layout::{
@@ -28,10 +27,10 @@ use agy_statusline::stats::{
     ConversationsViewOptions, PricingAction, ScanBudget, StatsMetric, StatsOptions, StatsTuiPrefs,
     SyncMode, DEFAULT_CLEAN_EMPTY_MIN_AGE_SECS,
 };
-use agy_statusline::statusline::git::SystemGitProbe;
 use agy_statusline::statusline::{
     process_statusline, PricingSource, QuotaFallbackMode, SessionSource, StatuslineRuntime,
 };
+use agy_statusline::sys::git::SystemGitProbe;
 use agy_statusline::unix_now_secs;
 
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
@@ -63,23 +62,7 @@ enum Command {
     Config(ConfigArgs),
 
     /// Register or disable statusLine in AGY settings.json
-    Apply {
-        /// Skip confirmation prompt
-        #[arg(short = 'y', long = "yes")]
-        yes: bool,
-
-        /// Stack statusline below AGY's built-in bar
-        #[arg(long, conflicts_with = "replace")]
-        stack: bool,
-
-        /// Replace AGY's built-in statusline
-        #[arg(long, conflicts_with = "stack")]
-        replace: bool,
-
-        /// Disable statusLine in settings.json while retaining hook configuration
-        #[arg(long, conflicts_with_all = ["yes", "stack", "replace"])]
-        disable: bool,
-    },
+    Apply(ApplyArgs),
 
     /// Check configuration, AGY CLI/hook, local storage, and render a live sample preview
     Doctor,
@@ -152,7 +135,66 @@ enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "flat clap CLI flag struct for mutually exclusive output modes and ASCII toggle"
+    reason = "flat clap CLI flag struct resolved immediately into ApplyAction"
+)]
+struct ApplyArgs {
+    /// Skip confirmation prompt
+    #[arg(short = 'y', long = "yes")]
+    yes: bool,
+
+    /// Stack statusline below AGY's built-in bar
+    #[arg(long, conflicts_with = "replace")]
+    stack: bool,
+
+    /// Replace AGY's built-in statusline
+    #[arg(long, conflicts_with = "stack")]
+    replace: bool,
+
+    /// Disable statusLine in settings.json while retaining hook configuration
+    #[arg(long, conflicts_with_all = ["yes", "stack", "replace"])]
+    disable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyAction {
+    Disable,
+    Install {
+        yes: bool,
+        stack_override: Option<bool>,
+    },
+}
+
+impl ApplyArgs {
+    const fn into_action(self) -> ApplyAction {
+        if self.disable {
+            ApplyAction::Disable
+        } else {
+            let stack_override = if self.stack {
+                Some(true)
+            } else if self.replace {
+                Some(false)
+            } else {
+                None
+            };
+            ApplyAction::Install {
+                yes: self.yes,
+                stack_override,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Tui,
+    Plain,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat clap CLI flag struct resolved immediately into OutputMode"
 )]
 struct OutputModeArgs {
     /// Force interactive TUI (requires a TTY)
@@ -173,13 +215,23 @@ struct OutputModeArgs {
 }
 
 impl OutputModeArgs {
-    fn is_interactive(self, static_override: bool) -> bool {
-        self.tui
-            || (!self.plain
-                && !self.json
-                && !static_override
-                && io::stdin().is_terminal()
-                && io::stdout().is_terminal())
+    fn resolve(self, force_static: bool) -> OutputMode {
+        self.resolve_for_tty(
+            force_static,
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+        )
+    }
+
+    const fn resolve_for_tty(self, force_static: bool, is_tty: bool) -> OutputMode {
+        if self.json {
+            OutputMode::Json
+        } else if self.tui {
+            OutputMode::Tui
+        } else if self.plain || force_static || !is_tty {
+            OutputMode::Plain
+        } else {
+            OutputMode::Tui
+        }
     }
 }
 
@@ -285,40 +337,36 @@ enum PricingCommand {
 
 fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
     match command {
-        Command::Apply {
-            yes,
-            stack,
-            replace,
-            disable,
-        } => {
+        Command::Apply(args) => {
             let settings_path = agy_settings_path()?;
-            if disable {
-                set_statusline_enabled(&settings_path, false)?;
-                println!("Disabled statusLine in {}", settings_path.display());
-                return Ok(());
+            match args.into_action() {
+                ApplyAction::Disable => {
+                    set_statusline_enabled(&settings_path, false)?;
+                    println!("Disabled statusLine in {}", settings_path.display());
+                    Ok(())
+                }
+                ApplyAction::Install {
+                    yes,
+                    stack_override,
+                } => {
+                    let stack_with_default = stack_override.unwrap_or_else(|| {
+                        xdg_config_dir().is_ok_and(|d| {
+                            load_layout_config(&d.join("config.json")).stack_with_default
+                        })
+                    });
+                    let command_path = resolve_invoked_binary_path()?;
+                    let mut stdin = io::stdin().lock();
+                    let mut stdout = io::stdout().lock();
+                    run_apply_command(
+                        yes,
+                        stack_with_default,
+                        &settings_path,
+                        &command_path,
+                        &mut stdin,
+                        &mut stdout,
+                    )
+                }
             }
-            let stack_override = if stack {
-                Some(true)
-            } else if replace {
-                Some(false)
-            } else {
-                None
-            };
-            let stack_with_default = stack_override.unwrap_or_else(|| {
-                xdg_config_dir()
-                    .is_ok_and(|d| load_layout_config(&d.join("config.json")).stack_with_default)
-            });
-            let command_path = resolve_invoked_binary_path()?;
-            let mut stdin = io::stdin().lock();
-            let mut stdout = io::stdout().lock();
-            run_apply_command(
-                yes,
-                stack_with_default,
-                &settings_path,
-                &command_path,
-                &mut stdin,
-                &mut stdout,
-            )
         }
         Command::Doctor => {
             let config_path = xdg_config_dir()?.join("config.json");
@@ -353,37 +401,41 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 now_unix_secs: unix_now_secs(),
             };
             if let Some(conv_id) = conversation.as_deref() {
-                if output.is_interactive(all) {
-                    run_conversation_stats_tui(
+                return match output.resolve(all) {
+                    OutputMode::Tui => run_conversation_stats_tui(
                         &ctx.roots,
                         conv_id,
                         &opts,
                         ctx.prefs,
                         make_prefs_saver(ctx.config_path),
-                    )?;
-                    return Ok(());
-                }
-                let mut stdout = io::stdout().lock();
-                return run_conversation_stats_command(
-                    &ctx.roots,
-                    conv_id,
-                    all,
-                    &opts,
-                    output.json,
-                    &mut stdout,
-                );
+                    )
+                    .map(|_| ()),
+                    mode @ (OutputMode::Plain | OutputMode::Json) => {
+                        let mut stdout = io::stdout().lock();
+                        run_conversation_stats_command(
+                            &ctx.roots,
+                            conv_id,
+                            all,
+                            &opts,
+                            mode == OutputMode::Json,
+                            &mut stdout,
+                        )
+                    }
+                };
             }
-            if output.is_interactive(false) {
-                run_stats_tui(
+            match output.resolve(false) {
+                OutputMode::Tui => run_stats_tui(
                     ctx.roots,
                     &opts,
                     ctx.prefs,
                     make_prefs_saver(ctx.config_path),
-                )?;
-                return Ok(());
+                )
+                .map(|_| ()),
+                mode @ (OutputMode::Plain | OutputMode::Json) => {
+                    let mut stdout = io::stdout().lock();
+                    run_stats_command(&ctx.roots, &opts, mode == OutputMode::Json, &mut stdout)
+                }
             }
-            let mut stdout = io::stdout().lock();
-            run_stats_command(&ctx.roots, &opts, output.json, &mut stdout)
         }
         Command::Conversations {
             action:
@@ -456,18 +508,26 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 group_by_workspace: group,
                 limit: limit.map(|n| n as usize),
             };
-            if output.is_interactive(limit.is_some()) {
-                run_conversations_tui(
+            match output.resolve(limit.is_some()) {
+                OutputMode::Tui => run_conversations_tui(
                     &ctx.roots,
                     &view,
                     &opts,
                     ctx.prefs,
                     make_prefs_saver(ctx.config_path),
-                )?;
-                return Ok(());
+                )
+                .map(|_| ()),
+                mode @ (OutputMode::Plain | OutputMode::Json) => {
+                    let mut stdout = io::stdout().lock();
+                    run_conversations_command(
+                        &ctx.roots,
+                        &view,
+                        &opts,
+                        mode == OutputMode::Json,
+                        &mut stdout,
+                    )
+                }
             }
-            let mut stdout = io::stdout().lock();
-            run_conversations_command(&ctx.roots, &view, &opts, output.json, &mut stdout)
         }
         Command::Config(args) => {
             let config_path = xdg_config_dir()?.join("config.json");
@@ -857,13 +917,13 @@ mod tests {
     }
 
     struct NoopGit;
-    impl agy_statusline::statusline::git::GitProbe for NoopGit {
+    impl agy_statusline::sys::git::GitProbe for NoopGit {
         fn probe(
             &self,
             _dir: &std::path::Path,
             _include_diff: bool,
-        ) -> agy_statusline::statusline::git::GitInfo {
-            agy_statusline::statusline::git::GitInfo::default()
+        ) -> agy_statusline::sys::git::GitInfo {
+            agy_statusline::sys::git::GitInfo::default()
         }
     }
 
@@ -887,6 +947,103 @@ mod tests {
             &cfg,
             &mut failing_out,
         );
-        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(code, ExitCode::SUCCESS, "statusline exits 0 on write error");
+    }
+
+    #[test]
+    fn cli_output_mode_and_apply_action_resolve_flags_at_boundary() {
+        let default_out = OutputModeArgs {
+            tui: false,
+            plain: false,
+            json: false,
+            ascii: false,
+        };
+        assert_eq!(
+            default_out.resolve_for_tty(false, true),
+            OutputMode::Tui,
+            "TTY without flags launches TUI"
+        );
+        assert_eq!(
+            default_out.resolve_for_tty(false, false),
+            OutputMode::Plain,
+            "non-TTY without flags uses plain output"
+        );
+        assert_eq!(
+            default_out.resolve_for_tty(true, true),
+            OutputMode::Plain,
+            "static override (--all/--limit) forces plain output on TTY"
+        );
+        assert_eq!(
+            OutputModeArgs {
+                tui: true,
+                ..default_out
+            }
+            .resolve_for_tty(false, false),
+            OutputMode::Tui,
+            "--tui requests TUI even without TTY"
+        );
+        assert_eq!(
+            OutputModeArgs {
+                json: true,
+                ..default_out
+            }
+            .resolve_for_tty(true, true),
+            OutputMode::Json,
+            "--json always resolves to Json"
+        );
+
+        assert_eq!(
+            ApplyArgs {
+                yes: false,
+                stack: false,
+                replace: false,
+                disable: true,
+            }
+            .into_action(),
+            ApplyAction::Disable,
+            "--disable resolves to Disable"
+        );
+        assert_eq!(
+            ApplyArgs {
+                yes: true,
+                stack: true,
+                replace: false,
+                disable: false,
+            }
+            .into_action(),
+            ApplyAction::Install {
+                yes: true,
+                stack_override: Some(true),
+            },
+            "--stack resolves to Some(true)"
+        );
+        assert_eq!(
+            ApplyArgs {
+                yes: false,
+                stack: false,
+                replace: true,
+                disable: false,
+            }
+            .into_action(),
+            ApplyAction::Install {
+                yes: false,
+                stack_override: Some(false),
+            },
+            "--replace resolves to Some(false)"
+        );
+        assert_eq!(
+            ApplyArgs {
+                yes: false,
+                stack: false,
+                replace: false,
+                disable: false,
+            }
+            .into_action(),
+            ApplyAction::Install {
+                yes: false,
+                stack_override: None,
+            },
+            "default apply leaves stack_override as None"
+        );
     }
 }
