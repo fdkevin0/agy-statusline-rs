@@ -184,7 +184,7 @@ pub struct StatuslinePayload {
     pub conversation_title: Option<String>,
     /// Filesystem path to the active conversation transcript (`transcript.jsonl`).
     pub transcript_path: Option<String>,
-    /// AGY CLI version string (`"1.5.23"`).
+    /// AGY CLI version string (`"1.5.25"`).
     pub version: Option<String>,
     /// Product name string (e.g. `"Antigravity"`).
     pub product: Option<String>,
@@ -321,7 +321,7 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
         session_id: Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b".to_string()),
         conversation_title: Some("Add AGY payload widgets".to_string()),
         transcript_path: Some("/tmp/agy/logs/transcript.jsonl".to_string()),
-        version: Some("1.5.23".to_string()),
+        version: Some("1.5.25".to_string()),
         product: Some("Antigravity".to_string()),
         cycle_mode: Some("plan".to_string()),
         plan_tier: Some("Pro".to_string()),
