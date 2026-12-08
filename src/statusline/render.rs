@@ -4,8 +4,11 @@ mod emit;
 mod fit;
 mod widgets;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{self, Write as IoWrite};
+
+use unicode_width::UnicodeWidthStr;
 
 use crate::agy::db::{ConversationMetrics, RetryAnomalySummary};
 use crate::agy::quota::BucketHistory;
@@ -18,6 +21,7 @@ use crate::statusline::metrics::{
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
+use crate::sys::fmt::truncate_to_width;
 use crate::sys::git::GitInfo;
 use crate::sys::time::unix_now_secs;
 
@@ -25,8 +29,20 @@ use emit::{compute_geometry, StyleGeometry};
 
 const MAX_TERMINAL_WIDTH: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompactStage {
+macro_rules! define_compact_stages {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum CompactStage {
+            $($variant,)+
+        }
+
+        impl CompactStage {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+define_compact_stages!(
     VcsDropDiff,
     VcsTruncate,
     SubagentsDropLabel,
@@ -40,7 +56,7 @@ enum CompactStage {
     ModelTruncate,
     AccountDropDomain,
     TitleTruncate,
-}
+);
 
 #[derive(Debug, Clone)]
 struct Segment {
@@ -68,30 +84,41 @@ impl Segment {
 
     fn accent(widget: WidgetId, text: String, fg: u8) -> Self {
         Self {
-            widget,
-            text,
-            fg,
             accent_bg: Some(fg),
-            bold: true,
-            is_spacer: false,
-            fallbacks: Vec::new(),
+            ..Self::plain(widget, text, fg, true)
         }
     }
 
     fn spacer() -> Self {
         Self {
-            widget: WidgetId::Spacer,
-            text: String::new(),
-            fg: 0,
-            accent_bg: None,
-            bold: false,
             is_spacer: true,
-            fallbacks: Vec::new(),
+            ..Self::plain(WidgetId::Spacer, String::new(), 0, false)
         }
     }
 
-    fn push_fallback(&mut self, stage: CompactStage, text: String) {
+    fn with_fallback(mut self, stage: CompactStage, text: String) -> Self {
         self.fallbacks.push((stage, text));
+        self
+    }
+
+    fn with_fallback_opt(self, stage: CompactStage, text: Option<String>) -> Self {
+        match text {
+            Some(t) => self.with_fallback(stage, t),
+            None => self,
+        }
+    }
+
+    fn with_truncate_fallback(
+        self,
+        stage: CompactStage,
+        src: &str,
+        max_w: usize,
+        ellipsis: &str,
+    ) -> Self {
+        self.with_fallback_opt(
+            stage,
+            (src.width() > max_w).then(|| truncate_to_width(src, max_w, ellipsis)),
+        )
     }
 
     fn apply_compaction(&mut self, stage: CompactStage) {
@@ -110,30 +137,22 @@ struct Renderer<'a> {
 
 impl<'a> Renderer<'a> {
     fn new(cfg: &'a LayoutConfig) -> Self {
-        let pal = palette_for(cfg.theme);
         let glyphs = glyphs_for(cfg.glyph_mode);
-        let geom = compute_geometry(cfg, glyphs);
         Self {
             cfg,
-            pal,
+            pal: palette_for(cfg.theme),
             glyphs,
-            geom,
+            geom: compute_geometry(cfg, glyphs),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum ResolvedCost {
-    Payload {
-        total_usd: f64,
-        subagent_usd: Option<f64>,
-        estimated: bool,
-    },
-    Estimated {
-        total_usd: f64,
-        subagent_usd: Option<f64>,
-        unpriced_turns: u64,
-    },
+struct ResolvedCost {
+    total_usd: f64,
+    subagent_usd: Option<f64>,
+    estimated: bool,
+    unpriced_turns: u64,
 }
 
 /// Optional snapshot/cache enrichments passed from the statusline pipeline into the renderer.
@@ -152,13 +171,9 @@ pub(crate) struct RenderExtras<'a> {
 /// Resolved cross-widget placement for the primary AI credit reserve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CreditPlacement {
-    /// Primary credits are absent, suppressed, or have no designated quota slot.
     Hidden,
-    /// Render standalone credit reserve in the empty `Quota5h` widget slot.
     FallbackIn5h,
-    /// Render standalone credit reserve in the empty `QuotaWeekly` widget slot.
     FallbackInWeekly,
-    /// Surface low/critical credit reserve inline (`cr:<n>`) on the active `Quota5h` widget.
     InlineOn5h,
 }
 
@@ -184,52 +199,32 @@ struct RenderContext<'a> {
 /// Resolves whether the primary credit reserve should be surfaced (suppressing empty `<= 0`
 /// credits while active windowed quota buckets still have remaining capacity, matching AGY `>= 1.5.14`)
 /// and assigns it to at most one quota widget slot.
-fn resolve_credit_placement(quotas: &ResolvedQuotas, cfg: &LayoutConfig) -> CreditPlacement {
-    let Some(credit) = quotas.primary_credit.as_ref() else {
+fn resolve_credit_placement(
+    quota_5h: Option<&QuotaWindowView>,
+    quota_weekly: Option<&QuotaWindowView>,
+    primary_credit: Option<&CreditView>,
+    cfg: &LayoutConfig,
+) -> CreditPlacement {
+    let Some(credit) = primary_credit else {
         return CreditPlacement::Hidden;
     };
-    let has_available_window_quota = (quotas.quota_5h.is_some() || quotas.quota_weekly.is_some())
-        && quotas
-            .quota_5h
-            .as_ref()
-            .is_none_or(QuotaWindowView::has_remaining_capacity)
-        && quotas
-            .quota_weekly
-            .as_ref()
-            .is_none_or(QuotaWindowView::has_remaining_capacity);
+    let has_available_window_quota = (quota_5h.is_some() || quota_weekly.is_some())
+        && quota_5h.is_none_or(QuotaWindowView::has_remaining_capacity)
+        && quota_weekly.is_none_or(QuotaWindowView::has_remaining_capacity);
     if credit.remaining_amount <= 0 && has_available_window_quota {
         return CreditPlacement::Hidden;
     }
 
-    let layout_has_quota_5h = cfg
-        .rows
-        .iter()
-        .flatten()
-        .any(|w| matches!(w, WidgetId::Quota5h));
-    let layout_has_quota_weekly = cfg
-        .rows
-        .iter()
-        .flatten()
-        .any(|w| matches!(w, WidgetId::QuotaWeekly));
-
-    if layout_has_quota_5h && quotas.quota_5h.is_none() {
+    let has_5h = cfg.has(WidgetId::Quota5h);
+    if has_5h && quota_5h.is_none() {
         CreditPlacement::FallbackIn5h
-    } else if layout_has_quota_weekly && quotas.quota_weekly.is_none() {
+    } else if cfg.has(WidgetId::QuotaWeekly) && quota_weekly.is_none() {
         CreditPlacement::FallbackInWeekly
-    } else if layout_has_quota_5h
-        && quotas.quota_5h.is_some()
-        && credit.severity != CreditSeverity::Ok
-    {
+    } else if has_5h && quota_5h.is_some() && credit.severity != CreditSeverity::Ok {
         CreditPlacement::InlineOn5h
     } else {
         CreditPlacement::Hidden
     }
-}
-
-struct ResolvedQuotas {
-    quota_5h: Option<QuotaWindowView>,
-    quota_weekly: Option<QuotaWindowView>,
-    primary_credit: Option<CreditView>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -237,12 +232,38 @@ impl<'a> RenderContext<'a> {
         payload: &StatuslinePayload,
         meta: &ConversationMetrics,
         git: &'a GitInfo,
-        quotas: ResolvedQuotas,
         resolved_model: Option<&'a ResolvedModel>,
         extras: &RenderExtras<'a>,
+        now_unix_secs: u64,
         cfg: &LayoutConfig,
     ) -> Self {
-        let cache = valid_cache_usage(payload);
+        let effective_quota = extras
+            .quota_override
+            .or_else(|| payload.quota.as_ref().filter(|q| !q.is_empty()));
+        let quota_ts = extras
+            .quota_override
+            .and(extras.quota_snapshot_ts)
+            .unwrap_or(now_unix_secs);
+        let (quota_5h, quota_weekly) = effective_quota.map_or((None, None), |q| {
+            resolve_quota_views_for_map(
+                resolved_model,
+                q,
+                extras.quota_history,
+                quota_ts,
+                now_unix_secs,
+            )
+        });
+        let primary_credit = effective_quota
+            .and_then(|q| resolve_primary_credit_from_map(q, quota_ts, now_unix_secs))
+            .or_else(|| {
+                extras.ai_credits_fallback.map(|amt| CreditView {
+                    key: "google_one_ai".to_string(),
+                    label: "AI credits".to_string(),
+                    remaining_amount: amt,
+                    reset_compact: None,
+                    severity: classify_credit_severity(amt),
+                })
+            });
         let cur_ctx = current_context_tokens(payload)
             .or_else(|| meta.estimated_context_tokens.filter(|&v| v > 0));
         let window_size = payload
@@ -270,29 +291,35 @@ impl<'a> RenderContext<'a> {
             SpeedMode::E2e => meta.e2e_speed.or(meta.speed),
         }
         .filter(|s| s.is_finite() && *s >= 0.0);
+        let valid_sub = |v: Option<f64>| v.filter(|&s| s.is_finite() && s >= 0.01);
         let cost = if let Some(total_usd) = valid_cost_usd(payload) {
-            let payload_cost = payload.cost.as_ref();
-            Some(ResolvedCost::Payload {
+            let pc = payload.cost.as_ref();
+            Some(ResolvedCost {
                 total_usd,
-                subagent_usd: payload_cost
-                    .and_then(|c| c.subagent_usd)
-                    .filter(|&s| s.is_finite() && s >= 0.01),
-                estimated: payload_cost.is_some_and(|c| c.estimated == Some(true)),
+                subagent_usd: valid_sub(pc.and_then(|c| c.subagent_usd)),
+                estimated: pc.is_some_and(|c| c.estimated == Some(true)),
+                unpriced_turns: 0,
             })
         } else {
             extras.estimated_cost.and_then(|est| {
                 est.total_usd
                     .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(|total_usd| ResolvedCost::Estimated {
+                    .map(|total_usd| ResolvedCost {
                         total_usd,
-                        subagent_usd: est.subagent_usd.filter(|&s| s.is_finite() && s >= 0.01),
+                        subagent_usd: valid_sub(est.subagent_usd),
+                        estimated: true,
                         unpriced_turns: est.unpriced_turns,
                     })
             })
         };
-        let credit_placement = resolve_credit_placement(&quotas, cfg);
+        let credit_placement = resolve_credit_placement(
+            quota_5h.as_ref(),
+            quota_weekly.as_ref(),
+            primary_credit.as_ref(),
+            cfg,
+        );
         Self {
-            cache,
+            cache: valid_cache_usage(payload),
             used_pct,
             cur_ctx,
             eff_limit,
@@ -301,9 +328,9 @@ impl<'a> RenderContext<'a> {
             ttft_secs: meta.ttft_secs.filter(|t| t.is_finite() && *t >= 0.0),
             thinking_tokens: meta.thinking_tokens.filter(|&t| t > 0),
             cost,
-            quota_5h: quotas.quota_5h,
-            quota_weekly: quotas.quota_weekly,
-            primary_credit: quotas.primary_credit,
+            quota_5h,
+            quota_weekly,
+            primary_credit,
             credit_placement,
             plan_tier_override: extras.plan_tier_override,
             resolved_model,
@@ -328,25 +355,16 @@ pub fn build_progress_bar(used_percentage: f64, bar_len: usize) -> (String, f64)
 fn build_progress_bar_with_chars(used_percentage: f64, bar_len: usize, chars: [char; 5]) -> String {
     let pct_int = used_percentage.clamp(0.0, 100.0).trunc() as usize;
     let len = bar_len.clamp(MIN_BAR_LENGTH, MAX_BAR_LENGTH);
-    let filled = (pct_int * len) / 100;
-    let remainder = (pct_int * len) % 100;
-
-    let mut bar = String::with_capacity(len * 3);
-    for i in 0..len {
-        let ch = if i < filled {
-            chars[0]
-        } else if i == filled && remainder >= 75 {
-            chars[1]
-        } else if i == filled && remainder >= 50 {
-            chars[2]
-        } else if i == filled && remainder >= 25 {
-            chars[3]
-        } else {
-            chars[4]
-        };
-        bar.push(ch);
-    }
-    bar
+    let (filled, rem) = ((pct_int * len) / 100, (pct_int * len) % 100);
+    (0..len)
+        .map(|i| match i.cmp(&filled) {
+            Ordering::Less => chars[0],
+            Ordering::Equal if rem >= 75 => chars[1],
+            Ordering::Equal if rem >= 50 => chars[2],
+            Ordering::Equal if rem >= 25 => chars[3],
+            _ => chars[4],
+        })
+        .collect()
 }
 
 /// Renders all non-empty configured rows in `cfg` for `payload`, `meta`, and `git`.
@@ -382,48 +400,8 @@ fn layout_statusline_rows<'a>(
         .then(|| payload.model.as_ref().and_then(ResolvedModel::from_payload))
         .flatten();
     let active_model = extras.resolved_model.or(fallback_model.as_ref());
-    let effective_quota = extras
-        .quota_override
-        .or_else(|| payload.quota.as_ref().filter(|q| !q.is_empty()));
-    let quota_snapshot_ts = extras
-        .quota_override
-        .and(extras.quota_snapshot_ts)
-        .unwrap_or(now_unix_secs);
-    let (quota_5h, quota_weekly) = effective_quota.map_or((None, None), |q| {
-        resolve_quota_views_for_map(
-            active_model,
-            q,
-            extras.quota_history,
-            quota_snapshot_ts,
-            now_unix_secs,
-        )
-    });
-    let primary_credit = effective_quota
-        .and_then(|q| resolve_primary_credit_from_map(q, quota_snapshot_ts, now_unix_secs))
-        .or_else(|| {
-            extras.ai_credits_fallback.map(|amt| CreditView {
-                key: "google_one_ai".to_string(),
-                label: "AI credits".to_string(),
-                remaining_amount: amt,
-                reset_compact: None,
-                severity: classify_credit_severity(amt),
-            })
-        });
-    let resolved_quotas = ResolvedQuotas {
-        quota_5h,
-        quota_weekly,
-        primary_credit,
-    };
     let renderer = Renderer::new(cfg);
-    let ctx = RenderContext::build(
-        payload,
-        meta,
-        git,
-        resolved_quotas,
-        active_model,
-        extras,
-        cfg,
-    );
+    let ctx = RenderContext::build(payload, meta, git, active_model, extras, now_unix_secs, cfg);
     let term_width = payload.terminal_width.map(|w| w.min(MAX_TERMINAL_WIDTH));
     let max_width = cfg.responsive.then_some(term_width).flatten();
 
@@ -496,35 +474,15 @@ mod clamp_tests {
             rows: vec![vec![WidgetId::State, WidgetId::Spacer, WidgetId::State]],
             ..LayoutConfig::default()
         };
+        let (meta, git) = (ConversationMetrics::default(), GitInfo::default());
 
         let mut out = Vec::new();
-        write_statusline(
-            &payload,
-            &ConversationMetrics::default(),
-            &GitInfo::default(),
-            &cfg,
-            &mut out,
-        )
-        .expect("writing clamped statusline should succeed");
-        let rendered = String::from_utf8(out).expect("statusline output should be UTF-8");
-        let line = rendered.trim_end_matches('\n');
-        assert_eq!(
-            line.width(),
-            MAX_TERMINAL_WIDTH,
-            "spacer row width should clamp to MAX_TERMINAL_WIDTH"
-        );
+        write_statusline(&payload, &meta, &git, &cfg, &mut out).unwrap();
+        let line = String::from_utf8(out).unwrap();
+        assert_eq!(line.trim_end_matches('\n').width(), MAX_TERMINAL_WIDTH);
 
-        let lines = render_statusline_lines(
-            &payload,
-            &ConversationMetrics::default(),
-            &GitInfo::default(),
-            &cfg,
-        );
-        assert_eq!(lines.len(), 1, "expected a single rendered ratatui line");
-        assert_eq!(
-            lines[0].width(),
-            MAX_TERMINAL_WIDTH,
-            "ratatui spacer line width should clamp to MAX_TERMINAL_WIDTH"
-        );
+        let lines = render_statusline_lines(&payload, &meta, &git, &cfg);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].width(), MAX_TERMINAL_WIDTH);
     }
 }

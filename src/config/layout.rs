@@ -94,6 +94,38 @@ macro_rules! impl_cycle_enum {
         }
     };
 }
+pub(super) use impl_cycle_enum;
+
+macro_rules! define_cycle_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident ($all_vis:vis ALL) {
+            $(
+                $(#[$vmeta:meta])*
+                $variant:ident => $label:literal
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        pub enum $name {
+            $(
+                $(#[$vmeta])*
+                $variant,
+            )+
+        }
+
+        impl_cycle_enum!($name, $all_vis ALL => [$($variant),+]);
+
+        impl $name {
+            /// Human-readable display label.
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
+}
 
 define_widgets! {
     /// Agent execution state (`● READY`, `◆ THINKING`, etc.).
@@ -165,48 +197,37 @@ define_widgets! {
     Spacer => ("spacer", "Flex Spacer (L|R)", 5),
 }
 
-/// Visual rendering style for statusline rows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VisualStyle {
-    /// Clean foreground colors joined by separator.
-    #[default]
-    Plain,
-    /// Subtle dark capsule pills with semantic accents.
-    Pill,
-    /// Powerline arrow-connected segments (`\u{e0b0}`).
-    Powerline,
-}
-
-impl_cycle_enum!(VisualStyle, ALL => [Plain, Pill, Powerline]);
-
-impl VisualStyle {
-    /// Human-readable style label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Plain => "Plain",
-            Self::Pill => "Pill",
-            Self::Powerline => "Powerline",
-        }
+define_cycle_enum! {
+    /// Visual rendering style for statusline rows.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum VisualStyle (ALL) {
+        /// Clean foreground colors joined by separator.
+        #[default]
+        Plain => "Plain",
+        /// Subtle dark capsule pills with semantic accents.
+        Pill => "Pill",
+        /// Powerline arrow-connected segments (`\u{e0b0}`).
+        Powerline => "Powerline",
     }
 }
 
-/// Separator inserted between widgets in [`VisualStyle::Plain`], [`ThemeStyle::Mono`], and `NO_COLOR` mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SeparatorStyle {
-    /// Middle dot: ` · `
-    #[default]
-    Dot,
-    /// Vertical bar: ` │ `
-    Pipe,
-    /// Diagonal slash: ` ╱ `
-    Slash,
-    /// Single space: ` `
-    Space,
+define_cycle_enum! {
+    /// Separator inserted between widgets in [`VisualStyle::Plain`], [`ThemeStyle::Mono`], and `NO_COLOR` mode.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SeparatorStyle (ALL) {
+        /// Middle dot: ` · `
+        #[default]
+        Dot => "dot (·)",
+        /// Vertical bar: ` │ `
+        Pipe => "pipe (│)",
+        /// Diagonal slash: ` ╱ `
+        Slash => "slash (╱)",
+        /// Single space: ` `
+        Space => "space",
+    }
 }
-
-impl_cycle_enum!(SeparatorStyle, ALL => [Dot, Pipe, Slash, Space]);
 
 impl SeparatorStyle {
     /// Plain text separator string.
@@ -228,125 +249,77 @@ impl SeparatorStyle {
             Self::Space => " ",
         }
     }
+}
 
-    /// Human-readable separator label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dot => "dot (·)",
-            Self::Pipe => "pipe (│)",
-            Self::Slash => "slash (╱)",
-            Self::Space => "space",
-        }
+define_cycle_enum! {
+    /// Glyph rendering mode across widgets and separators.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum GlyphMode (ALL) {
+        /// Crisp cross-platform Unicode glyphs (default).
+        #[default]
+        Unicode => "Unicode",
+        /// Nerd Font icons and rounded [`VisualStyle::Pill`] capsule caps.
+        Nerd => "Nerd Font",
+        /// Pure 7-bit ASCII symbols for basic terminals.
+        Ascii => "ASCII",
     }
 }
 
-/// Glyph rendering mode across widgets and separators.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GlyphMode {
-    /// Crisp cross-platform Unicode glyphs (default).
-    #[default]
-    Unicode,
-    /// Nerd Font icons and rounded [`VisualStyle::Pill`] capsule caps.
-    Nerd,
-    /// Pure 7-bit ASCII symbols for basic terminals.
-    Ascii,
-}
-
-impl_cycle_enum!(GlyphMode, ALL => [Unicode, Nerd, Ascii]);
-
-impl GlyphMode {
-    /// Human-readable glyph mode label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Unicode => "Unicode",
-            Self::Nerd => "Nerd Font",
-            Self::Ascii => "ASCII",
-        }
+define_cycle_enum! {
+    /// Color palette applied across segments.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ThemeStyle (ALL) {
+        /// Vibrant dark-terminal 256-color palette.
+        #[default]
+        Default => "Default",
+        /// Arctic slate and frost-cyan Nord palette.
+        Nord => "Nord",
+        /// Catppuccin Mocha pastel palette.
+        Catppuccin => "Catppuccin",
+        /// Deep twilight Tokyo Night palette.
+        TokyoNight => "Tokyo Night",
+        /// Warm retro Gruvbox palette.
+        Gruvbox => "Gruvbox",
+        /// High-contrast light-terminal palette.
+        Light => "Light",
+        /// Plain text without ANSI escapes.
+        Mono => "Mono",
     }
 }
 
-/// Color palette applied across segments.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeStyle {
-    /// Vibrant dark-terminal 256-color palette.
-    #[default]
-    Default,
-    /// Arctic slate and frost-cyan Nord palette.
-    Nord,
-    /// Catppuccin Mocha pastel palette.
-    Catppuccin,
-    /// Deep twilight Tokyo Night palette.
-    TokyoNight,
-    /// Warm retro Gruvbox palette.
-    Gruvbox,
-    /// High-contrast light-terminal palette.
-    Light,
-    /// Plain text without ANSI escapes.
-    Mono,
-}
-
-impl_cycle_enum!(ThemeStyle, ALL => [Default, Nord, Catppuccin, TokyoNight, Gruvbox, Light, Mono]);
-
-impl ThemeStyle {
-    /// Human-readable theme label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Nord => "Nord",
-            Self::Catppuccin => "Catppuccin",
-            Self::TokyoNight => "Tokyo Night",
-            Self::Gruvbox => "Gruvbox",
-            Self::Light => "Light",
-            Self::Mono => "Mono",
-        }
+define_cycle_enum! {
+    /// Speed calculation mode for the `speed` widget.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SpeedMode (ALL) {
+        /// 5-turn token-weighted decode average (`sum(output) / sum(decode_secs)`).
+        #[default]
+        Weighted => "Weighted 5t",
+        /// Median single-turn decode speed across up to 9 valid completed turns.
+        Median => "Median",
+        /// Latest single completed turn decode speed (`output / decode_secs`).
+        Instant => "Instant",
+        /// Latest turn end-to-end throughput including TTFT (`output / (ttft + decode_secs)`).
+        E2e => "E2E (+TTFT)",
     }
 }
 
-/// Speed calculation mode for the `speed` widget.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpeedMode {
-    /// 5-turn token-weighted decode average (`sum(output) / sum(decode_secs)`).
-    #[default]
-    Weighted,
-    /// Median single-turn decode speed across up to 9 valid completed turns.
-    Median,
-    /// Latest single completed turn decode speed (`output / decode_secs`).
-    Instant,
-    /// Latest turn end-to-end throughput including TTFT (`output / (ttft + decode_secs)`).
-    E2e,
-}
-
-impl_cycle_enum!(SpeedMode, ALL => [Weighted, Median, Instant, E2e]);
-
-impl SpeedMode {
-    /// Human-readable speed mode label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Weighted => "Weighted 5t",
-            Self::Median => "Median",
-            Self::Instant => "Instant",
-            Self::E2e => "E2E (+TTFT)",
-        }
+define_cycle_enum! {
+    /// Built-in statusline layout presets.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+    pub enum Preset (pub ALL) {
+        /// Two-line Full preset (replaces default AGY bar).
+        Full => "Full",
+        /// Two-line Powerline preset with Catppuccin palette.
+        Powerline => "Powerline",
+        /// Single-line Minimal preset.
+        Minimal => "Minimal",
+        /// Compact Addon bar stacked under AGY's built-in statusline.
+        Addon => "Addon",
     }
 }
-
-/// Built-in statusline layout presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum Preset {
-    /// Two-line Full preset (replaces default AGY bar).
-    Full,
-    /// Two-line Powerline preset with Catppuccin palette.
-    Powerline,
-    /// Single-line Minimal preset.
-    Minimal,
-    /// Compact Addon bar stacked under AGY's built-in statusline.
-    Addon,
-}
-
-impl_cycle_enum!(Preset, pub ALL => [Full, Powerline, Minimal, Addon]);
 
 impl Preset {
     /// Canonical CLI preset slug.
@@ -356,16 +329,6 @@ impl Preset {
             Self::Powerline => "powerline",
             Self::Minimal => "minimal",
             Self::Addon => "addon",
-        }
-    }
-
-    /// Human-readable label shown in the TUI settings pane.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Full => "Full",
-            Self::Powerline => "Powerline",
-            Self::Minimal => "Minimal",
-            Self::Addon => "Addon",
         }
     }
 
@@ -474,48 +437,29 @@ impl LayoutConfig {
 
     /// Preset 1 (`Full`): Two-line layout (replaces default AGY bar).
     pub fn preset_full() -> Self {
+        use WidgetId::*;
         Self::base_with_rows(vec![
             vec![
-                WidgetId::State,
-                WidgetId::Mode,
-                WidgetId::Model,
-                WidgetId::Directory,
-                WidgetId::Vcs,
-                WidgetId::Worktree,
-                WidgetId::Queue,
-                WidgetId::Vim,
-                WidgetId::Battle,
-                WidgetId::Version,
+                State, Mode, Model, Directory, Vcs, Worktree, Queue, Vim, Battle, Version,
             ],
             vec![
-                WidgetId::CtxBar,
-                WidgetId::CacheHit,
-                WidgetId::Speed,
-                WidgetId::Cost,
-                WidgetId::Quota5h,
-                WidgetId::QuotaWeekly,
-                WidgetId::Subagents,
+                CtxBar,
+                CacheHit,
+                Speed,
+                Cost,
+                Quota5h,
+                QuotaWeekly,
+                Subagents,
             ],
         ])
     }
 
     /// Preset 2 (`Powerline`): Two-line Powerline layout with Catppuccin palette.
     pub fn preset_powerline() -> Self {
+        use WidgetId::*;
         let mut cfg = Self::base_with_rows(vec![
-            vec![
-                WidgetId::State,
-                WidgetId::Mode,
-                WidgetId::Model,
-                WidgetId::Directory,
-                WidgetId::Vcs,
-            ],
-            vec![
-                WidgetId::CtxBar,
-                WidgetId::CacheHit,
-                WidgetId::Speed,
-                WidgetId::Cost,
-                WidgetId::Quota5h,
-            ],
+            vec![State, Mode, Model, Directory, Vcs],
+            vec![CtxBar, CacheHit, Speed, Cost, Quota5h],
         ]);
         cfg.style = VisualStyle::Powerline;
         cfg.theme = ThemeStyle::Catppuccin;
@@ -524,37 +468,34 @@ impl LayoutConfig {
 
     /// Preset 3 (`Minimal`): Single-line minimal layout.
     pub fn preset_minimal() -> Self {
-        Self::base_with_rows(vec![vec![
-            WidgetId::State,
-            WidgetId::Model,
-            WidgetId::Vcs,
-            WidgetId::CtxPct,
-            WidgetId::CacheHit,
-            WidgetId::Speed,
-        ]])
+        use WidgetId::*;
+        Self::base_with_rows(vec![vec![State, Model, Vcs, CtxPct, CacheHit, Speed]])
     }
 
     /// Preset 4 (`Addon`): Compact metrics bar stacked under AGY's built-in statusline.
     pub fn preset_addon() -> Self {
-        let mut cfg = Self::base_with_rows(vec![vec![
-            WidgetId::CacheHit,
-            WidgetId::CacheRead,
-            WidgetId::Speed,
-            WidgetId::Cost,
-        ]]);
+        use WidgetId::*;
+        let mut cfg = Self::base_with_rows(vec![vec![CacheHit, CacheRead, Speed, Cost]]);
         cfg.style = VisualStyle::Pill;
         cfg.separator = SeparatorStyle::Space;
         cfg.stack_with_default = true;
         cfg
     }
 
+    /// Returns `true` if `widget` is placed on any row.
+    pub(crate) fn has(&self, widget: WidgetId) -> bool {
+        self.rows.iter().flatten().any(|&w| w == widget)
+    }
+
+    /// Returns `true` if any widget in `widgets` is placed on any row.
+    pub(crate) fn has_any(&self, widgets: &[WidgetId]) -> bool {
+        self.rows.iter().flatten().any(|w| widgets.contains(w))
+    }
+
     /// Ensures `rows` always has exactly [`MAX_ROWS`] slots and clamps `bar_length`
     /// and `speed_warn_threshold` to their valid bounds.
     pub fn normalize(&mut self) {
-        while self.rows.len() < MAX_ROWS {
-            self.rows.push(Vec::new());
-        }
-        self.rows.truncate(MAX_ROWS);
+        self.rows.resize_with(MAX_ROWS, Vec::new);
         self.bar_length = self.bar_length.clamp(MIN_BAR_LENGTH, MAX_BAR_LENGTH);
         if !self.speed_warn_threshold.is_finite()
             || self.speed_warn_threshold < MIN_SPEED_WARN_THRESHOLD
@@ -579,12 +520,10 @@ impl LayoutConfig {
 
     /// Finds which row (`0..3`) currently hosts `widget`, if any.
     pub fn locate_widget(&self, widget: WidgetId) -> Option<(usize, usize)> {
-        for (r_idx, row) in self.rows.iter().enumerate() {
-            if let Some(c_idx) = row.iter().position(|&w| w == widget) {
-                return Some((r_idx, c_idx));
-            }
-        }
-        None
+        self.rows
+            .iter()
+            .enumerate()
+            .find_map(|(r, row)| row.iter().position(|&w| w == widget).map(|c| (r, c)))
     }
 
     /// Finds `widget`, preferring `preferred_row` for multi-instance [`WidgetId::Spacer`] badges.
@@ -640,43 +579,17 @@ impl LayoutConfig {
         Some(row.len() - 1)
     }
 
-    /// Returns the matching built-in [`Preset`], ignoring runtime `no_color`.
+    /// Returns the matching built-in [`Preset`], ignoring persisted TUI prefs and runtime `no_color`.
     pub fn matching_preset(&self) -> Option<Preset> {
-        let Self {
-            rows,
-            style,
-            theme,
-            separator,
-            glyph_mode,
-            responsive,
-            bar_length,
-            speed_warn_threshold,
-            stack_with_default,
-            speed_mode,
-            ctx_remaining,
-            smart_hide,
-            show_git_diff,
-            stats_metric: _,
-            conv_turn_sort: _,
-            conv_list_sort: _,
-            no_color: _,
-        } = self;
-        Preset::ALL.iter().copied().find(|p| {
-            let target = p.to_layout();
-            style == &target.style
-                && theme == &target.theme
-                && separator == &target.separator
-                && glyph_mode == &target.glyph_mode
-                && responsive == &target.responsive
-                && bar_length == &target.bar_length
-                && speed_warn_threshold.to_bits() == target.speed_warn_threshold.to_bits()
-                && stack_with_default == &target.stack_with_default
-                && speed_mode == &target.speed_mode
-                && ctx_remaining == &target.ctx_remaining
-                && smart_hide == &target.smart_hide
-                && show_git_diff == &target.show_git_diff
-                && rows == &target.rows
-        })
+        let mut normalized = self.clone();
+        normalized.stats_metric = None;
+        normalized.conv_turn_sort = None;
+        normalized.conv_list_sort = None;
+        normalized.no_color = false;
+        Preset::ALL
+            .iter()
+            .copied()
+            .find(|p| p.to_layout() == normalized)
     }
 }
 
@@ -721,6 +634,14 @@ pub fn load_tui_prefs(path: &Path) -> TuiPrefs {
         })
 }
 
+fn update_opt<T: PartialEq>(slot: &mut Option<T>, val: Option<T>) -> bool {
+    let Some(v) = val.filter(|v| slot.as_ref() != Some(v)) else {
+        return false;
+    };
+    *slot = Some(v);
+    true
+}
+
 /// Persists changed `stats`/`conversations` TUI preferences into `config.json`
 /// without disturbing layout settings or clobbering corrupt files.
 pub fn save_tui_prefs(
@@ -734,35 +655,20 @@ pub fn save_tui_prefs(
         Err(err) if err.kind() == io::ErrorKind::NotFound => LayoutConfig::default(),
         Err(_) => return Ok(()),
     };
-    let mut changed = false;
-    if let Some(m) = metric {
-        if cfg.stats_metric != Some(m) {
-            cfg.stats_metric = Some(m);
-            changed = true;
-        }
+    let changed = update_opt(&mut cfg.stats_metric, metric)
+        | update_opt(&mut cfg.conv_turn_sort, turn_sort)
+        | update_opt(&mut cfg.conv_list_sort, conv_sort);
+    if changed {
+        save_layout_config(path, &cfg)?;
     }
-    if let Some(ts) = turn_sort {
-        if cfg.conv_turn_sort != Some(ts) {
-            cfg.conv_turn_sort = Some(ts);
-            changed = true;
-        }
-    }
-    if let Some(cs) = conv_sort {
-        if cfg.conv_list_sort != Some(cs) {
-            cfg.conv_list_sort = Some(cs);
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(());
-    }
-    save_layout_config(path, &cfg)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use super::super::prefs::{ConversationSortField, SortDir, TurnSortField};
     use super::*;
 
     #[test]
@@ -799,34 +705,19 @@ mod tests {
 
     #[test]
     fn normalize_resets_invalid_speed_warn_threshold() {
-        let mut cfg = LayoutConfig::preset_minimal();
-        cfg.speed_warn_threshold = f64::NAN;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
-
-        cfg.speed_warn_threshold = f64::INFINITY;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
-
-        cfg.speed_warn_threshold = f64::NEG_INFINITY;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
-
-        cfg.speed_warn_threshold = -1.0;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, DEFAULT_SPEED_WARN_THRESHOLD);
-
-        cfg.speed_warn_threshold = 0.0;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, 0.0);
-
-        cfg.speed_warn_threshold = 35.5;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, 35.5);
-
-        cfg.speed_warn_threshold = 500.0;
-        cfg.normalize();
-        assert_eq!(cfg.speed_warn_threshold, MAX_SPEED_WARN_THRESHOLD);
+        let norm = |v| {
+            let mut cfg = LayoutConfig::preset_minimal();
+            cfg.speed_warn_threshold = v;
+            cfg.normalize();
+            cfg.speed_warn_threshold
+        };
+        assert_eq!(norm(f64::NAN), DEFAULT_SPEED_WARN_THRESHOLD);
+        assert_eq!(norm(f64::INFINITY), DEFAULT_SPEED_WARN_THRESHOLD);
+        assert_eq!(norm(f64::NEG_INFINITY), DEFAULT_SPEED_WARN_THRESHOLD);
+        assert_eq!(norm(-1.0), DEFAULT_SPEED_WARN_THRESHOLD);
+        assert_eq!(norm(0.0), 0.0);
+        assert_eq!(norm(35.5), 35.5);
+        assert_eq!(norm(500.0), MAX_SPEED_WARN_THRESHOLD);
     }
 
     #[test]
@@ -856,8 +747,6 @@ mod tests {
 
     #[test]
     fn tui_prefs_persist_without_breaking_presets_custom_layout_or_corrupt_files() {
-        use super::super::prefs::{ConversationSortField, SortDir, TurnSortField};
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
 
@@ -868,14 +757,14 @@ mod tests {
             initial.turn_sort,
             TurnSort {
                 field: TurnSortField::Turn,
-                dir: SortDir::Asc,
+                dir: SortDir::Asc
             }
         );
         assert_eq!(
             initial.conv_sort,
             ConversationSort {
                 field: ConversationSortField::Modified,
-                dir: SortDir::Desc,
+                dir: SortDir::Desc
             }
         );
 
@@ -895,13 +784,13 @@ mod tests {
         )
         .unwrap();
         let loaded = load_tui_prefs(&path);
-        assert_eq!(loaded.metric, StatsMetric::Cost, "saved metric");
-        assert_eq!(loaded.turn_sort, cost_desc, "saved turn sort");
-        assert_eq!(loaded.conv_sort, turns_asc, "saved conv sort");
+        assert_eq!(
+            (loaded.metric, loaded.turn_sort, loaded.conv_sort),
+            (StatsMetric::Cost, cost_desc, turns_asc)
+        );
         assert_eq!(
             load_layout_config(&path).matching_preset(),
-            Some(Preset::Full),
-            "layout preset preserved"
+            Some(Preset::Full)
         );
 
         // Preserves custom layout settings when updating preferences.
@@ -916,31 +805,30 @@ mod tests {
         )
         .unwrap();
         let reloaded = load_layout_config(&path);
-        assert_eq!(reloaded.style, VisualStyle::Powerline, "powerline style");
-        assert_eq!(reloaded.bar_length, 12, "custom bar length");
         assert_eq!(
-            reloaded.stats_metric,
-            Some(StatsMetric::InputOutput),
-            "updated metric"
+            (
+                reloaded.style,
+                reloaded.bar_length,
+                reloaded.stats_metric,
+                reloaded.conv_turn_sort,
+                reloaded.conv_list_sort
+            ),
+            (
+                VisualStyle::Powerline,
+                12,
+                Some(StatsMetric::InputOutput),
+                Some(cost_desc),
+                Some(turns_asc)
+            )
         );
-        assert_eq!(reloaded.conv_turn_sort, Some(cost_desc), "turn sort kept");
-        assert_eq!(reloaded.conv_list_sort, Some(turns_asc), "conv sort kept");
 
         // Legacy removed `"steps:asc"` sort in config.json degrades safely to default.
         let legacy_steps = fs::read_to_string(&path)
             .unwrap()
             .replace("\"turns:asc\"", "\"steps:asc\"");
         fs::write(&path, legacy_steps).unwrap();
-        let legacy_cfg = load_layout_config(&path);
-        assert_eq!(
-            legacy_cfg.conv_list_sort, None,
-            "legacy steps sort is ignored without invalidating config.json"
-        );
-        assert_eq!(
-            load_tui_prefs(&path).conv_sort,
-            ConversationSort::default(),
-            "legacy steps sort falls back to default"
-        );
+        assert_eq!(load_layout_config(&path).conv_list_sort, None);
+        assert_eq!(load_tui_prefs(&path).conv_sort, ConversationSort::default());
 
         // Legacy/unknown persisted values degrade safely to defaults without discarding layout settings.
         let raw = fs::read_to_string(&path)
@@ -949,14 +837,18 @@ mod tests {
             .replace("\"cost:desc\"", "\"nonexistent:desc\"")
             .replace("\"steps:asc\"", "\"badfield:asc\"");
         fs::write(&path, raw).unwrap();
-        let degraded_cfg = load_layout_config(&path);
-        assert_eq!(degraded_cfg.style, VisualStyle::Powerline);
-        assert_eq!(degraded_cfg.bar_length, 12);
-        assert_eq!(degraded_cfg.stats_metric, None);
-        assert_eq!(degraded_cfg.conv_turn_sort, None);
-        assert_eq!(degraded_cfg.conv_list_sort, None);
-        let degraded = load_tui_prefs(&path);
-        assert_eq!(degraded, TuiPrefs::default());
+        let degraded = load_layout_config(&path);
+        assert_eq!(
+            (
+                degraded.style,
+                degraded.bar_length,
+                degraded.stats_metric,
+                degraded.conv_turn_sort,
+                degraded.conv_list_sort
+            ),
+            (VisualStyle::Powerline, 12, None, None, None)
+        );
+        assert_eq!(load_tui_prefs(&path), TuiPrefs::default());
 
         // Corrupt config file is left untouched rather than clobbered.
         fs::write(&path, "{broken").unwrap();
@@ -999,7 +891,6 @@ mod tests {
 
         let link_cfg = dir.path().join("config.json");
         symlink(&real_cfg, &link_cfg).unwrap();
-
         assert_eq!(load_layout_config(&link_cfg), expected);
     }
 }

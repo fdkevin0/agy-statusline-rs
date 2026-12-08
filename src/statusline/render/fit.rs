@@ -1,30 +1,13 @@
 //! Responsive width measurement, spacer group splitting, and staged compaction.
 
+use std::cmp::Reverse;
+
 use crate::sys::fmt::truncate_to_width;
 
 use super::emit::StyleGeometry;
 use super::{CompactStage, Segment};
 
-const COMPACT_STAGES: &[CompactStage] = &[
-    CompactStage::VcsDropDiff,
-    CompactStage::VcsTruncate,
-    CompactStage::SubagentsDropLabel,
-    CompactStage::CostStripSuffix,
-    CompactStage::SpeedStripRetry,
-    CompactStage::QuotaStripReset,
-    CompactStage::CtxDropLimit,
-    CompactStage::CtxCollapseBar,
-    CompactStage::ModelAbbreviate,
-    CompactStage::ModelDropEffort,
-    CompactStage::ModelTruncate,
-    CompactStage::AccountDropDomain,
-    CompactStage::TitleTruncate,
-];
-
 fn groups_visible_width(groups: &[Vec<Segment>], geom: StyleGeometry) -> usize {
-    if groups.is_empty() {
-        return 0;
-    }
     let sum: usize = groups.iter().map(|g| geom.slice_visible_width(g)).sum();
     sum + groups.len().saturating_sub(1)
 }
@@ -35,8 +18,7 @@ pub(super) fn split_into_groups(segs: Vec<Segment>) -> Vec<Vec<Segment>> {
     for seg in segs {
         if seg.is_spacer {
             if !cur.is_empty() {
-                groups.push(cur);
-                cur = Vec::new();
+                groups.push(std::mem::take(&mut cur));
             }
         } else {
             cur.push(seg);
@@ -66,53 +48,44 @@ pub(super) fn fit_row_groups(
     }
 
     // Apply structured per-segment compaction fallbacks in priority order.
-    for &stage in COMPACT_STAGES {
-        for group in &mut groups {
-            for seg in group {
-                seg.apply_compaction(stage);
-            }
+    for &stage in CompactStage::ALL {
+        for seg in groups.iter_mut().flatten() {
+            seg.apply_compaction(stage);
         }
         if groups_visible_width(&groups, geom) <= limit {
             return groups;
         }
     }
 
-    // Priority-based widget drop and final single-segment truncation.
-    while groups_visible_width(&groups, geom) > limit {
-        let total_segs: usize = groups.iter().map(Vec::len).sum();
-        if total_segs <= 1 {
+    // Priority-based widget drop (breaking ties right-to-left) and final single-segment truncation.
+    while groups_visible_width(&groups, geom) > limit
+        && groups.iter().map(Vec::len).sum::<usize>() > 1
+    {
+        let Some((gi, si)) = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(gi, g)| {
+                g.iter()
+                    .enumerate()
+                    .map(move |(si, s)| (gi, si, s.widget.priority()))
+            })
+            .min_by_key(|&(gi, si, p)| (p, Reverse((gi, si))))
+            .map(|(gi, si, _)| (gi, si))
+        else {
             break;
-        }
-        let mut drop_pos: Option<(usize, usize, u8)> = None;
-        for (gi, g) in groups.iter().enumerate() {
-            for (si, seg) in g.iter().enumerate() {
-                let p = seg.widget.priority();
-                let replace = match drop_pos {
-                    None => true,
-                    Some((_, _, best_p)) => p <= best_p,
-                };
-                if replace {
-                    drop_pos = Some((gi, si, p));
-                }
-            }
-        }
-        if let Some((gi, si, _)) = drop_pos {
-            groups[gi].remove(si);
-            if groups[gi].is_empty() {
-                groups.remove(gi);
-            }
-        } else {
-            break;
+        };
+        groups[gi].remove(si);
+        if groups[gi].is_empty() {
+            groups.remove(gi);
         }
     }
 
     if groups_visible_width(&groups, geom) > limit && groups.len() == 1 && groups[0].len() == 1 {
-        let overhead = geom.pad_per_seg + geom.slice_trail_w;
-        let text_budget = limit.saturating_sub(overhead);
-        if text_budget == 0 {
+        let budget = limit.saturating_sub(geom.pad_per_seg + geom.slice_trail_w);
+        if budget == 0 {
             groups.clear();
         } else {
-            groups[0][0].text = truncate_to_width(&groups[0][0].text, text_budget, ellipsis);
+            groups[0][0].text = truncate_to_width(&groups[0][0].text, budget, ellipsis);
         }
     }
 

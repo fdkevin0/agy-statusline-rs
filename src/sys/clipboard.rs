@@ -34,23 +34,14 @@ impl ClipboardOutcome {
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(BASE64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(BASE64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(BASE64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(BASE64_TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        let ch = |shift: u32| BASE64_TABLE[((n >> shift) & 0x3f) as usize] as char;
+        out.push(ch(18));
+        out.push(ch(12));
+        out.push(if chunk.len() > 1 { ch(6) } else { '=' });
+        out.push(if chunk.len() > 2 { ch(0) } else { '=' });
     }
     out
 }
@@ -65,52 +56,32 @@ pub(crate) fn osc52_sequence(text: &str, in_tmux: bool) -> String {
     }
 }
 
-fn try_run_clipboard_cmd(bin: &'static str, args: &[&str], text: &str) -> bool {
-    let Ok(path) = which::which(bin) else {
-        return false;
-    };
-    let mut cmd = Command::new(path);
-    cmd.args(args);
-    run_command_stdin_bounded(&mut cmd, text.as_bytes(), CLIPBOARD_CMD_TIMEOUT)
-        .is_ok_and(|status| status.success())
-}
-
 fn try_native_clipboard(text: &str) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
-    {
-        if try_run_clipboard_cmd("pbcopy", &[], text) {
-            return Some("pbcopy");
-        }
-        None
-    }
+    const BACKENDS: &[(Option<&str>, &str, &[&str])] = &[(None, "pbcopy", &[])];
     #[cfg(target_os = "windows")]
-    {
-        if try_run_clipboard_cmd("clip.exe", &[], text) {
-            return Some("clip.exe");
-        }
-        None
-    }
+    const BACKENDS: &[(Option<&str>, &str, &[&str])] = &[(None, "clip.exe", &[])];
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if has_wayland && try_run_clipboard_cmd("wl-copy", &["--type", "text/plain"], text) {
-            return Some("wl-copy");
-        }
-        let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        if has_x11 {
-            if try_run_clipboard_cmd("xclip", &["-selection", "clipboard"], text) {
-                return Some("xclip");
-            }
-            if try_run_clipboard_cmd("xsel", &["--clipboard", "--input"], text) {
-                return Some("xsel");
-            }
-        }
-        let is_wsl = env::var_os("WSL_DISTRO_NAME").is_some_and(|v| !v.is_empty());
-        if is_wsl && try_run_clipboard_cmd("clip.exe", &[], text) {
-            return Some("clip.exe");
-        }
-        None
-    }
+    const BACKENDS: &[(Option<&str>, &str, &[&str])] = &[
+        (
+            Some("WAYLAND_DISPLAY"),
+            "wl-copy",
+            &["--type", "text/plain"],
+        ),
+        (Some("DISPLAY"), "xclip", &["-selection", "clipboard"]),
+        (Some("DISPLAY"), "xsel", &["--clipboard", "--input"]),
+        (Some("WSL_DISTRO_NAME"), "clip.exe", &[]),
+    ];
+
+    BACKENDS.iter().find_map(|&(env_var, bin, args)| {
+        let active = env_var.is_none_or(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
+        let path = active.then(|| which::which(bin).ok()).flatten()?;
+        let mut cmd = Command::new(path);
+        cmd.args(args);
+        run_command_stdin_bounded(&mut cmd, text.as_bytes(), CLIPBOARD_CMD_TIMEOUT)
+            .is_ok_and(|s| s.success())
+            .then_some(bin)
+    })
 }
 
 /// Copies `text` to the clipboard using both OSC 52 (written to `terminal_out`) and any

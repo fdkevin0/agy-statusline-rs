@@ -1,83 +1,114 @@
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
-
 use super::*;
 use crate::stats::query::ModelScope;
-use crate::stats::scan::{UsageEvent, UsageSource};
-use crate::stats::SqliteStats;
-use crate::sys::time::unix_day_from_civil_date;
+use crate::stats::test_util::{
+    buf_text, click, click_rect, hit_rect, mouse, rclick_rect, rect_text, sample_dashboard_dataset,
+    test_term, ASCII_PAL, PLAIN_PAL,
+};
+use crate::stats::{QuotaPoolReport, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport};
 
-fn test_dataset() -> StatsDataset {
-    let d1 = unix_day_from_civil_date("2026-11-19".parse().unwrap());
-    let d2 = unix_day_from_civil_date("2026-11-20".parse().unwrap());
-    StatsDataset::for_tests(
-        d2,
-        "2026-11-20",
-        "UTC+08:00",
-        "2026-11-20",
-        Some("2026-11-19".to_string()),
-        SqliteStats::default(),
-        true,
-        false,
-        vec![
-            UsageEvent {
-                source: UsageSource::Cli,
-                local_day: d1,
-                model_group: "Gemini 4 Neon".to_string(),
-                pricing_key: Some("gemini-4-neon".to_string()),
-                input_tokens: 20_000,
-                cache_read_tokens: 80_000,
-                cache_write_tokens: 5_000,
-                output_tokens: 4_000,
-                thinking_tokens: 2_000,
-                total_tokens: 109_000,
-                cost_usd: Some(1.50),
-                decode_speed: Some(180.0),
-                ttft_secs: Some(1.2),
-            },
-            UsageEvent {
-                source: UsageSource::Cli,
-                local_day: d2,
-                model_group: "Gemini 4 Hydrogen".to_string(),
-                pricing_key: Some("gemini-4-hydrogen".to_string()),
-                input_tokens: 5_000,
-                cache_read_tokens: 45_000,
-                cache_write_tokens: 0,
-                output_tokens: 1_000,
-                thinking_tokens: 400,
-                total_tokens: 51_000,
-                cost_usd: Some(0.25),
-                decode_speed: Some(320.0),
-                ttft_secs: Some(0.6),
-            },
-        ],
-    )
+fn make_screen_with(ds: StatsDataset, days: Option<u32>, metric: StatsMetric) -> DashboardScreen {
+    let mut screen = DashboardScreen::init(days, metric);
+    screen.dataset = Some(ds);
+    screen.loading = false;
+    screen.view_dirty = true;
+    screen.poll_scan();
+    screen
+}
+
+fn make_screen(ds: StatsDataset) -> DashboardScreen {
+    make_screen_with(ds, None, StatsMetric::Total)
+}
+
+fn draw_screen(
+    term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    screen: &mut DashboardScreen,
+    pal: &Palette,
+) -> String {
+    term.draw(|frame| screen.draw(frame, pal)).unwrap();
+    buf_text(term.backend().buffer())
 }
 
 fn render_buffer_text(width: u16, height: u16, metric: StatsMetric, ascii: bool) -> String {
-    let ds = test_dataset();
-    let mut st = StatsTuiState::new(None, metric);
-    let mut tables = DashboardTables::default();
-    st.finish_scan(None);
-    let view = ds.compute_view(st.query(), None);
-    st.sync_with_view(&view);
-    let pal = Palette {
-        no_color: true,
-        ascii,
-    };
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal
-        .draw(|frame| {
-            draw_stats_ui(frame, &st, &mut tables, Some(&ds), Some(&view), &pal);
-        })
-        .unwrap();
-    terminal
-        .backend()
-        .buffer()
-        .content()
+    let mut screen = make_screen_with(sample_dashboard_dataset(false), None, metric);
+    let pal = if ascii { ASCII_PAL } else { PLAIN_PAL };
+    let mut term = test_term(width, height);
+    draw_screen(&mut term, &mut screen, &pal)
+}
+
+fn press(screen: &mut DashboardScreen, code: KeyCode) -> ScreenAction {
+    screen.handle_key(code, KeyModifiers::NONE, 36)
+}
+
+fn daily_hdr_rect(screen: &DashboardScreen, col: DailyCol) -> Rect {
+    let c = screen
+        .hit_map
+        .daily_headers
+        .cols
         .iter()
-        .map(ratatui::buffer::Cell::symbol)
-        .collect()
+        .find(|c| c.col == col)
+        .copied()
+        .unwrap();
+    Rect::new(c.x0, screen.hit_map.daily_headers.y, c.x1 - c.x0, 1)
+}
+
+fn qwin(label: &str, remaining_pct: f64, reset: &str) -> QuotaWindowReport {
+    QuotaWindowReport {
+        label: label.to_string(),
+        remaining_pct,
+        reset_compact: Some(reset.to_string()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn keyboard_controls_switch_metrics_range_sort_and_model_filter() {
+    let mut screen = make_screen_with(
+        sample_dashboard_dataset(false),
+        Some(10),
+        StatsMetric::Total,
+    );
+
+    assert_eq!(
+        screen.range_options,
+        vec![
+            RangePreset::Days(7),
+            RangePreset::Days(10),
+            RangePreset::Days(14),
+            RangePreset::Days(30),
+            RangePreset::Days(90),
+            RangePreset::All,
+        ]
+    );
+    assert_eq!(screen.query.range, RangePreset::Days(10));
+
+    press(&mut screen, KeyCode::Char('2'));
+    assert_eq!(screen.query.metric, StatsMetric::Cost);
+    press(&mut screen, KeyCode::Char('4'));
+    assert_eq!(screen.query.metric, StatsMetric::Output);
+    press(&mut screen, KeyCode::Char(']'));
+    assert_eq!(screen.query.metric, StatsMetric::Turns);
+
+    press(&mut screen, KeyCode::Char('s'));
+    assert_eq!(screen.query.sort, DailySort::DateAsc);
+    press(&mut screen, KeyCode::Char('s'));
+    assert_eq!(screen.query.sort, DailySort::MetricDesc);
+    press(&mut screen, KeyCode::Char('s'));
+    assert_eq!(screen.query.sort, DailySort::CacheHitAsc);
+    press(&mut screen, KeyCode::Char('s'));
+    assert_eq!(screen.query.sort, DailySort::DateDesc);
+
+    press(&mut screen, KeyCode::Down);
+    assert_eq!(screen.daily_idx, 1);
+    assert_eq!(screen.selected_date.as_deref(), Some("2026-11-19"));
+    screen.poll_scan();
+
+    press(&mut screen, KeyCode::Tab);
+    assert_eq!(screen.active_pane, StatsPane::Models);
+    press(&mut screen, KeyCode::Enter);
+    assert_eq!(screen.query.model_filter.as_deref(), Some("Gemini 4 Neon"));
+    assert_eq!(press(&mut screen, KeyCode::Esc), ScreenAction::Continue);
+    assert_eq!(screen.query.model_filter, None);
+    assert_eq!(press(&mut screen, KeyCode::Esc), ScreenAction::Quit);
 }
 
 #[test]
@@ -104,197 +135,69 @@ fn tui_renders_wide_medium_and_compact_dashboards_with_cache_rates() {
 
 #[test]
 fn dashboard_handles_mouse_wheel_pane_clicks_and_offset_recovery() {
-    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    };
-    let ds = test_dataset();
-    let mut screen = DashboardScreen {
-        state: StatsTuiState::new(None, StatsMetric::Total),
-        dataset: Some(ds),
-        view: None,
-        tables: DashboardTables::default(),
-        hit_map: DashboardHitMap::default(),
-        pending_scan: None,
-    };
-    screen.state.finish_scan(None);
-    screen.poll_scan();
-    *screen.tables.models.offset_mut() = 10;
+    let mut screen = make_screen(sample_dashboard_dataset(false));
+    *screen.models_table.offset_mut() = 10;
 
-    let pal = Palette {
-        no_color: true,
-        ascii: false,
-    };
-    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
-    terminal.draw(|frame| screen.draw(frame, &pal)).unwrap();
-    assert_eq!(screen.tables.models.offset(), 0);
+    let mut term = test_term(120, 36);
+    draw_screen(&mut term, &mut screen, &PLAIN_PAL);
+    assert_eq!(screen.models_table.offset(), 0);
 
-    let daily_x = screen.hit_map.daily.pane.x + 4;
-    let daily_y = screen.hit_map.daily.data_y0;
-    screen.handle_mouse(mouse(MouseEventKind::ScrollDown, daily_x, daily_y), 36);
-    assert_eq!(screen.state.daily_idx(), 1);
-
-    screen.handle_mouse(
-        mouse(MouseEventKind::Down(MouseButton::Left), daily_x, daily_y),
-        36,
+    let (daily_x, daily_y) = (
+        screen.hit_map.daily.pane.x + 4,
+        screen.hit_map.daily.data_y0,
     );
-    assert_eq!(screen.state.daily_idx(), 0);
+    screen.handle_mouse(mouse(MouseEventKind::ScrollDown, daily_x, daily_y), 36);
+    assert_eq!(screen.daily_idx, 1);
+    screen.handle_mouse(click(daily_x, daily_y), 36);
+    assert_eq!(screen.daily_idx, 0);
 
     let models_x = screen.hit_map.models.pane.x + 3;
-    screen.handle_mouse(
-        mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            models_x,
-            screen.hit_map.models.pane.y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.query().model_scope, ModelScope::Window);
+    screen.handle_mouse(click(models_x, screen.hit_map.models.pane.y), 36);
+    assert_eq!(screen.query.model_scope, ModelScope::Window);
 
     let model0_y = screen.hit_map.models.data_y0;
-    screen.handle_mouse(
-        mouse(MouseEventKind::Down(MouseButton::Left), models_x, model0_y),
-        36,
-    );
-    assert_eq!(screen.state.active_pane(), StatsPane::Models);
-    assert!(screen.state.query().model_filter.is_none());
-    screen.handle_mouse(
-        mouse(MouseEventKind::Down(MouseButton::Left), models_x, model0_y),
-        36,
-    );
-    assert!(screen.state.query().model_filter.is_some());
+    screen.handle_mouse(click(models_x, model0_y), 36);
+    assert_eq!(screen.active_pane, StatsPane::Models);
+    assert!(screen.query.model_filter.is_none());
+    screen.handle_mouse(click(models_x, model0_y), 36);
+    assert!(screen.query.model_filter.is_some());
 }
 
 #[test]
 fn dashboard_mouse_clicks_controls_heatmap_headers_and_footer() {
-    let m = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    };
-    let rect_text = |buf: &ratatui::buffer::Buffer, r: Rect| -> String {
-        (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect()
-    };
-    let d1 = unix_day_from_civil_date("2026-11-19".parse().unwrap());
-    let d2 = unix_day_from_civil_date("2026-11-20".parse().unwrap());
-    let ds = StatsDataset::for_tests(
-        d2,
-        "2026-11-20",
-        "UTC+08:00",
-        "2026-11-20",
-        Some("2026-11-19".to_string()),
-        SqliteStats::default(),
-        true,
-        true,
-        vec![
-            UsageEvent {
-                source: UsageSource::Cli,
-                local_day: d1,
-                model_group: "Gemini 4 Neon".to_string(),
-                pricing_key: Some("gemini-4-neon".to_string()),
-                input_tokens: 20_000,
-                cache_read_tokens: 80_000,
-                cache_write_tokens: 5_000,
-                output_tokens: 4_000,
-                thinking_tokens: 2_000,
-                total_tokens: 109_000,
-                cost_usd: Some(1.50),
-                decode_speed: Some(180.0),
-                ttft_secs: Some(1.2),
-            },
-            UsageEvent {
-                source: UsageSource::Desktop,
-                local_day: d2,
-                model_group: "Gemini 4 Hydrogen".to_string(),
-                pricing_key: Some("gemini-4-hydrogen".to_string()),
-                input_tokens: 5_000,
-                cache_read_tokens: 45_000,
-                cache_write_tokens: 0,
-                output_tokens: 1_000,
-                thinking_tokens: 400,
-                total_tokens: 51_000,
-                cost_usd: Some(0.25),
-                decode_speed: Some(320.0),
-                ttft_secs: Some(0.6),
-            },
-        ],
-    );
-    let mut screen = DashboardScreen {
-        state: StatsTuiState::new(None, StatsMetric::Total),
-        dataset: Some(ds),
-        view: None,
-        tables: DashboardTables::default(),
-        hit_map: DashboardHitMap::default(),
-        pending_scan: None,
-    };
-    screen.state.finish_scan(None);
-    screen.poll_scan();
-    let pal = Palette {
-        no_color: true,
-        ascii: false,
-    };
-    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
-    terminal.draw(|frame| screen.draw(frame, &pal)).unwrap();
+    let mut screen = make_screen(sample_dashboard_dataset(true));
+    let mut term = test_term(120, 36);
+    draw_screen(&mut term, &mut screen, &PLAIN_PAL);
 
     // Top control bar: Metric pill, Range pill, Source filter pill.
-    let cost_pill = screen
-        .hit_map
-        .controls
-        .find(|c| *c == DashboardClick::Metric(StatsMetric::Cost))
-        .unwrap();
-    assert!(rect_text(terminal.backend().buffer(), cost_pill).contains("2:Cost ($)"));
+    let cost_pill = hit_rect(
+        &screen.hit_map.controls,
+        DashboardCmd::Metric(StatsMetric::Cost),
+    );
+    assert!(rect_text(term.backend().buffer(), cost_pill).contains("2:Cost ($)"));
     assert_eq!(
-        screen.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                cost_pill.x + 1,
-                cost_pill.y
-            ),
-            36,
-        ),
-        StatsAction::Continue
+        screen.handle_mouse(click_rect(cost_pill), 36),
+        ScreenAction::Continue
     );
-    assert_eq!(screen.state.query().metric, StatsMetric::Cost);
+    assert_eq!(screen.query.metric, StatsMetric::Cost);
 
-    let range_7d = screen
-        .hit_map
-        .controls
-        .find(|c| *c == DashboardClick::Range(RangePreset::Days(7)))
-        .unwrap();
-    assert_eq!(rect_text(terminal.backend().buffer(), range_7d), "7d");
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            range_7d.x,
-            range_7d.y,
-        ),
-        36,
+    let range_7d = hit_rect(
+        &screen.hit_map.controls,
+        DashboardCmd::Range(RangePreset::Days(7)),
     );
-    assert_eq!(screen.state.query().range, RangePreset::Days(7));
+    assert_eq!(rect_text(term.backend().buffer(), range_7d), "7d");
+    screen.handle_mouse(click(range_7d.x, range_7d.y), 36);
+    assert_eq!(screen.query.range, RangePreset::Days(7));
 
-    let src_pill = screen
-        .hit_map
-        .controls
-        .find(|c| *c == DashboardClick::CycleSource)
-        .unwrap();
-    assert!(rect_text(terminal.backend().buffer(), src_pill).contains("Src:All"));
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            src_pill.x + 1,
-            src_pill.y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.query().source_filter, SourceFilter::Cli);
-    screen.state.cycle_source();
-    screen.state.cycle_source();
-    assert_eq!(screen.state.query().source_filter, SourceFilter::All);
+    let src_pill = hit_rect(&screen.hit_map.controls, DashboardCmd::CycleSource);
+    assert!(rect_text(term.backend().buffer(), src_pill).contains("Src:All"));
+    screen.handle_mouse(click_rect(src_pill), 36);
+    assert_eq!(screen.query.source_filter, SourceFilter::Cli);
+    screen.apply_cmd(DashboardCmd::CycleSource, 36);
+    screen.apply_cmd(DashboardCmd::CycleSource, 36);
+    assert_eq!(screen.query.source_filter, SourceFilter::All);
     screen.poll_scan();
-    terminal.draw(|frame| screen.draw(frame, &pal)).unwrap();
+    draw_screen(&mut term, &mut screen, &PLAIN_PAL);
 
     // Heatmap cell click selects exact date 2026-11-19.
     let hm_cell = screen
@@ -304,200 +207,68 @@ fn dashboard_mouse_clicks_controls_heatmap_headers_and_footer() {
         .find(|c| c.date == "2026-11-19")
         .unwrap()
         .rect;
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            hm_cell.x,
-            hm_cell.y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.selected_date(), Some("2026-11-19"));
-    assert_eq!(screen.state.daily_idx(), 1);
+    screen.handle_mouse(click(hm_cell.x, hm_cell.y), 36);
+    assert_eq!(screen.selected_date.as_deref(), Some("2026-11-19"));
+    assert_eq!(screen.daily_idx, 1);
 
     // Daily table sortable column headers: Date, Cache%, Metric.
-    let hdr_y = screen.hit_map.daily_headers.y;
-    let date_hdr = screen
-        .hit_map
-        .daily_headers
-        .cols
-        .iter()
-        .find(|c| c.col == DailyCol::Date)
-        .copied()
-        .unwrap();
-    assert!(rect_text(
-        terminal.backend().buffer(),
-        Rect::new(date_hdr.x0, hdr_y, date_hdr.x1 - date_hdr.x0, 1)
-    )
-    .contains("Date"));
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            date_hdr.x0 + 1,
-            hdr_y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.query().sort, DailySort::DateAsc);
+    let date_hdr = daily_hdr_rect(&screen, DailyCol::Date);
+    assert!(rect_text(term.backend().buffer(), date_hdr).contains("Date"));
+    screen.handle_mouse(click_rect(date_hdr), 36);
+    assert_eq!(screen.query.sort, DailySort::DateAsc);
 
-    let hit_hdr = screen
-        .hit_map
-        .daily_headers
-        .cols
-        .iter()
-        .find(|c| c.col == DailyCol::CacheHit)
-        .copied()
-        .unwrap();
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            hit_hdr.x0 + 1,
-            hdr_y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.query().sort, DailySort::CacheHitAsc);
+    screen.handle_mouse(click_rect(daily_hdr_rect(&screen, DailyCol::CacheHit)), 36);
+    assert_eq!(screen.query.sort, DailySort::CacheHitAsc);
 
-    let metric_hdr = screen
-        .hit_map
-        .daily_headers
-        .cols
-        .iter()
-        .find(|c| c.col == DailyCol::Metric)
-        .copied()
-        .unwrap();
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            metric_hdr.x0 + 1,
-            hdr_y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.query().sort, DailySort::MetricDesc);
+    screen.handle_mouse(click_rect(daily_hdr_rect(&screen, DailyCol::Metric)), 36);
+    assert_eq!(screen.query.sort, DailySort::MetricDesc);
 
     // Cross-filter model and clear via top-bar yellow dismiss pill.
-    let view_ref = screen.view.clone().unwrap();
-    screen.state.toggle_model_filter(0, &view_ref);
-    assert!(screen.state.query().model_filter.is_some());
+    screen.toggle_model_filter(0);
+    assert!(screen.query.model_filter.is_some());
     screen.poll_scan();
-    terminal.draw(|frame| screen.draw(frame, &pal)).unwrap();
-    let clear_pill = screen
-        .hit_map
-        .controls
-        .find(|c| *c == DashboardClick::ClearModelFilter)
-        .unwrap();
-    assert!(rect_text(terminal.backend().buffer(), clear_pill).contains("×"));
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            clear_pill.x + 1,
-            clear_pill.y,
-        ),
-        36,
-    );
-    assert_eq!(screen.state.query().model_filter, None);
+    draw_screen(&mut term, &mut screen, &PLAIN_PAL);
+    let clear_pill = hit_rect(&screen.hit_map.controls, DashboardCmd::ClearModelFilter);
+    assert!(rect_text(term.backend().buffer(), clear_pill).contains("×"));
+    screen.handle_mouse(click_rect(clear_pill), 36);
+    assert_eq!(screen.query.model_filter, None);
 
     // Footer actions: OpenConversations, ToggleHeatmap, Refresh, Quit.
     screen.poll_scan();
-    terminal.draw(|frame| screen.draw(frame, &pal)).unwrap();
-    let convs_btn = screen
-        .hit_map
-        .footer
-        .find(|c| *c == DashboardClick::OpenConversations)
-        .unwrap();
-    assert_eq!(rect_text(terminal.backend().buffer(), convs_btn), "c Convs");
+    draw_screen(&mut term, &mut screen, &PLAIN_PAL);
+    let convs_btn = hit_rect(&screen.hit_map.footer, DashboardCmd::OpenConversations);
+    assert_eq!(rect_text(term.backend().buffer(), convs_btn), "c Convs");
     assert_eq!(
-        screen.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                convs_btn.x + 1,
-                convs_btn.y
-            ),
-            36,
-        ),
-        StatsAction::OpenConversations
+        screen.handle_mouse(click_rect(convs_btn), 36),
+        ScreenAction::OpenConversations
     );
-    let hm_btn = screen
-        .hit_map
-        .footer
-        .find(|c| *c == DashboardClick::ToggleHeatmap)
-        .unwrap();
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            hm_btn.x + 1,
-            hm_btn.y,
-        ),
-        36,
-    );
-    assert!(!screen.state.is_heatmap_visible(36));
-    let ref_btn = screen
-        .hit_map
-        .footer
-        .find(|c| *c == DashboardClick::Refresh)
-        .unwrap();
+    let hm_btn = hit_rect(&screen.hit_map.footer, DashboardCmd::ToggleHeatmap);
+    screen.handle_mouse(click_rect(hm_btn), 36);
+    assert!(!screen.is_heatmap_visible(36));
+    let ref_btn = hit_rect(&screen.hit_map.footer, DashboardCmd::Refresh);
     assert_eq!(
-        screen.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                ref_btn.x + 1,
-                ref_btn.y
-            ),
-            36,
-        ),
-        StatsAction::Refresh
+        screen.handle_mouse(click_rect(ref_btn), 36),
+        ScreenAction::Refresh
     );
-    let quit_btn = screen
-        .hit_map
-        .footer
-        .find(|c| *c == DashboardClick::Quit)
-        .unwrap();
+    let quit_btn = hit_rect(&screen.hit_map.footer, DashboardCmd::Quit);
     assert_eq!(
-        screen.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                quit_btn.x + 1,
-                quit_btn.y
-            ),
-            36,
-        ),
-        StatsAction::Quit
+        screen.handle_mouse(click_rect(quit_btn), 36),
+        ScreenAction::Quit
     );
 
     // Compact control bar: left-click cycles range forward, right-click cycles backward.
-    let mut narrow_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    narrow_term.draw(|frame| screen.draw(frame, &pal)).unwrap();
-    let compact_range = screen
-        .hit_map
-        .controls
-        .find(|c| *c == DashboardClick::CycleRange)
-        .unwrap();
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            compact_range.x + 1,
-            compact_range.y,
-        ),
-        24,
-    );
-    assert_eq!(screen.state.query().range, RangePreset::Days(14));
-    screen.handle_mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Right),
-            compact_range.x + 1,
-            compact_range.y,
-        ),
-        24,
-    );
-    assert_eq!(screen.state.query().range, RangePreset::Days(7));
+    let mut narrow_term = test_term(80, 24);
+    draw_screen(&mut narrow_term, &mut screen, &PLAIN_PAL);
+    let compact_range = hit_rect(&screen.hit_map.controls, DashboardCmd::CycleRange(1));
+    screen.handle_mouse(click_rect(compact_range), 24);
+    assert_eq!(screen.query.range, RangePreset::Days(14));
+    screen.handle_mouse(rclick_rect(compact_range), 24);
+    assert_eq!(screen.query.range, RangePreset::Days(7));
 }
 
 #[test]
 fn dashboard_renders_quota_strip_diagnostics_and_preserves_mouse_hit_alignment() {
-    use crate::stats::{QuotaPoolReport, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport};
-
-    let mut ds = test_dataset();
+    let mut ds = sample_dashboard_dataset(false);
     ds.quota = Some(StatsQuotaReport {
         source: "hub_rpc".to_string(),
         from_cache: false,
@@ -508,37 +279,17 @@ fn dashboard_renders_quota_strip_diagnostics_and_preserves_mouse_hit_alignment()
         pools: vec![
             QuotaPoolReport {
                 name: "Gemini".to_string(),
-                short_window: Some(QuotaWindowReport {
-                    label: "5h".to_string(),
-                    remaining_pct: 65.0,
-                    reset_compact: Some("2h10m".to_string()),
-                    ..Default::default()
-                }),
-                long_window: Some(QuotaWindowReport {
-                    label: "7d".to_string(),
-                    remaining_pct: 90.0,
-                    reset_compact: Some("4d".to_string()),
-                    ..Default::default()
-                }),
+                short_window: Some(qwin("5h", 65.0, "2h10m")),
+                long_window: Some(qwin("7d", 90.0, "4d")),
             },
             QuotaPoolReport {
                 name: "Argon".to_string(),
                 short_window: None,
-                long_window: Some(QuotaWindowReport {
-                    label: "argon".to_string(),
-                    remaining_pct: 55.0,
-                    reset_compact: Some("5d".to_string()),
-                    ..Default::default()
-                }),
+                long_window: Some(qwin("argon", 55.0, "5d")),
             },
             QuotaPoolReport {
                 name: "Claude/3P".to_string(),
-                short_window: Some(QuotaWindowReport {
-                    label: "3p 5h".to_string(),
-                    remaining_pct: 40.0,
-                    reset_compact: Some("1h".to_string()),
-                    ..Default::default()
-                }),
+                short_window: Some(qwin("3p 5h", 40.0, "1h")),
                 long_window: None,
             },
         ],
@@ -553,30 +304,9 @@ fn dashboard_renders_quota_strip_diagnostics_and_preserves_mouse_hit_alignment()
         ..Default::default()
     };
 
-    let mut screen = DashboardScreen {
-        state: StatsTuiState::new(None, StatsMetric::Total),
-        dataset: Some(ds),
-        view: None,
-        tables: DashboardTables::default(),
-        hit_map: DashboardHitMap::default(),
-        pending_scan: None,
-    };
-    screen.state.finish_scan(None);
-    screen.poll_scan();
-
-    let pal = Palette {
-        no_color: true,
-        ascii: false,
-    };
-    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
-    terminal.draw(|frame| screen.draw(frame, &pal)).unwrap();
-    let wide: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(ratatui::buffer::Cell::symbol)
-        .collect();
+    let mut screen = make_screen(ds);
+    let mut term = test_term(120, 36);
+    let wide = draw_screen(&mut term, &mut screen, &PLAIN_PAL);
     assert!(
         wide.contains("Quota (Ultra 20x · AI credits 1250 · live)"),
         "{wide}"
@@ -589,32 +319,18 @@ fn dashboard_renders_quota_strip_diagnostics_and_preserves_mouse_hit_alignment()
     assert!(wide.contains("Claude/3P 5h 40% (1h)"), "{wide}");
     assert!(wide.contains("2×429 1×503 (12s) · 2 cmp"), "{wide}");
 
-    // Verify mouse hit-testing remains aligned below the 3-row quota strip.
-    let m = |kind, column, row| MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    };
-    let daily_y = screen.hit_map.daily.data_y0 + 1;
-    let daily_x = screen.hit_map.daily.pane.x + 3;
-    screen.handle_mouse(
-        m(MouseEventKind::Down(MouseButton::Left), daily_x, daily_y),
-        36,
+    // Mouse hit-testing remains aligned below the 3-row quota strip.
+    let (daily_x, daily_y) = (
+        screen.hit_map.daily.pane.x + 3,
+        screen.hit_map.daily.data_y0 + 1,
     );
-    assert_eq!(screen.state.daily_idx(), 1);
-    assert_eq!(screen.state.selected_date(), Some("2026-11-19"));
+    screen.handle_mouse(click(daily_x, daily_y), 36);
+    assert_eq!(screen.daily_idx, 1);
+    assert_eq!(screen.selected_date.as_deref(), Some("2026-11-19"));
 
-    // Verify compact 80x24 viewport renders the 1-line borderless quota strip cleanly.
-    let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    narrow.draw(|frame| screen.draw(frame, &pal)).unwrap();
-    let compact: String = narrow
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(ratatui::buffer::Cell::symbol)
-        .collect();
+    // Compact 80x24 viewport renders the 1-line borderless quota strip cleanly.
+    let mut narrow = test_term(80, 24);
+    let compact = draw_screen(&mut narrow, &mut screen, &PLAIN_PAL);
     assert!(
         compact.contains("Quota Ultra 20x cr:1250 [live]"),
         "{compact}"

@@ -5,21 +5,21 @@ use crate::sys::fmt::{sanitize_inline_text, tokenize_alnum_lower};
 /// Returns `true` when `norm` (lowercase alphanumeric, separator-stripped) is an explicit
 /// reasoning/thinking effort tier. Excludes bare `"extra"` so `"Model (Extra)"` is preserved.
 pub(crate) fn is_standalone_effort_token(norm: &str) -> bool {
-    matches!(
-        norm,
-        "xlow"
-            | "extralow"
-            | "low"
-            | "medium"
-            | "med"
-            | "high"
-            | "xhigh"
-            | "extrahigh"
-            | "minimal"
-            | "max"
-            | "none"
-            | "off"
-    )
+    const EFFORT_TOKENS: &[&str] = &[
+        "xlow",
+        "extralow",
+        "low",
+        "medium",
+        "med",
+        "high",
+        "xhigh",
+        "extrahigh",
+        "minimal",
+        "max",
+        "none",
+        "off",
+    ];
+    EFFORT_TOKENS.contains(&norm)
 }
 
 /// Returns `true` when `norm` is an effort tier token or the `"extra"` modifier.
@@ -30,19 +30,10 @@ pub(crate) fn is_effort_modifier_token(norm: &str) -> bool {
 /// Returns `true` when `norm` is a generic model tier/variant/routing noise token
 /// shared across pricing alias matching and Hub quota pool inference.
 pub(crate) fn is_generic_model_noise_token(norm: &str) -> bool {
-    is_effort_modifier_token(norm)
-        || matches!(
-            norm,
-            "pro"
-                | "flash"
-                | "agy"
-                | "g1"
-                | "worker"
-                | "tiered"
-                | "thinking"
-                | "preview"
-                | "latest"
-        )
+    const NOISE_TOKENS: &[&str] = &[
+        "pro", "flash", "agy", "g1", "worker", "tiered", "thinking", "preview", "latest",
+    ];
+    is_effort_modifier_token(norm) || NOISE_TOKENS.contains(&norm)
 }
 
 /// Normalizes an effort string or parenthetical tag into comparable lowercase tokens,
@@ -52,21 +43,17 @@ pub(crate) fn normalize_effort_words(raw: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
     for (i, tok) in tokens.iter().enumerate() {
         if tok == "x" && i + 1 < tokens.len() {
-            out.push("extra".to_string());
-        } else if let Some(rest) = tok.strip_prefix('x') {
-            if rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
-                out.push("extra".to_string());
-                out.push(rest.to_string());
-            } else {
-                out.push(tok.clone());
-            }
-        } else if let Some(rest) = tok.strip_prefix("extra") {
-            if matches!(rest, "high" | "low") {
-                out.push("extra".to_string());
-                out.push(rest.to_string());
-            } else {
-                out.push(tok.clone());
-            }
+            out.push("extra".into());
+        } else if let Some(rest) = tok
+            .strip_prefix('x')
+            .filter(|r| r.len() >= 3 && r.bytes().all(|b| b.is_ascii_alphabetic()))
+            .or_else(|| {
+                tok.strip_prefix("extra")
+                    .filter(|r| matches!(*r, "high" | "low"))
+            })
+        {
+            out.push("extra".into());
+            out.push(rest.into());
         } else {
             out.push(tok.clone());
         }
@@ -76,18 +63,14 @@ pub(crate) fn normalize_effort_words(raw: &str) -> Vec<String> {
 
 fn extract_trailing_parenthetical(trimmed: &str) -> Option<(&str, &str)> {
     let open_idx = trimmed.rfind(['(', '（'])?;
-    let after = &trimmed[open_idx..];
-    let mut chars = after.chars();
+    let mut chars = trimmed[open_idx..].chars();
     let open = chars.next()?;
-    let close = if open == '(' { ')' } else { '）' };
-    let inner = chars.as_str().strip_suffix(close)?;
-
+    let inner = chars
+        .as_str()
+        .strip_suffix(if open == '(' { ')' } else { '）' })?;
     let raw_before = &trimmed[..open_idx];
     let base = raw_before.trim_end();
-    if base.is_empty() || (open == '(' && base.len() == raw_before.len()) {
-        return None;
-    }
-    Some((base, inner))
+    (!base.is_empty() && (open != '(' || base.len() < raw_before.len())).then_some((base, inner))
 }
 
 fn strip_trailing_thinking(words: &mut Vec<String>) {
@@ -97,24 +80,16 @@ fn strip_trailing_thinking(words: &mut Vec<String>) {
     }
 }
 
-fn canonical_effort_label(words: &[String]) -> String {
-    match words {
-        [first, second] if first == "x" && second == "high" => "xhigh".to_string(),
-        [first, second] if first == "x" && second == "low" => "xlow".to_string(),
-        [single] if single == "xhigh" || single == "xlow" => single.clone(),
-        [first, second] if first == "extra" && second == "high" => "extra high".to_string(),
-        [first, second] if first == "extra" && second == "low" => "extra low".to_string(),
-        [single] if single == "extrahigh" => "extra high".to_string(),
-        [single] if single == "extralow" => "extra low".to_string(),
-        _ => words.join(" "),
-    }
-}
-
 fn parse_standalone_effort(raw: &str) -> Option<String> {
     let mut words = tokenize_alnum_lower(raw);
     strip_trailing_thinking(&mut words);
     let joined: String = words.iter().map(String::as_str).collect();
-    is_standalone_effort_token(&joined).then(|| canonical_effort_label(&words))
+    match joined.as_str() {
+        "extrahigh" => Some("extra high".into()),
+        "extralow" => Some("extra low".into()),
+        s if is_standalone_effort_token(s) => Some(joined),
+        _ => None,
+    }
 }
 
 /// Canonicalizes a standalone thinking/reasoning effort label (`"Extra High"` -> `"extra high"`,
@@ -155,41 +130,33 @@ pub(crate) fn split_sanitized_model_and_effort(cleaned: &str) -> (String, Option
     }
     let (base, effort) = split_parenthetical_effort(cleaned);
     if effort.is_some() {
-        return (base.to_string(), effort);
+        return (base.into(), effort);
     }
     if !cleaned.contains(' ') && cleaned.contains('-') {
         let slug = cleaned
             .rsplit_once('-')
-            .filter(|(prefix, suffix)| {
-                !prefix.is_empty()
-                    && (suffix.eq_ignore_ascii_case("effort")
-                        || suffix.eq_ignore_ascii_case("thinking"))
+            .filter(|(p, s)| {
+                !p.is_empty()
+                    && (s.eq_ignore_ascii_case("effort") || s.eq_ignore_ascii_case("thinking"))
             })
-            .map_or(cleaned, |(prefix, _)| prefix);
-        if let Some((slug_base, tail)) = slug.rsplit_once('-') {
-            if !slug_base.is_empty() {
-                let tail_lower = tail.to_ascii_lowercase();
-                if matches!(tail_lower.as_str(), "high" | "low") {
-                    if let Some((prefix_base, modifier)) = slug_base.rsplit_once('-') {
-                        let mod_lower = modifier.to_ascii_lowercase();
-                        if !prefix_base.is_empty() && matches!(mod_lower.as_str(), "extra" | "x") {
-                            return (
-                                prefix_base.to_string(),
-                                Some(canonical_effort_label(&[mod_lower, tail_lower])),
-                            );
-                        }
-                    }
+            .map_or(cleaned, |(p, _)| p);
+        if let Some((slug_base, tail)) = slug
+            .rsplit_once('-')
+            .filter(|(b, t)| !b.is_empty() && t.bytes().all(|c| c.is_ascii_alphabetic()))
+        {
+            if let Some((prefix_base, _)) = slug_base.rsplit_once('-').filter(|(b, m)| {
+                !b.is_empty() && (m.eq_ignore_ascii_case("extra") || m.eq_ignore_ascii_case("x"))
+            }) {
+                if let Some(eff) = parse_standalone_effort(&slug[prefix_base.len() + 1..]) {
+                    return (prefix_base.into(), Some(eff));
                 }
-                if is_standalone_effort_token(&tail_lower) {
-                    return (
-                        slug_base.to_string(),
-                        Some(canonical_effort_label(&[tail_lower])),
-                    );
-                }
+            }
+            if let Some(eff) = parse_standalone_effort(tail) {
+                return (slug_base.into(), Some(eff));
             }
         }
     }
-    (cleaned.to_string(), None)
+    (cleaned.into(), None)
 }
 
 /// Splits a sanitized model label or kebab-case slug (`Gemini 4 Carbon (High)`,
@@ -210,19 +177,15 @@ pub(crate) fn display_includes_effort(display_name: &str, effort: &str) -> bool 
     }
     let trimmed = display_name.trim();
     if let Some((_, inner)) = extract_trailing_parenthetical(trimmed) {
-        let mut group_words = normalize_effort_words(inner);
-        strip_trailing_thinking(&mut group_words);
-        return !group_words.is_empty() && group_words == eff_words;
+        let mut group = normalize_effort_words(inner);
+        strip_trailing_thinking(&mut group);
+        return group == eff_words;
     }
-    let disp_words = normalize_effort_words(trimmed);
-    if disp_words.len() <= eff_words.len() {
-        return false;
+    let disp = normalize_effort_words(trimmed);
+    disp.len() > eff_words.len() && {
+        let split = disp.len() - eff_words.len();
+        disp[split..] == eff_words[..] && !(eff_words.len() == 1 && disp[split - 1] == "extra")
     }
-    let split_idx = disp_words.len() - eff_words.len();
-    if disp_words[split_idx..] != eff_words[..] {
-        return false;
-    }
-    !(eff_words.len() == 1 && disp_words[split_idx - 1] == "extra")
 }
 
 /// Returns `true` when `id` is an AGY Orchestrator/Coordinator catalog model ID.
@@ -243,92 +206,78 @@ pub(crate) fn is_orchestrator_placeholder_label(raw: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn sp(raw: &str, model: &str, eff: Option<&str>) {
+        assert_eq!(
+            split_parenthetical_effort(raw),
+            (model, eff.map(Into::into))
+        );
+    }
+
+    fn sm(raw: &str, model: &str, eff: Option<&str>) {
+        assert_eq!(
+            split_model_and_effort(raw),
+            (model.into(), eff.map(Into::into))
+        );
+    }
+
     #[test]
     fn split_parenthetical_effort_handles_effort_and_thinking_variants() {
-        assert_eq!(
-            split_parenthetical_effort("Gemini 4 Carbon (X-High)"),
-            ("Gemini 4 Carbon", Some("xhigh".to_string()))
+        sp("Gemini 4 Carbon (X-High)", "Gemini 4 Carbon", Some("xhigh"));
+        sp(
+            "Claude Opus 4.6 (High Thinking)",
+            "Claude Opus 4.6",
+            Some("high"),
         );
-        assert_eq!(
-            split_parenthetical_effort("Claude Opus 4.6 (High Thinking)"),
-            ("Claude Opus 4.6", Some("high".to_string()))
+        sp(
+            "Claude Sonnet 4.6 (Thinking)",
+            "Claude Sonnet 4.6 (Thinking)",
+            None,
         );
-        assert_eq!(
-            split_parenthetical_effort("Claude Sonnet 4.6 (Thinking)"),
-            ("Claude Sonnet 4.6 (Thinking)", None)
-        );
-        assert_eq!(
-            split_parenthetical_effort("Orchestrator (Neon)"),
-            ("Orchestrator (Neon)", None)
-        );
-        assert_eq!(
-            split_parenthetical_effort("Model (Extra)"),
-            ("Model (Extra)", None)
-        );
+        sp("Orchestrator (Neon)", "Orchestrator (Neon)", None);
+        sp("Model (Extra)", "Model (Extra)", None);
     }
 
     #[test]
     fn split_model_and_effort_handles_labels_and_kebab_slugs() {
-        assert_eq!(
-            split_model_and_effort("gemini-4-carbon-extrahigh"),
-            (
-                "gemini-4-carbon".to_string(),
-                Some("extra high".to_string())
-            )
+        sm(
+            "gemini-4-carbon-extrahigh",
+            "gemini-4-carbon",
+            Some("extra high"),
         );
-        assert_eq!(
-            split_model_and_effort("gemini-3-5-flash-extra-high"),
-            (
-                "gemini-3-5-flash".to_string(),
-                Some("extra high".to_string())
-            )
+        sm(
+            "gemini-3-5-flash-extra-high",
+            "gemini-3-5-flash",
+            Some("extra high"),
         );
-        assert_eq!(
-            split_model_and_effort("claude-sonnet-5-5-medium-effort"),
-            ("claude-sonnet-5-5".to_string(), Some("medium".to_string()))
+        sm(
+            "claude-sonnet-5-5-medium-effort",
+            "claude-sonnet-5-5",
+            Some("medium"),
         );
-        assert_eq!(
-            split_model_and_effort("claude-opus-4-6-high-thinking"),
-            ("claude-opus-4-6".to_string(), Some("high".to_string()))
+        sm(
+            "claude-opus-4-6-high-thinking",
+            "claude-opus-4-6",
+            Some("high"),
         );
-        assert_eq!(
-            split_model_and_effort("claude-sonnet-4-6-thinking"),
-            ("claude-sonnet-4-6-thinking".to_string(), None)
+        sm(
+            "claude-sonnet-4-6-thinking",
+            "claude-sonnet-4-6-thinking",
+            None,
         );
-        assert_eq!(
-            split_model_and_effort("模型-high"),
-            ("模型".to_string(), Some("high".to_string()))
-        );
-        assert_eq!(
-            split_model_and_effort("模型-extra-high"),
-            ("模型".to_string(), Some("extra high".to_string()))
-        );
+        sm("模型-high", "模型", Some("high"));
+        sm("模型-extra-high", "模型", Some("extra high"));
     }
 
     #[test]
     fn display_includes_effort_handles_thinking_and_novel_tiers() {
-        assert!(display_includes_effort(
-            "Claude Opus 4.6 (High Thinking)",
-            "high"
-        ));
-        assert!(display_includes_effort(
-            "Claude Opus 4.6 (Extra High Thinking)",
-            "xhigh"
-        ));
-        assert!(!display_includes_effort(
-            "Claude Sonnet 4.6 (Thinking)",
-            "high"
-        ));
-        assert!(display_includes_effort("DeepSeek R2 (Turbo)", "turbo"));
-        assert!(display_includes_effort("Model-Z - Ultra", "ultra"));
-        assert!(!display_includes_effort(
-            "Model-X 120B (Extra High)",
-            "high"
-        ));
-        assert!(display_includes_effort(
-            "Gemini 4 Carbon (ExtraHigh)",
-            "extra high"
-        ));
+        let has = display_includes_effort;
+        assert!(has("Claude Opus 4.6 (High Thinking)", "high"));
+        assert!(has("Claude Opus 4.6 (Extra High Thinking)", "xhigh"));
+        assert!(!has("Claude Sonnet 4.6 (Thinking)", "high"));
+        assert!(has("DeepSeek R2 (Turbo)", "turbo"));
+        assert!(has("Model-Z - Ultra", "ultra"));
+        assert!(!has("Model-X 120B (Extra High)", "high"));
+        assert!(has("Gemini 4 Carbon (ExtraHigh)", "extra high"));
     }
 
     #[test]

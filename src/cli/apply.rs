@@ -55,24 +55,34 @@ mod tests {
     use crate::agy::paths::settings_path_for_home;
     use crate::agy::settings::set_statusline_enabled;
 
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn apply_and_read(yes: bool, stack: bool, settings: &Path, cmd: &str, input: &[u8]) -> Value {
+        let mut out = Vec::new();
+        run_apply_command(
+            yes,
+            stack,
+            settings,
+            &PathBuf::from(cmd),
+            &mut Cursor::new(input),
+            &mut out,
+        )
+        .unwrap();
+        read_json(settings)
+    }
+
     #[test]
     fn creates_new_settings_with_yes() {
         let home = tempfile::tempdir().unwrap();
         let settings = settings_path_for_home(home.path());
-        let cmd = PathBuf::from("/usr/local/bin/agy-statusline");
-        let mut stdin = Cursor::new(b"");
-        let mut out = Vec::new();
-
-        run_apply_command(true, false, &settings, &cmd, &mut stdin, &mut out).unwrap();
-
-        let written: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(written["statusLine"]["type"], "command");
-        assert_eq!(
-            written["statusLine"]["command"],
-            "/usr/local/bin/agy-statusline"
-        );
-        assert_eq!(written["statusLine"]["enabled"], true);
-        assert_eq!(written["statusLine"]["stack_with_default"], false);
+        let written = apply_and_read(true, false, &settings, "/usr/local/bin/agy-statusline", b"");
+        let sl = &written["statusLine"];
+        assert_eq!(sl["type"], "command");
+        assert_eq!(sl["command"], "/usr/local/bin/agy-statusline");
+        assert_eq!(sl["enabled"], true);
+        assert_eq!(sl["stack_with_default"], false);
     }
 
     #[test]
@@ -86,50 +96,23 @@ mod tests {
         )
         .unwrap();
 
-        let cmd = PathBuf::from("/opt/agy-statusline");
-        let mut out = Vec::new();
-        run_apply_command(
-            false,
-            true,
-            &settings,
-            &cmd,
-            &mut Cursor::new(b"n\n"),
-            &mut out,
-        )
-        .unwrap();
-        let after_abort: Value =
-            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(after_abort["statusLine"]["padding"], 1);
-        assert!(after_abort["statusLine"].get("command").is_none());
+        let abort = apply_and_read(false, true, &settings, "/opt/agy-statusline", b"n\n");
+        assert_eq!(abort["statusLine"]["padding"], 1);
+        assert!(abort["statusLine"].get("command").is_none());
 
-        out.clear();
-        run_apply_command(
-            false,
-            true,
-            &settings,
-            &cmd,
-            &mut Cursor::new(b"yes\n"),
-            &mut out,
-        )
-        .unwrap();
-        let after_yes: Value =
-            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(after_yes["theme"], "dark");
-        assert_eq!(after_yes["statusLine"]["padding"], 1);
-        assert_eq!(after_yes["statusLine"]["custom"], "keep");
-        assert_eq!(after_yes["statusLine"]["command"], "/opt/agy-statusline");
-        assert_eq!(after_yes["statusLine"]["enabled"], true);
-        assert_eq!(after_yes["statusLine"]["stack_with_default"], true);
+        let yes = apply_and_read(false, true, &settings, "/opt/agy-statusline", b"yes\n");
+        assert_eq!(yes["theme"], "dark");
+        assert_eq!(yes["statusLine"]["padding"], 1);
+        assert_eq!(yes["statusLine"]["custom"], "keep");
+        assert_eq!(yes["statusLine"]["command"], "/opt/agy-statusline");
+        assert_eq!(yes["statusLine"]["enabled"], true);
+        assert_eq!(yes["statusLine"]["stack_with_default"], true);
 
         set_statusline_enabled(&settings, false).unwrap();
-        let after_disable: Value =
-            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(after_disable["statusLine"]["enabled"], false);
-        assert_eq!(after_disable["statusLine"]["padding"], 1);
-        assert_eq!(
-            after_disable["statusLine"]["command"],
-            "/opt/agy-statusline"
-        );
+        let disabled = read_json(&settings);
+        assert_eq!(disabled["statusLine"]["enabled"], false);
+        assert_eq!(disabled["statusLine"]["padding"], 1);
+        assert_eq!(disabled["statusLine"]["command"], "/opt/agy-statusline");
     }
 
     #[test]

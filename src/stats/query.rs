@@ -15,18 +15,16 @@ use crate::sys::fs::canonical_or_self;
 use crate::sys::git::resolve_git_common_dir;
 
 use super::metric::{MetricValue, StatsMetric, UsageCounters};
-use super::pricing::{
-    fetch_models_dev_via_curl, round_usd_6, PricingCatalog, SyncMode, DEFAULT_PRICING_TTL_SECS,
-};
+use super::pricing::{round_usd_6, PricingCatalog};
 use super::scan::{
     scan_sqlite_conversations_with_cache, ScanDiagnostics, UsageEvent, UsageSource,
     STATS_SCAN_CACHE_FILE,
 };
 use super::{
-    accumulate_period, activity_week_mondays, build_weekly_usage, finalize_models,
-    ConversationListItem, DailyUsage, ModelAccumulator, ModelStats, PeriodSummary,
-    QuotaCreditReport, QuotaPoolReport, QuotaWindowReport, SqliteStats, StatsQuotaReport,
-    StatsReport, WindowSummaries, DAYS_PER_WEEK,
+    activity_week_mondays, build_weekly_usage, finalize_models, load_pricing_blocking,
+    ConversationListItem, ConversationStatus, DailyUsage, ModelAccumulator, ModelStats,
+    PeriodSummary, QuotaCreditReport, QuotaPoolReport, QuotaWindowReport, SqliteStats,
+    StatsQuotaReport, StatsReport, WindowSummaries, DAYS_PER_WEEK,
 };
 use crate::agy::db::compute_median;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
@@ -45,11 +43,12 @@ pub(super) fn weekday_name(day_idx: i64) -> &'static str {
 }
 
 /// Time window preset for interactive stats queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) enum RangePreset {
     /// Rolling last `N` local calendar days including today (`N >= 1`).
     Days(u32),
     /// All recorded history.
+    #[default]
     All,
 }
 
@@ -199,7 +198,7 @@ impl ModelScope {
 }
 
 /// Active interactive query parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct StatsQuery {
     pub(super) range: RangePreset,
     pub(super) metric: StatsMetric,
@@ -208,20 +207,6 @@ pub(super) struct StatsQuery {
     pub(super) source_filter: SourceFilter,
     pub(super) fill_empty_days: bool,
     pub(super) model_scope: ModelScope,
-}
-
-impl Default for StatsQuery {
-    fn default() -> Self {
-        Self {
-            range: RangePreset::All,
-            metric: StatsMetric::Total,
-            sort: DailySort::DateDesc,
-            model_filter: None,
-            source_filter: SourceFilter::All,
-            fill_empty_days: false,
-            model_scope: ModelScope::SelectedDay,
-        }
-    }
 }
 
 /// Single day row rendered in the Daily Usage table.
@@ -291,100 +276,33 @@ pub(super) struct StatsDataset {
     pub(super) has_desktop: bool,
 }
 
-impl StatsDataset {
-    pub(super) fn turn_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub(super) fn quota(&self) -> Option<&StatsQuotaReport> {
-        self.quota.as_ref()
-    }
-
-    #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test constructor mirrors StatsDataset fields"
-    )]
-    pub(in crate::stats) fn for_tests(
-        today_day_idx: i64,
-        today_local: impl Into<String>,
-        timezone: impl Into<String>,
-        today_utc: impl Into<String>,
-        first_active_date: Option<String>,
-        sqlite: SqliteStats,
-        has_cli: bool,
-        has_desktop: bool,
-        events: Vec<UsageEvent>,
-    ) -> Self {
-        Self {
-            today_day_idx,
-            today_local: today_local.into(),
-            timezone: timezone.into(),
-            today_utc: today_utc.into(),
-            first_active_date,
-            sqlite,
-            quota: None,
-            diagnostics: ScanDiagnostics::default(),
-            events,
-            has_cli,
-            has_desktop,
-        }
-    }
-}
-
 fn quota_view_to_report(v: QuotaWindowView) -> QuotaWindowReport {
+    let mut report = QuotaWindowReport {
+        label: v.label,
+        reset_compact: v.reset_compact,
+        ..Default::default()
+    };
     match v.capacity {
         QuotaCapacity::Percent {
             remaining_pct,
             pace_behind,
             burn,
             will_exhaust_before_reset,
-        } => QuotaWindowReport {
-            label: v.label,
-            remaining_pct,
-            remaining_amount: None,
-            reset_compact: v.reset_compact,
-            pace_behind,
-            burn_rate_pct_per_hr: burn.burn_rate_pct_per_hr,
-            eta_secs: burn.eta_secs,
-            will_exhaust_before_reset,
-        },
-        QuotaCapacity::Credits(amt) => QuotaWindowReport {
-            label: v.label,
-            remaining_pct: 0.0,
-            remaining_amount: Some(amt),
-            reset_compact: v.reset_compact,
-            pace_behind: false,
-            burn_rate_pct_per_hr: None,
-            eta_secs: None,
-            will_exhaust_before_reset: false,
-        },
+        } => {
+            report.remaining_pct = remaining_pct;
+            report.pace_behind = pace_behind;
+            report.burn_rate_pct_per_hr = burn.burn_rate_pct_per_hr;
+            report.eta_secs = burn.eta_secs;
+            report.will_exhaust_before_reset = will_exhaust_before_reset;
+        }
+        QuotaCapacity::Credits(amt) => report.remaining_amount = Some(amt),
     }
+    report
 }
 
 fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<StatsQuotaReport> {
     let snap = res.snapshot;
     let summary = summarize_quota_snapshot(&snap, now_unix_secs);
-    let pools = summary
-        .pools
-        .into_iter()
-        .map(|p| QuotaPoolReport {
-            name: p.name,
-            short_window: p.short_window.map(quota_view_to_report),
-            long_window: p.long_window.map(quota_view_to_report),
-        })
-        .collect();
-    let credits = summary
-        .credits
-        .into_iter()
-        .map(|c| QuotaCreditReport {
-            key: c.key,
-            label: c.label,
-            remaining_amount: c.remaining_amount,
-            reset_compact: c.reset_compact,
-            severity: c.severity,
-        })
-        .collect();
     let report = StatsQuotaReport {
         source: snap.source.wire_str().to_string(),
         from_cache: res.from_cache,
@@ -392,17 +310,28 @@ fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<S
         age_secs: now_unix_secs.saturating_sub(snap.updated_at),
         plan_tier: snap.display_plan_tier(),
         ai_credits: snap.ai_credits,
-        pools,
-        credits,
+        pools: summary
+            .pools
+            .into_iter()
+            .map(|p| QuotaPoolReport {
+                name: p.name,
+                short_window: p.short_window.map(quota_view_to_report),
+                long_window: p.long_window.map(quota_view_to_report),
+            })
+            .collect(),
+        credits: summary
+            .credits
+            .into_iter()
+            .map(|c| QuotaCreditReport {
+                key: c.key,
+                label: c.label,
+                remaining_amount: c.remaining_amount,
+                reset_compact: c.reset_compact,
+                severity: c.severity,
+            })
+            .collect(),
     };
     report.has_visible_content().then_some(report)
-}
-
-#[derive(Default)]
-struct DayAccumulator {
-    summary: PeriodSummary,
-    speeds: Vec<f64>,
-    ttfts: Vec<f64>,
 }
 
 /// Precomputed directory & Git worktree matcher for `--cwd` / TUI `w` filtering.
@@ -545,28 +474,20 @@ pub(in crate::stats) fn filter_and_rank_conversations(
     for (idx, it) in candidates {
         let mut haystack = String::with_capacity(96);
         haystack.push_str(&it.conversation_id);
-        if let Some(title) = it.title.as_deref() {
+        for part in [
+            it.title.as_deref(),
+            it.model.as_deref(),
+            it.workspace.as_deref(),
+            it.agent_name.as_deref(),
+            it.status.map(ConversationStatus::as_str),
+            Some(it.source.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
             haystack.push(' ');
-            haystack.push_str(title);
+            haystack.push_str(part);
         }
-        if let Some(model) = it.model.as_deref() {
-            haystack.push(' ');
-            haystack.push_str(model);
-        }
-        if let Some(ws) = it.workspace.as_deref() {
-            haystack.push(' ');
-            haystack.push_str(ws);
-        }
-        if let Some(agent) = it.agent_name.as_deref() {
-            haystack.push(' ');
-            haystack.push_str(agent);
-        }
-        if let Some(status) = it.status {
-            haystack.push(' ');
-            haystack.push_str(status.as_str());
-        }
-        haystack.push(' ');
-        haystack.push_str(&it.source);
 
         utf32_buf.clear();
         let needle_haystack = Utf32Str::new(&haystack, &mut utf32_buf);
@@ -583,62 +504,84 @@ pub(in crate::stats) fn filter_and_rank_conversations(
     scored.into_iter().map(|(_, _, idx)| idx).collect()
 }
 
-pub(super) fn accumulate_model(model_map: &mut HashMap<String, ModelAccumulator>, ev: &UsageEvent) {
-    let entry = model_map.entry(ev.model_group.clone()).or_default();
-    if entry.pricing_key.is_none() {
-        entry.pricing_key.clone_from(&ev.pricing_key);
-    }
-    accumulate_period(&mut entry.summary, ev);
-    if let Some(speed) = ev.decode_speed {
-        entry.speeds.push(speed);
-    }
-    if let Some(ttft) = ev.ttft_secs {
-        entry.ttfts.push(ttft);
+pub(super) fn update_peak(
+    peak: &mut Option<(String, &'static str, MetricValue)>,
+    date: &str,
+    weekday: &'static str,
+    val: MetricValue,
+) {
+    if val.is_positive()
+        && peak
+            .as_ref()
+            .is_none_or(|(_, _, prev)| val.magnitude() > prev.magnitude())
+    {
+        *peak = Some((date.to_string(), weekday, val));
     }
 }
 
 fn finish_day_row(
     day_idx: i64,
-    acc: Option<DayAccumulator>,
+    acc: Option<ModelAccumulator>,
     metric: StatsMetric,
     peak_day: &mut Option<(String, &'static str, MetricValue)>,
 ) -> DailyRow {
-    let wd = weekday_name(day_idx);
+    let weekday = weekday_name(day_idx);
     let date = format_day(day_idx);
-    if let Some(mut acc) = acc {
-        acc.summary.priced_usd = round_usd_6(acc.summary.priced_usd);
-        let val = metric.extract(&acc.summary);
-        if val.is_positive()
-            && peak_day
-                .as_ref()
-                .is_none_or(|(_, _, prev)| val.magnitude() > prev.magnitude())
-        {
-            *peak_day = Some((date.clone(), wd, val));
-        }
-        DailyRow {
-            day_idx,
-            date,
-            weekday: wd,
-            summary: acc.summary,
-            metric_value: val,
-            median_tok_per_sec: compute_median(&acc.speeds),
-            median_ttft_secs: compute_median(&acc.ttfts),
-        }
-    } else {
-        let zero = PeriodSummary::default();
-        DailyRow {
-            day_idx,
-            date,
-            weekday: wd,
-            metric_value: metric.extract(&zero),
-            summary: zero,
-            median_tok_per_sec: None,
-            median_ttft_secs: None,
-        }
+    let mut acc = acc.unwrap_or_default();
+    acc.summary.priced_usd = round_usd_6(acc.summary.priced_usd);
+    let metric_value = metric.extract(&acc.summary);
+    update_peak(peak_day, &date, weekday, metric_value);
+    DailyRow {
+        day_idx,
+        date,
+        weekday,
+        summary: acc.summary,
+        metric_value,
+        median_tok_per_sec: compute_median(&acc.speeds),
+        median_ttft_secs: compute_median(&acc.ttfts),
     }
 }
 
 impl StatsDataset {
+    pub(super) fn turn_count(&self) -> usize {
+        self.events.len()
+    }
+
+    pub(super) fn quota(&self) -> Option<&StatsQuotaReport> {
+        self.quota.as_ref()
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test constructor mirrors StatsDataset fields"
+    )]
+    pub(in crate::stats) fn for_tests(
+        today_day_idx: i64,
+        today_local: impl Into<String>,
+        timezone: impl Into<String>,
+        today_utc: impl Into<String>,
+        first_active_date: Option<String>,
+        sqlite: SqliteStats,
+        has_cli: bool,
+        has_desktop: bool,
+        events: Vec<UsageEvent>,
+    ) -> Self {
+        Self {
+            today_day_idx,
+            today_local: today_local.into(),
+            timezone: timezone.into(),
+            today_utc: today_utc.into(),
+            first_active_date,
+            sqlite,
+            quota: None,
+            diagnostics: ScanDiagnostics::default(),
+            events,
+            has_cli,
+            has_desktop,
+        }
+    }
+
     /// Scans the given AGY SQLite roots using the local timezone, persistent per-DB scan cache,
     /// `models.dev` pricing cache, and opportunistic loopback Hub RPC / cached quota snapshot.
     pub(super) fn collect(
@@ -648,13 +591,7 @@ impl StatsDataset {
         now_unix_secs: u64,
         force_quota_refresh: bool,
     ) -> Self {
-        let pricing = PricingCatalog::load_effective_with(
-            cache_dir,
-            SyncMode::BlockingIfStale,
-            now_unix_secs,
-            DEFAULT_PRICING_TTL_SECS,
-            fetch_models_dev_via_curl,
-        );
+        let pricing = load_pricing_blocking(cache_dir, now_unix_secs);
         let tz = TimeZoneSpec::local();
         let scan_cache_path = cache_dir.map(|dir| dir.join(STATS_SCAN_CACHE_FILE));
         let mut ds = Self::collect_for_roots_with_cache(
@@ -665,16 +602,15 @@ impl StatsDataset {
             scan_cache_path.as_deref(),
         );
         let path_env = std::env::var_os("PATH");
-        let gemini_api_key_set = std::env::var_os("GEMINI_API_KEY")
-            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
         if !daemon_dirs.is_empty() || cache_dir.is_some() || path_env.is_some() {
-            let usage_fallback = agy_usage_fallback_for(gemini_api_key_set, path_env.as_deref());
+            let gemini_api_key_set = std::env::var_os("GEMINI_API_KEY")
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
             ds.quota = fetch_or_load_quota_snapshot_with(
                 daemon_dirs,
                 cache_dir,
                 now_unix_secs,
                 force_quota_refresh,
-                usage_fallback,
+                agy_usage_fallback_for(gemini_api_key_set, path_env.as_deref()),
             )
             .and_then(|res| build_stats_quota_report(res, now_unix_secs));
         }
@@ -702,20 +638,11 @@ impl StatsDataset {
     ) -> Self {
         let now_i64 = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
         let today_day_idx = tz.local_day(now_i64);
-        let today_local = format_day(today_day_idx);
-        let timezone = tz.format_offset_at(now_i64);
-        let today_utc = unix_secs_to_utc_date(now_i64);
-
         let scan = scan_sqlite_conversations_with_cache(roots, tz, pricing, scan_cache_path);
 
-        let mut first_day: Option<i64> = None;
-        let mut has_cli = false;
-        let mut has_desktop = false;
+        let (mut first_day, mut has_cli, mut has_desktop) = (None::<i64>, false, false);
         for ev in &scan.events {
-            first_day = Some(match first_day {
-                Some(prev) => prev.min(ev.local_day),
-                None => ev.local_day,
-            });
+            first_day = Some(first_day.map_or(ev.local_day, |prev| prev.min(ev.local_day)));
             match ev.source {
                 UsageSource::Cli => has_cli = true,
                 UsageSource::Desktop => has_desktop = true,
@@ -724,9 +651,9 @@ impl StatsDataset {
 
         Self {
             today_day_idx,
-            today_local,
-            timezone,
-            today_utc,
+            today_local: format_day(today_day_idx),
+            timezone: tz.format_offset_at(now_i64),
+            today_utc: unix_secs_to_utc_date(now_i64),
             first_active_date: first_day.map(format_day),
             sqlite: scan.sqlite,
             quota: None,
@@ -756,27 +683,30 @@ impl StatsDataset {
             let day_tok = unfiltered_daily_tokens.entry(ev.local_day).or_insert(0);
             *day_tok = day_tok.saturating_add(ev.total_tokens);
 
-            accumulate_period(&mut windows.all_time, ev);
+            windows.all_time.record_event(ev);
             if ev.local_day == self.today_day_idx {
-                accumulate_period(&mut windows.today, ev);
+                windows.today.record_event(ev);
             }
-            if ev.local_day >= self.today_day_idx - 6 && ev.local_day <= self.today_day_idx {
-                accumulate_period(&mut windows.last_7d, ev);
+            if ev.local_day <= self.today_day_idx {
+                if ev.local_day >= self.today_day_idx - 6 {
+                    windows.last_7d.record_event(ev);
+                }
+                if ev.local_day >= self.today_day_idx - 29 {
+                    windows.last_30d.record_event(ev);
+                }
             }
-            if ev.local_day >= self.today_day_idx - 29 && ev.local_day <= self.today_day_idx {
-                accumulate_period(&mut windows.last_30d, ev);
-            }
-
-            let in_filter = filter_cutoff
-                .is_none_or(|cutoff| ev.local_day >= cutoff && ev.local_day <= self.today_day_idx);
-            if !in_filter {
+            if filter_cutoff
+                .is_some_and(|cutoff| ev.local_day < cutoff || ev.local_day > self.today_day_idx)
+            {
                 continue;
             }
 
-            accumulate_period(&mut totals, ev);
-            let day_summary = daily_map.entry(ev.local_day).or_default();
-            accumulate_period(day_summary, ev);
-            accumulate_model(&mut model_map, ev);
+            totals.record_event(ev);
+            daily_map.entry(ev.local_day).or_default().record_event(ev);
+            model_map
+                .entry(ev.model_group.clone())
+                .or_default()
+                .record_model_event(ev);
         }
 
         for summary in [
@@ -789,7 +719,7 @@ impl StatsDataset {
             summary.priced_usd = round_usd_6(summary.priced_usd);
         }
 
-        let daily: Vec<DailyUsage> = daily_map
+        let daily = daily_map
             .into_iter()
             .map(|(day_idx, s)| DailyUsage {
                 date: format_day(day_idx),
@@ -805,9 +735,6 @@ impl StatsDataset {
             })
             .collect();
 
-        let models = finalize_models(model_map, sort_metric);
-        let weekly = build_weekly_usage(self.today_day_idx, &unfiltered_daily_tokens);
-
         StatsReport {
             today_local: self.today_local.clone(),
             timezone: self.timezone.clone(),
@@ -817,8 +744,8 @@ impl StatsDataset {
             windows,
             totals,
             daily,
-            weekly,
-            models,
+            weekly: build_weekly_usage(self.today_day_idx, &unfiltered_daily_tokens),
+            models: finalize_models(model_map, sort_metric),
             sqlite: self.sqlite.clone(),
             quota: self.quota.clone(),
             diagnostics: self.diagnostics,
@@ -837,16 +764,12 @@ impl StatsDataset {
     ) {
         let mut by_day: HashMap<i64, PeriodSummary> = HashMap::new();
         for ev in &self.events {
-            if !source_filter.matches(ev.source) {
+            if !source_filter.matches(ev.source)
+                || model_filter.is_some_and(|target| ev.model_group != target)
+            {
                 continue;
             }
-            if let Some(target_model) = model_filter {
-                if ev.model_group != target_model {
-                    continue;
-                }
-            }
-            let entry = by_day.entry(ev.local_day).or_default();
-            accumulate_period(entry, ev);
+            by_day.entry(ev.local_day).or_default().record_event(ev);
         }
         for s in by_day.values_mut() {
             s.priced_usd = round_usd_6(s.priced_usd);
@@ -854,25 +777,17 @@ impl StatsDataset {
 
         let zero_val = metric.extract(&PeriodSummary::default());
         let mut peak: Option<(String, &'static str, MetricValue)> = None;
-
         let weeks = activity_week_mondays(self.today_day_idx)
             .map(|week_mon| {
-                let mut daily: [Option<(String, MetricValue)>; 7] = std::array::from_fn(|_| None);
-                for (d, slot) in daily.iter_mut().enumerate() {
+                let daily = std::array::from_fn(|d| {
                     let day_idx = week_mon + (d as i64);
-                    if day_idx <= self.today_day_idx {
+                    (day_idx <= self.today_day_idx).then(|| {
                         let date = format_day(day_idx);
                         let val = by_day.get(&day_idx).map_or(zero_val, |s| metric.extract(s));
-                        if val.is_positive()
-                            && peak
-                                .as_ref()
-                                .is_none_or(|(_, _, prev)| val.magnitude() > prev.magnitude())
-                        {
-                            peak = Some((date.clone(), WEEKDAY_NAMES[d], val));
-                        }
-                        *slot = Some((date, val));
-                    }
-                }
+                        update_peak(&mut peak, &date, WEEKDAY_NAMES[d], val);
+                        (date, val)
+                    })
+                });
                 HeatmapWeek {
                     week_start: format_day(week_mon),
                     week_end: format_day(week_mon + DAYS_PER_WEEK - 1),
@@ -892,51 +807,37 @@ impl StatsDataset {
     ) -> StatsView {
         let cutoff = query.range.cutoff_day(self.today_day_idx);
 
-        let mut summary = PeriodSummary::default();
-        let mut window_speeds = Vec::new();
-        let mut window_ttfts = Vec::new();
-        let mut day_map: BTreeMap<i64, DayAccumulator> = BTreeMap::new();
+        let mut window_acc = ModelAccumulator::default();
+        let mut day_map: BTreeMap<i64, ModelAccumulator> = BTreeMap::new();
         let mut window_model_map: HashMap<String, ModelAccumulator> = HashMap::new();
 
         for ev in &self.events {
-            if !query.source_filter.matches(ev.source) {
-                continue;
-            }
-            let in_range =
-                cutoff.is_none_or(|c| ev.local_day >= c && ev.local_day <= self.today_day_idx);
-            if !in_range {
+            if !query.source_filter.matches(ev.source)
+                || cutoff.is_some_and(|c| ev.local_day < c || ev.local_day > self.today_day_idx)
+            {
                 continue;
             }
 
             // Keep full window model list across all models so users can switch/clear filters freely.
-            accumulate_model(&mut window_model_map, ev);
+            window_model_map
+                .entry(ev.model_group.clone())
+                .or_default()
+                .record_model_event(ev);
 
-            if let Some(target) = query.model_filter.as_deref() {
-                if ev.model_group != target {
-                    continue;
-                }
-            }
-
-            accumulate_period(&mut summary, ev);
-            if let Some(speed) = ev.decode_speed {
-                window_speeds.push(speed);
-            }
-            if let Some(ttft) = ev.ttft_secs {
-                window_ttfts.push(ttft);
+            if query
+                .model_filter
+                .as_deref()
+                .is_some_and(|target| ev.model_group != target)
+            {
+                continue;
             }
 
-            let day_acc = day_map.entry(ev.local_day).or_default();
-            accumulate_period(&mut day_acc.summary, ev);
-            if let Some(speed) = ev.decode_speed {
-                day_acc.speeds.push(speed);
-            }
-            if let Some(ttft) = ev.ttft_secs {
-                day_acc.ttfts.push(ttft);
-            }
+            window_acc.record_samples(ev);
+            day_map.entry(ev.local_day).or_default().record_samples(ev);
         }
 
-        summary.priced_usd = round_usd_6(summary.priced_usd);
-        let total_value = query.metric.extract(&summary);
+        window_acc.summary.priced_usd = round_usd_6(window_acc.summary.priced_usd);
+        let total_value = query.metric.extract(&window_acc.summary);
         let active_days = day_map.len();
         let span_days = match query.range {
             RangePreset::Days(n) => n as usize,
@@ -999,49 +900,48 @@ impl StatsDataset {
             .iter()
             .map(|r| r.metric_value.magnitude())
             .fold(0.0_f64, f64::max);
-
-        let window_models = finalize_models(window_model_map, query.metric);
         let (heatmap_weeks, heatmap_peak) = self.build_metric_heatmap(
             query.metric,
             query.source_filter,
             query.model_filter.as_deref(),
         );
-
-        let selected_row = selected_date
+        let selected_day = selected_date
             .and_then(|d| daily_rows.iter().find(|r| r.date == d))
-            .or_else(|| daily_rows.first());
-
-        let selected_day = selected_row.map(|row| {
-            let mut day_models: HashMap<String, ModelAccumulator> = HashMap::new();
-            for ev in &self.events {
-                if ev.local_day == row.day_idx && query.source_filter.matches(ev.source) {
-                    accumulate_model(&mut day_models, ev);
+            .or_else(|| daily_rows.first())
+            .map(|row| {
+                let mut day_models: HashMap<String, ModelAccumulator> = HashMap::new();
+                for ev in &self.events {
+                    if ev.local_day == row.day_idx && query.source_filter.matches(ev.source) {
+                        day_models
+                            .entry(ev.model_group.clone())
+                            .or_default()
+                            .record_model_event(ev);
+                    }
                 }
-            }
-            DayDetail {
-                date: row.date.clone(),
-                weekday: row.weekday,
-                summary: row.summary.clone(),
-                metric_value: row.metric_value,
-                median_tok_per_sec: row.median_tok_per_sec,
-                median_ttft_secs: row.median_ttft_secs,
-                models: finalize_models(day_models, query.metric),
-            }
-        });
+                DayDetail {
+                    date: row.date.clone(),
+                    weekday: row.weekday,
+                    summary: row.summary.clone(),
+                    metric_value: row.metric_value,
+                    median_tok_per_sec: row.median_tok_per_sec,
+                    median_ttft_secs: row.median_ttft_secs,
+                    models: finalize_models(day_models, query.metric),
+                }
+            });
 
         StatsView {
-            summary,
+            summary: window_acc.summary,
             total_value,
             active_days,
             span_days,
             peak_day,
-            median_tok_per_sec: compute_median(&window_speeds),
-            median_ttft_secs: compute_median(&window_ttfts),
+            median_tok_per_sec: compute_median(&window_acc.speeds),
+            median_ttft_secs: compute_median(&window_acc.ttfts),
             daily_rows,
             daily_max,
             heatmap_weeks,
             heatmap_peak,
-            window_models,
+            window_models: finalize_models(window_model_map, query.metric),
             selected_day,
         }
     }
@@ -1049,14 +949,14 @@ impl StatsDataset {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::sys::time::unix_day_from_civil_date;
+    use crate::agy::quota::{CreditSeverity, QuotaBucket, QuotaSnapshot, QuotaSource};
+    use crate::stats::test_util::{day, usage_event};
 
     fn sample_dataset() -> StatsDataset {
-        let d1 = unix_day_from_civil_date("2026-11-18".parse().unwrap());
-        let d2 = unix_day_from_civil_date("2026-11-19".parse().unwrap());
-        let d3 = unix_day_from_civil_date("2026-11-20".parse().unwrap());
-
+        let (d1, d2, d3) = (day("2026-11-18"), day("2026-11-19"), day("2026-11-20"));
         StatsDataset {
             today_day_idx: d3,
             today_local: "2026-11-20".to_string(),
@@ -1069,149 +969,172 @@ mod tests {
             has_cli: true,
             has_desktop: true,
             events: vec![
-                // Day 1 (CLI): huge cache read, low USD
-                UsageEvent {
-                    source: UsageSource::Cli,
-                    local_day: d1,
-                    model_group: "Model Fast".to_string(),
-                    pricing_key: Some("model-fast".to_string()),
-                    input_tokens: 1_000,
-                    cache_read_tokens: 90_000,
-                    cache_write_tokens: 500,
-                    output_tokens: 500,
-                    thinking_tokens: 100,
-                    total_tokens: 92_000,
-                    cost_usd: Some(0.10),
-                    decode_speed: Some(200.0),
-                    ttft_secs: Some(0.5),
-                },
-                // Day 2 (CLI): smaller total tokens, higher USD & output
-                UsageEvent {
-                    source: UsageSource::Cli,
-                    local_day: d2,
-                    model_group: "Model Pro".to_string(),
-                    pricing_key: Some("model-pro".to_string()),
-                    input_tokens: 5_000,
-                    cache_read_tokens: 10_000,
-                    cache_write_tokens: 2_000,
-                    output_tokens: 4_000,
-                    thinking_tokens: 3_000,
-                    total_tokens: 21_000,
-                    cost_usd: Some(2.50),
-                    decode_speed: Some(80.0),
-                    ttft_secs: Some(1.5),
-                },
-                // Day 3 (Desktop): small usage
-                UsageEvent {
-                    source: UsageSource::Desktop,
-                    local_day: d3,
-                    model_group: "Model Fast".to_string(),
-                    pricing_key: Some("model-fast".to_string()),
-                    input_tokens: 2_000,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    output_tokens: 200,
-                    thinking_tokens: 0,
-                    total_tokens: 2_200,
-                    cost_usd: Some(0.20),
-                    decode_speed: Some(150.0),
-                    ttft_secs: Some(0.8),
-                },
+                usage_event(
+                    UsageSource::Cli,
+                    d1,
+                    "Model Fast",
+                    "model-fast",
+                    (1_000, 90_000, 500, 500, 100),
+                    (Some(0.10), Some(200.0), Some(0.5)),
+                ),
+                usage_event(
+                    UsageSource::Cli,
+                    d2,
+                    "Model Pro",
+                    "model-pro",
+                    (5_000, 10_000, 2_000, 4_000, 3_000),
+                    (Some(2.50), Some(80.0), Some(1.5)),
+                ),
+                usage_event(
+                    UsageSource::Desktop,
+                    d3,
+                    "Model Fast",
+                    "model-fast",
+                    (2_000, 0, 0, 200, 0),
+                    (Some(0.20), Some(150.0), Some(0.8)),
+                ),
             ],
+        }
+    }
+
+    fn ws_item(
+        id: &str,
+        ws: &str,
+        path: &Path,
+        total_tokens: u64,
+        usd: Option<f64>,
+    ) -> ConversationListItem {
+        ConversationListItem {
+            conversation_id: id.to_string(),
+            source: "cli".to_string(),
+            workspace: Some(ws.to_string()),
+            workspace_paths: vec![path.to_string_lossy().into_owned()],
+            total_tokens,
+            priced_usd: usd,
+            ..Default::default()
         }
     }
 
     #[test]
     fn compute_view_switches_metrics_sorting_heatmap_and_filters() {
         let ds = sample_dataset();
+        let v = |q: StatsQuery| ds.compute_view(&q, None);
 
-        // Total tokens: 2026-11-18 (92K) is peak, Model Fast ranks #1.
-        let q_total = StatsQuery {
+        let vt = v(StatsQuery {
             metric: StatsMetric::Total,
             sort: DailySort::MetricDesc,
             ..Default::default()
-        };
-        let v_total = ds.compute_view(&q_total, None);
-        assert_eq!(v_total.daily_rows[0].date, "2026-11-18");
-        assert_eq!(v_total.heatmap_peak.as_ref().unwrap().0, "2026-11-18");
-        assert_eq!(v_total.window_models[0].model, "Model Fast");
+        });
+        assert_eq!(
+            (
+                vt.daily_rows[0].date.as_str(),
+                vt.heatmap_peak.as_ref().unwrap().0.as_str(),
+                vt.window_models[0].model.as_str()
+            ),
+            ("2026-11-18", "2026-11-18", "Model Fast")
+        );
 
-        // Cost ($): 2026-11-19 ($2.50) flips to #1 in both daily list, heatmap, and model ranking.
-        let q_cost = StatsQuery {
+        let vc = v(StatsQuery {
             metric: StatsMetric::Cost,
             sort: DailySort::MetricDesc,
             ..Default::default()
-        };
-        let v_cost = ds.compute_view(&q_cost, None);
-        assert_eq!(v_cost.daily_rows[0].date, "2026-11-19");
-        assert_eq!(v_cost.heatmap_peak.as_ref().unwrap().0, "2026-11-19");
-        assert_eq!(v_cost.window_models[0].model, "Model Pro");
+        });
+        assert_eq!(
+            (
+                vc.daily_rows[0].date.as_str(),
+                vc.heatmap_peak.as_ref().unwrap().0.as_str(),
+                vc.window_models[0].model.as_str()
+            ),
+            ("2026-11-19", "2026-11-19", "Model Pro")
+        );
 
-        // Output metric: 2026-11-19 (4,000) > 2026-11-18 (500) > 2026-11-20 (200)
-        let q_out = StatsQuery {
+        let vo = v(StatsQuery {
             metric: StatsMetric::Output,
             sort: DailySort::MetricDesc,
             ..Default::default()
-        };
-        let v_out = ds.compute_view(&q_out, None);
-        assert_eq!(v_out.daily_rows[0].date, "2026-11-19");
-        assert_eq!(v_out.daily_rows[0].metric_value, MetricValue::Count(4_000));
-        assert_eq!(v_out.total_value, MetricValue::Count(4_700));
+        });
+        assert_eq!(
+            (
+                vo.daily_rows[0].date.as_str(),
+                vo.daily_rows[0].metric_value,
+                vo.total_value
+            ),
+            (
+                "2026-11-19",
+                MetricValue::Count(4_000),
+                MetricValue::Count(4_700)
+            )
+        );
 
-        // Source filter Desktop isolates 2026-11-20 only.
-        let q_desk = StatsQuery {
+        let vd = v(StatsQuery {
             source_filter: SourceFilter::Desktop,
             ..Default::default()
-        };
-        let v_desk = ds.compute_view(&q_desk, None);
-        assert_eq!(v_desk.daily_rows.len(), 1);
-        assert_eq!(v_desk.daily_rows[0].date, "2026-11-20");
+        });
+        assert_eq!(
+            (vd.daily_rows.len(), vd.daily_rows[0].date.as_str()),
+            (1, "2026-11-20")
+        );
 
-        // Model filter isolates Model Pro (2026-11-19) while keeping both models visible in window_models.
-        let q_model = StatsQuery {
+        let vm = v(StatsQuery {
             model_filter: Some("Model Pro".to_string()),
             ..Default::default()
-        };
-        let v_model = ds.compute_view(&q_model, None);
-        assert_eq!(v_model.daily_rows.len(), 1);
-        assert_eq!(v_model.daily_rows[0].date, "2026-11-19");
-        assert_eq!(v_model.window_models.len(), 2);
+        });
+        assert_eq!(
+            (
+                vm.daily_rows.len(),
+                vm.daily_rows[0].date.as_str(),
+                vm.window_models.len()
+            ),
+            (1, "2026-11-19", 2)
+        );
 
-        // Fill empty days over 7d emits 7 consecutive days.
-        let q_fill = StatsQuery {
+        let vf = v(StatsQuery {
             range: RangePreset::Days(7),
             fill_empty_days: true,
             ..Default::default()
-        };
-        let v_fill = ds.compute_view(&q_fill, None);
-        assert_eq!(v_fill.daily_rows.len(), 7);
-        assert_eq!(v_fill.active_days, 3);
-        assert_eq!(v_fill.daily_rows[0].date, "2026-11-20");
-        assert_eq!(v_fill.daily_rows[6].date, "2026-11-14");
+        });
+        assert_eq!(
+            (
+                vf.daily_rows.len(),
+                vf.active_days,
+                vf.daily_rows[0].date.as_str(),
+                vf.daily_rows[6].date.as_str()
+            ),
+            (7, 3, "2026-11-20", "2026-11-14")
+        );
 
-        // Huge range with fill_empty_days is bounded to MAX_GAP_FILL_DAYS.
-        let q_huge = StatsQuery {
+        let vbig = v(StatsQuery {
             range: RangePreset::Days(1_000_000),
             fill_empty_days: true,
             ..Default::default()
-        };
-        let v_huge = ds.compute_view(&q_huge, None);
-        assert_eq!(v_huge.daily_rows.len(), MAX_GAP_FILL_DAYS as usize);
-        assert_eq!(v_huge.active_days, 3);
+        });
+        assert_eq!(
+            (vbig.daily_rows.len(), vbig.active_days),
+            (MAX_GAP_FILL_DAYS as usize, 3)
+        );
 
-        // CacheHitAsc: Day 3 (0.0%) -> Day 2 (58.8%) -> Day 1 (98.4%), while empty gap days sink to the bottom.
-        let q_hit_asc = StatsQuery {
+        // CacheHitAsc: Day 3 (0.0%) -> Day 2 (58.8%) -> Day 1 (98.4%), empty gap days last.
+        let vh = v(StatsQuery {
             range: RangePreset::Days(5),
             sort: DailySort::CacheHitAsc,
             fill_empty_days: true,
             ..Default::default()
-        };
-        let v_hit = ds.compute_view(&q_hit_asc, None);
-        assert_eq!(v_hit.daily_rows[0].date, "2026-11-20");
-        assert_eq!(v_hit.daily_rows[1].date, "2026-11-19");
-        assert_eq!(v_hit.daily_rows[2].date, "2026-11-18");
-        assert_eq!(v_hit.daily_rows[3].summary.requests, 0);
-        assert_eq!(v_hit.daily_rows[4].summary.requests, 0);
+        });
+        assert_eq!(
+            (
+                vh.daily_rows[0].date.as_str(),
+                vh.daily_rows[1].date.as_str(),
+                vh.daily_rows[2].date.as_str()
+            ),
+            ("2026-11-20", "2026-11-19", "2026-11-18")
+        );
+        assert_eq!(
+            (
+                vh.daily_rows[3].summary.requests,
+                vh.daily_rows[4].summary.requests
+            ),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -1219,8 +1142,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let main_repo = dir.path().join("repo-main");
         let main_sub = main_repo.join("src/stats");
-        let main_git = main_repo.join(".git");
-        let wt_gitdir = main_git.join("worktrees/feat-x");
+        let wt_gitdir = main_repo.join(".git/worktrees/feat-x");
         let wt_dir = dir.path().join("repo-wt-feat-x");
         let sibling_dir = dir.path().join("repo-main-other");
 
@@ -1236,172 +1158,127 @@ mod tests {
         .unwrap();
 
         let items = vec![
-            ConversationListItem {
-                conversation_id: "11111111-1111-4111-8111-111111111111".to_string(),
-                source: "cli".to_string(),
-                workspace: Some("repo-main".to_string()),
-                workspace_paths: vec![main_repo.to_string_lossy().into_owned()],
-                total_tokens: 1_000,
-                priced_usd: Some(0.10),
-                ..Default::default()
-            },
-            ConversationListItem {
-                conversation_id: "22222222-2222-4222-8222-222222222222".to_string(),
-                source: "cli".to_string(),
-                workspace: Some("repo-wt-feat-x".to_string()),
-                workspace_paths: vec![wt_dir.to_string_lossy().into_owned()],
-                total_tokens: 2_000,
-                priced_usd: Some(0.25),
-                ..Default::default()
-            },
-            ConversationListItem {
-                conversation_id: "33333333-3333-4333-8333-333333333333".to_string(),
-                source: "cli".to_string(),
-                workspace: Some("repo-main-other".to_string()),
-                workspace_paths: vec![sibling_dir.to_string_lossy().into_owned()],
-                total_tokens: 500,
-                ..Default::default()
-            },
+            ws_item(
+                "11111111-1111-4111-8111-111111111111",
+                "repo-main",
+                &main_repo,
+                1_000,
+                Some(0.10),
+            ),
+            ws_item(
+                "22222222-2222-4222-8222-222222222222",
+                "repo-wt-feat-x",
+                &wt_dir,
+                2_000,
+                Some(0.25),
+            ),
+            ws_item(
+                "33333333-3333-4333-8333-333333333333",
+                "repo-main-other",
+                &sibling_dir,
+                500,
+                None,
+            ),
         ];
+        assert_eq!(
+            filter_and_rank_conversations(&items, "", false, SourceFilter::All, Some(&main_sub)),
+            vec![0, 1]
+        );
+        assert_eq!(
+            filter_and_rank_conversations(&items, "", false, SourceFilter::All, Some(&wt_dir)),
+            vec![0, 1]
+        );
 
-        // Running from a subdirectory of main_repo matches main_repo + linked worktree, never sibling prefix.
-        let matched =
-            filter_and_rank_conversations(&items, "", false, SourceFilter::All, Some(&main_sub));
-        assert_eq!(matched, vec![0, 1]);
-
-        // Running from linked worktree also matches main_repo + worktree.
-        let matched_wt =
-            filter_and_rank_conversations(&items, "", false, SourceFilter::All, Some(&wt_dir));
-        assert_eq!(matched_wt, vec![0, 1]);
-
-        let groups = group_conversations_by_workspace(&items, &[0, 1, 2]);
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].label, "repo-main");
-        assert_eq!(groups[0].total_tokens, 1_000);
-        assert_eq!(groups[1].label, "repo-wt-feat-x");
-        assert_eq!(groups[2].label, "repo-main-other");
+        let g = group_conversations_by_workspace(&items, &[0, 1, 2]);
+        assert_eq!(
+            (
+                g.len(),
+                g[0].label.as_str(),
+                g[0].total_tokens,
+                g[1].label.as_str(),
+                g[2].label.as_str()
+            ),
+            (3, "repo-main", 1_000, "repo-wt-feat-x", "repo-main-other")
+        );
     }
 
     #[test]
     fn stats_quota_report_ages_countdowns_and_serializes_credit_severity_wire_strings() {
-        use std::collections::BTreeMap;
-
-        use crate::agy::quota::{CreditSeverity, QuotaBucket, QuotaSnapshot, QuotaSource};
-
-        // 2026-11-18T12:00:00Z == 1_795_003_200.
-        let now = 1_795_003_200u64 - 3_600;
-        let snap = QuotaSnapshot {
-            updated_at: now - 600,
-            source: QuotaSource::AgyCli,
-            plan_tier: Some("Ultra".to_string()),
-            ultra_tier_label: Some("20x".to_string()),
-            quota: BTreeMap::from([
-                (
-                    "gemini-5h".to_string(),
-                    QuotaBucket {
-                        remaining_fraction: Some(0.70),
-                        reset_in_seconds: Some(18_000),
-                        reset_time: Some("2026-11-18T12:00:00Z".to_string()),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "3p-5h".to_string(),
-                    QuotaBucket {
-                        remaining_fraction: Some(0.50),
-                        reset_in_seconds: Some(3_600),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "prompt_credits".to_string(),
-                    QuotaBucket {
-                        remaining_amount: Some(25),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "flow_credits".to_string(),
-                    QuotaBucket {
-                        remaining_amount: Some(0),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "org_prepaid_credits".to_string(),
-                    QuotaBucket {
-                        remaining_amount: Some(500),
-                        ..Default::default()
-                    },
-                ),
-            ]),
-            history: BTreeMap::new(),
-            email: None,
-            ai_credits: None,
+        let now = 1_795_003_200u64 - 3_600; // 2026-11-18T11:00:00Z
+        let credit = |amt: i64| QuotaBucket {
+            remaining_amount: Some(amt),
+            ..Default::default()
         };
         let res = HubQuotaResult {
-            snapshot: snap,
+            snapshot: QuotaSnapshot {
+                updated_at: now - 600,
+                source: QuotaSource::AgyCli,
+                plan_tier: Some("Ultra".to_string()),
+                ultra_tier_label: Some("20x".to_string()),
+                quota: BTreeMap::from([
+                    (
+                        "gemini-5h".to_string(),
+                        QuotaBucket {
+                            remaining_fraction: Some(0.70),
+                            reset_in_seconds: Some(18_000),
+                            reset_time: Some("2026-11-18T12:00:00Z".to_string()),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "3p-5h".to_string(),
+                        QuotaBucket {
+                            remaining_fraction: Some(0.50),
+                            reset_in_seconds: Some(3_600),
+                            ..Default::default()
+                        },
+                    ),
+                    ("prompt_credits".to_string(), credit(25)),
+                    ("flow_credits".to_string(), credit(0)),
+                    ("org_prepaid_credits".to_string(), credit(500)),
+                ]),
+                history: BTreeMap::new(),
+                email: None,
+                ai_credits: None,
+            },
             from_cache: true,
             live_probe_attempted: false,
             probe_error: None,
         };
 
-        let report = build_stats_quota_report(res, now).expect("expected visible StatsQuotaReport");
-        assert_eq!(report.source, "agy_cli", "AgyCli wire source string");
-        assert_eq!(report.pools.len(), 2, "expected Gemini and Claude/3P pools");
-        assert_eq!(
-            report.pools[0]
+        let report = build_stats_quota_report(res, now).unwrap();
+        assert_eq!((report.source.as_str(), report.pools.len()), ("agy_cli", 2));
+        let reset = |i: usize| {
+            report.pools[i]
                 .short_window
                 .as_ref()
-                .and_then(|w| w.reset_compact.as_deref()),
-            Some("1h"),
-            "absolute reset_time must produce live 1h countdown over stale 5h reset_in_seconds"
-        );
-        assert_eq!(
-            report.pools[1]
-                .short_window
-                .as_ref()
-                .and_then(|w| w.reset_compact.as_deref()),
-            Some("50m"),
-            "relative-only reset_in_seconds must subtract 10m snapshot age"
-        );
+                .and_then(|w| w.reset_compact.as_deref())
+        };
+        assert_eq!((reset(0), reset(1)), (Some("1h"), Some("50m")));
 
-        let json_val = serde_json::to_value(&report).expect("serialize StatsQuotaReport");
-        let credits = json_val["credits"]
-            .as_array()
-            .expect("credits array in JSON");
-        assert_eq!(credits.len(), 3, "expected 3 credit entries");
+        let json_val = serde_json::to_value(&report).unwrap();
+        let cr = json_val["credits"].as_array().unwrap();
+        assert_eq!(cr.len(), 3);
         assert_eq!(
-            credits[0]["severity"],
-            serde_json::json!("critical"),
-            "flow_credits 0 must serialize as lowercase \"critical\""
+            (&cr[0]["severity"], &cr[1]["severity"], &cr[2]["severity"]),
+            (
+                &serde_json::json!("critical"),
+                &serde_json::json!("ok"),
+                &serde_json::json!("low")
+            )
         );
+        let rt: StatsQuotaReport = serde_json::from_value(json_val).unwrap();
         assert_eq!(
-            credits[1]["severity"],
-            serde_json::json!("ok"),
-            "org_prepaid_credits 500 must serialize as lowercase \"ok\""
-        );
-        assert_eq!(
-            credits[2]["severity"],
-            serde_json::json!("low"),
-            "prompt_credits 25 must serialize as lowercase \"low\""
-        );
-        let roundtrip: StatsQuotaReport =
-            serde_json::from_value(json_val).expect("deserialize StatsQuotaReport");
-        assert_eq!(
-            roundtrip.credits[0].severity,
-            CreditSeverity::Critical,
-            "roundtrip Critical"
-        );
-        assert_eq!(
-            roundtrip.credits[1].severity,
-            CreditSeverity::Ok,
-            "roundtrip Ok"
-        );
-        assert_eq!(
-            roundtrip.credits[2].severity,
-            CreditSeverity::Low,
-            "roundtrip Low"
+            (
+                rt.credits[0].severity,
+                rt.credits[1].severity,
+                rt.credits[2].severity
+            ),
+            (
+                CreditSeverity::Critical,
+                CreditSeverity::Ok,
+                CreditSeverity::Low
+            )
         );
     }
 }

@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
 use proptest::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
@@ -14,12 +12,48 @@ use agy_statusline::agy::protobuf::{
 };
 use agy_statusline::config::layout::{GlyphMode, LayoutConfig, ThemeStyle, VisualStyle, WidgetId};
 use agy_statusline::statusline::render::{build_progress_bar, write_statusline};
-use agy_statusline::statusline::{
-    ContextWindow, CostInfo, CurrentUsage, ModelInfo, QuotaBucket, StatuslinePayload, WorkspaceInfo,
-};
+use agy_statusline::statusline::StatuslinePayload;
 use agy_statusline::sys::git::GitInfo;
 
 use common::{build_gen_blob, build_step_meta_blob, TestGenSpec};
+
+fn overflow_fixture(term_width: usize) -> (StatuslinePayload, ConversationMetrics, GitInfo) {
+    let payload: StatuslinePayload = serde_json::from_value(serde_json::json!({
+        "agent_state": "thinking",
+        "cycle_mode": "plan",
+        "model": { "id": "gemini-4", "display_name": "Gemini 4", "effort": "high" },
+        "workspace": { "current_dir": "/work/very-long-workspace-name" },
+        "context_window": {
+            "used_percentage": 42.5,
+            "current_usage": {
+                "input_tokens": 50_000, "output_tokens": 100,
+                "cache_read_input_tokens": 150_000, "cache_creation_input_tokens": 1_000
+            }
+        },
+        "cost": { "total_usd": 1.23, "subagent_usd": 0.25, "estimated": true },
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.75, "reset_in_seconds": 7200 },
+            "gemini-weekly": { "remaining_fraction": 0.92, "reset_in_seconds": 300_000 }
+        },
+        "terminal_width": term_width
+    }))
+    .unwrap();
+    let meta = ConversationMetrics {
+        speed: Some(85.0),
+        last_turn_speed: Some(90.0),
+        e2e_speed: Some(60.0),
+        ttft_secs: Some(1.2),
+        max_context_tokens: Some(512_000),
+        ..Default::default()
+    };
+    let git = GitInfo {
+        branch: Some("feat/extremely-long-branch-name-that-overflows".to_owned()),
+        worktree: Some("wt-long".to_owned()),
+        added: 120,
+        deleted: 45,
+    };
+    (payload, meta, git)
+}
 
 proptest! {
     #[test]
@@ -113,88 +147,19 @@ proptest! {
     ) {
         let styles = [VisualStyle::Plain, VisualStyle::Pill, VisualStyle::Powerline];
         let themes = [
-            ThemeStyle::Default,
-            ThemeStyle::Nord,
-            ThemeStyle::Catppuccin,
-            ThemeStyle::TokyoNight,
-            ThemeStyle::Gruvbox,
-            ThemeStyle::Light,
-            ThemeStyle::Mono,
+            ThemeStyle::Default, ThemeStyle::Nord, ThemeStyle::Catppuccin,
+            ThemeStyle::TokyoNight, ThemeStyle::Gruvbox, ThemeStyle::Light, ThemeStyle::Mono,
         ];
         let glyphs = [GlyphMode::Unicode, GlyphMode::Nerd, GlyphMode::Ascii];
 
         let mut cfg = LayoutConfig::preset_full();
-        cfg.rows[0].push(WidgetId::Spacer);
-        cfg.rows[0].push(WidgetId::QuotaWeekly);
+        cfg.rows[0].extend([WidgetId::Spacer, WidgetId::QuotaWeekly]);
         cfg.style = styles[style_idx];
         cfg.theme = themes[theme_idx];
         cfg.glyph_mode = glyphs[glyph_idx];
         cfg.responsive = true;
 
-        let mut quota = BTreeMap::new();
-        quota.insert(
-            "gemini-5h".to_string(),
-            QuotaBucket {
-                remaining_fraction: Some(0.75),
-                reset_in_seconds: Some(7200),
-                ..Default::default()
-            },
-        );
-        quota.insert(
-            "gemini-weekly".to_string(),
-            QuotaBucket {
-                remaining_fraction: Some(0.92),
-                reset_in_seconds: Some(300_000),
-                ..Default::default()
-            },
-        );
-
-        let payload = StatuslinePayload {
-            agent_state: Some("thinking".to_string()),
-            cycle_mode: Some("plan".to_string()),
-            model: Some(ModelInfo {
-                id: Some("gemini-4".to_string()),
-                display_name: Some("Gemini 4".to_string()),
-                effort: Some("high".to_string()),
-            }),
-            workspace: Some(WorkspaceInfo {
-                current_dir: Some("/work/very-long-workspace-name".to_string()),
-                project_dir: None,
-            }),
-            context_window: Some(ContextWindow {
-                used_percentage: Some(42.5),
-                current_usage: Some(CurrentUsage {
-                    input_tokens: Some(50_000),
-                    output_tokens: Some(100),
-                    cache_read_input_tokens: Some(150_000),
-                    cache_creation_input_tokens: Some(1_000),
-                }),
-                ..Default::default()
-            }),
-            cost: Some(CostInfo {
-                total_usd: Some(1.23),
-                subagent_usd: Some(0.25),
-                estimated: Some(true),
-            }),
-            quota: Some(quota),
-            terminal_width: Some(term_width),
-            ..Default::default()
-        };
-        let meta = ConversationMetrics {
-            speed: Some(85.0),
-            last_turn_speed: Some(90.0),
-            e2e_speed: Some(60.0),
-            ttft_secs: Some(1.2),
-            max_context_tokens: Some(512_000),
-            ..Default::default()
-        };
-        let git = GitInfo {
-            branch: Some("feat/extremely-long-branch-name-that-overflows".to_string()),
-            worktree: Some("wt-long".to_string()),
-            added: 120,
-            deleted: 45,
-        };
-
+        let (payload, meta, git) = overflow_fixture(term_width);
         let mut out = Vec::new();
         write_statusline(&payload, &meta, &git, &cfg, &mut out).unwrap();
         let raw = String::from_utf8(out).unwrap();
@@ -206,11 +171,8 @@ proptest! {
             .unwrap_or(0);
         prop_assert!(
             max_visible_w <= term_width,
-            "max_visible_w={max_visible_w} exceeded term_width={term_width} for {:?}/{:?}/{:?}: {:?}",
-            cfg.style,
-            cfg.theme,
-            cfg.glyph_mode,
-            raw
+            "max_visible_w={max_visible_w} > term_width={term_width} ({:?}/{:?}/{:?}): {:?}",
+            cfg.style, cfg.theme, cfg.glyph_mode, raw
         );
     }
 }

@@ -11,7 +11,7 @@ use super::metric::{
     format_pct, format_usd_full, format_usd_short, heatmap_level_f64, MetricValue, StatsMetric,
     UsageCounters,
 };
-use super::query::{group_conversations_by_workspace, HeatmapWeek, WEEKDAY_NAMES};
+use super::query::{group_conversations_by_workspace, update_peak, HeatmapWeek, WEEKDAY_NAMES};
 use super::{
     ConversationListItem, ConversationStatsReport, ConversationStatus, ConversationsViewOptions,
     DailyUsage, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
@@ -32,36 +32,246 @@ pub(super) const ASCII_HEATMAP: [&str; 5] = ["..", "==", "--", "##", "**"];
 const HEATMAP_ANSI_CODES: [&str; 5] = ["2", "38;5;29", "38;5;36", "38;5;42", "1;38;5;78"];
 const DEFAULT_STATIC_DAILY_LIMIT: usize = 14;
 const DEFAULT_STATIC_TURN_LIMIT: usize = 20;
+const DEFAULT_STATIC_CONVERSATION_LIMIT: usize = 30;
+
+const DIM: &str = "2";
+const BOLD: &str = "1";
+const GREEN: &str = "38;5;78";
+const YELLOW: &str = "38;5;221";
+const RED: &str = "38;5;203";
+const TITLE: &str = "38;5;117";
+const BANNER: &str = "1;38;5;78";
+const ACCENT: &str = "38;5;81";
+const SUB: &str = "38;5;177";
+
+fn plural<'a>(n: u64, singular: &'a str, plural: &'a str) -> &'a str {
+    if n == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn clamped_width<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    default_w: usize,
+    min_w: usize,
+    max_w: usize,
+) -> usize {
+    items
+        .into_iter()
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(default_w)
+        .clamp(min_w, max_w)
+}
+
+#[derive(Clone, Copy)]
+struct RenderCtx {
+    no_color: bool,
+    ascii: bool,
+}
+
+impl RenderCtx {
+    const fn sep(self) -> &'static str {
+        if self.ascii {
+            "|"
+        } else {
+            "·"
+        }
+    }
+    fn style(self, code: &str, text: &str) -> String {
+        if self.no_color {
+            text.to_string()
+        } else {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        }
+    }
+    fn title<W: Write>(self, out: &mut W, title: &str) -> io::Result<()> {
+        writeln!(out, "\n{}", self.style(TITLE, title))
+    }
+    fn dim_note<W: Write>(self, out: &mut W, text: &str) -> io::Result<()> {
+        writeln!(out, "  {}", self.style(DIM, text))
+    }
+    fn banner<W: Write>(
+        self,
+        out: &mut W,
+        parts: impl IntoIterator<Item = Option<String>>,
+    ) -> io::Result<()> {
+        let sep = format!(" {} ", self.sep());
+        let line = parts.into_iter().flatten().collect::<Vec<_>>().join(&sep);
+        writeln!(out, "{}", self.style(BANNER, &line))
+    }
+    fn table<'a>(self, cols: &[Col<'a>]) -> Table<'a> {
+        Table {
+            ctx: self,
+            cols: cols.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Col<'a> {
+    L(&'a str, usize),
+    R(&'a str, usize),
+    R1(&'a str, usize),
+    T(&'a str, usize),
+}
+
+struct Table<'a> {
+    ctx: RenderCtx,
+    cols: Vec<Col<'a>>,
+}
+
+impl<'a> Table<'a> {
+    fn cols(mut self, extra: &[Col<'a>]) -> Self {
+        self.cols.extend_from_slice(extra);
+        self
+    }
+    fn col_if(mut self, cond: bool, col: Col<'a>) -> Self {
+        if cond {
+            self.cols.push(col);
+        }
+        self
+    }
+    fn open<W: Write>(self, out: &mut W, leading_nl: bool) -> io::Result<Self> {
+        let mut r = self.row();
+        for &col in &self.cols {
+            let (Col::L(h, _) | Col::R(h, _) | Col::R1(h, _) | Col::T(h, _)) = col;
+            r.str(h);
+        }
+        let nl = if leading_nl { "\n" } else { "" };
+        writeln!(out, "{nl}{}", self.ctx.style(DIM, &r.line))?;
+        Ok(self)
+    }
+    fn row(&self) -> Row<'_> {
+        Row {
+            tbl: self,
+            col: 0,
+            line: String::with_capacity(96),
+        }
+    }
+}
+
+struct Row<'a> {
+    tbl: &'a Table<'a>,
+    col: usize,
+    line: String,
+}
+
+impl Row<'_> {
+    fn push(&mut self, text: &str, ansi: Option<&str>) -> &mut Self {
+        let Some(&col) = self.tbl.cols.get(self.col) else {
+            return self;
+        };
+        self.col += 1;
+        if matches!(col, Col::L(_, 0)) && text.is_empty() {
+            return self;
+        }
+        self.line.push_str(if matches!(col, Col::R1(..)) {
+            " "
+        } else {
+            "  "
+        });
+        let formatted = match col {
+            Col::L(_, 0) => text.to_string(),
+            Col::L(_, w) => format!("{text:<w$}"),
+            Col::R(_, w) | Col::R1(_, w) => format!("{text:>w$}"),
+            Col::T(_, w) => {
+                let ellipsis = if self.tbl.ctx.ascii { "..." } else { "…" };
+                let trunc = truncate_to_width(text, w, ellipsis);
+                format!("{trunc}{}", " ".repeat(w.saturating_sub(trunc.width())))
+            }
+        };
+        match ansi {
+            Some(code) => self.line.push_str(&self.tbl.ctx.style(code, &formatted)),
+            None => self.line.push_str(&formatted),
+        }
+        self
+    }
+    fn str(&mut self, s: &str) -> &mut Self {
+        self.push(s, None)
+    }
+    fn styled(&mut self, s: &str, code: &str) -> &mut Self {
+        self.push(s, Some(code))
+    }
+    fn u64(&mut self, n: u64) -> &mut Self {
+        self.push(&n.to_string(), None)
+    }
+    fn tok(&mut self, n: u64) -> &mut Self {
+        self.push(&fmt_tok(n), None)
+    }
+    fn period_tokens(&mut self, s: &PeriodSummary, cache: u64) -> &mut Self {
+        self.u64(s.requests)
+            .tok(s.input_tokens)
+            .tok(cache)
+            .tok(s.output_tokens)
+    }
+    fn hit(&mut self, pct: Option<f64>) -> &mut Self {
+        let code = match pct.filter(|p| p.is_finite()) {
+            None => DIM,
+            Some(p) if p >= 80.0 => GREEN,
+            Some(p) if p >= 50.0 => YELLOW,
+            Some(_) => RED,
+        };
+        self.push(&format_pct(pct), Some(code))
+    }
+    fn spd(&mut self, s: Option<f64>) -> &mut Self {
+        self.push(
+            &s.map_or_else(|| "-".to_string(), |v| format!("{v:.1}")),
+            None,
+        )
+    }
+    fn ttft(&mut self, t: Option<f64>) -> &mut Self {
+        let code = match t {
+            Some(v) if v >= 60.0 => Some(RED),
+            Some(v) if v >= 15.0 => Some(YELLOW),
+            _ => None,
+        };
+        self.push(
+            &t.map_or_else(|| "-".to_string(), format_ttft_compact),
+            code,
+        )
+    }
+    fn if_then(&mut self, cond: bool, f: impl FnOnce(&mut Self)) -> &mut Self {
+        if cond {
+            f(self);
+        }
+        self
+    }
+    fn summary_cost_if(&mut self, show: bool, s: &PeriodSummary) -> &mut Self {
+        self.if_then(show, |r| {
+            r.str(&format_usd_full(
+                s.priced_usd,
+                s.priced_requests,
+                s.unpriced_requests,
+            ));
+        })
+    }
+    fn write<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        writeln!(out, "{}", self.line)
+    }
+}
 
 pub(super) fn build_month_header(week_dates: &[Option<Date>]) -> String {
-    let week_months: Vec<Option<usize>> = week_dates
+    let months: Vec<Option<usize>> = week_dates
         .iter()
         .map(|d| d.map(|date| (date.month() - 1) as usize))
         .collect();
-
     let mut out = String::new();
-
-    for (w, maybe_m) in week_months.iter().copied().enumerate() {
-        let Some(m) = maybe_m else {
-            continue;
-        };
+    for (w, maybe_m) in months.iter().copied().enumerate() {
+        let Some(m) = maybe_m else { continue };
         let show = if w == 0 {
-            week_months
-                .get(1)
-                .copied()
-                .flatten()
-                .is_none_or(|m1| m1 == m)
+            months.get(1).copied().flatten().is_none_or(|m1| m1 == m)
         } else {
-            week_months[w - 1] != Some(m)
+            months[w - 1] != Some(m)
         };
         let col_pos = w * 3;
-        let min_col = if out.is_empty() { 0 } else { out.len() + 1 };
-        if show && col_pos >= min_col {
+        if show && col_pos >= if out.is_empty() { 0 } else { out.len() + 1 } {
             out.push_str(&" ".repeat(col_pos - out.len()));
             out.push_str(MONTH_NAMES[m]);
         }
     }
-
     out
 }
 
@@ -70,10 +280,10 @@ fn weekly_usage_to_heatmap(report: &StatsReport) -> Vec<HeatmapWeek> {
         .weekly
         .iter()
         .map(|week| {
-            let mon_date: Option<Date> = week.week_start.parse().ok();
+            let mon: Option<Date> = week.week_start.parse().ok();
             let daily = std::array::from_fn(|wd_idx| {
                 week.daily_tokens[wd_idx].map(|tok| {
-                    let date = mon_date
+                    let date = mon
                         .and_then(|m| m.checked_add((wd_idx as i64).days()).ok())
                         .map_or_else(|| week.week_start.clone(), |d| d.to_string());
                     (date, MetricValue::Count(tok))
@@ -88,148 +298,82 @@ fn weekly_usage_to_heatmap(report: &StatsReport) -> Vec<HeatmapWeek> {
         .collect()
 }
 
-fn style_wrap(no_color: bool, code: &str, text: &str) -> String {
-    if no_color {
-        text.to_string()
-    } else {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    }
-}
-
-fn write_window_row<W: Write>(
-    out: &mut W,
-    label: &str,
-    summary: &PeriodSummary,
-    show_cost: bool,
-) -> io::Result<()> {
-    write!(
-        out,
-        "  {:<10} {:>6}  {:>8}  {:>8}  {:>8}  {:>8}  {:>9}",
-        label,
-        summary.requests,
-        fmt_tok(summary.input_tokens),
-        fmt_tok(summary.cache_read_tokens),
-        fmt_tok(summary.output_tokens),
-        fmt_tok(summary.thinking_tokens),
-        format_pct(summary.cache_hit_pct()),
-    )?;
-    if show_cost {
-        write!(
-            out,
-            "  {}",
-            format_usd_full(
-                summary.priced_usd,
-                summary.priced_requests,
-                summary.unpriced_requests,
-            )
-        )?;
-    }
-    writeln!(out)
-}
-
-fn pad_model_cell(name: &str, width: usize, ascii: bool) -> String {
-    let ellipsis = if ascii { "..." } else { "…" };
-    let truncated = truncate_to_width(name, width, ellipsis);
-    let pad = width.saturating_sub(truncated.width());
-    format!("{truncated}{}", " ".repeat(pad))
-}
-
 fn write_heatmap_grid<W: Write>(
     out: &mut W,
     weeks: &[HeatmapWeek],
     metric: StatsMetric,
     include_metric_tag: bool,
-    no_color: bool,
-    ascii: bool,
+    ctx: RenderCtx,
 ) -> io::Result<()> {
-    let week_dates: Vec<Option<Date>> = weeks.iter().map(|w| w.week_start.parse().ok()).collect();
     let mut peak: Option<(String, &'static str, MetricValue)> = None;
-
     for week in weeks {
         for (wd_idx, slot) in week.daily.iter().enumerate() {
             if let Some((date, val)) = slot {
-                if val.is_positive()
-                    && peak
-                        .as_ref()
-                        .is_none_or(|(_, _, p)| val.magnitude() > p.magnitude())
-                {
-                    peak = Some((date.clone(), WEEKDAY_NAMES[wd_idx], *val));
-                }
+                update_peak(&mut peak, date, WEEKDAY_NAMES[wd_idx], *val);
             }
         }
     }
 
-    let glyphs = if ascii {
+    let glyphs = if ctx.ascii {
         &ASCII_HEATMAP
     } else {
         &UNICODE_HEATMAP
     };
+    let sep = ctx.sep();
     let peak_mag = peak.as_ref().map_or(0.0, |(_, _, v)| v.magnitude());
-    let peak_note = match peak {
-        Some((date, wd, val)) => {
-            format!("peak {} on {date} ({wd})", metric.format_display(val, true))
-        }
-        None => "no activity".to_string(),
-    };
-    let sep = if ascii { "|" } else { "·" };
-    let legend_tiles: String = (0..5)
-        .map(|lvl| style_wrap(no_color, HEATMAP_ANSI_CODES[lvl], glyphs[lvl]))
+    let peak_note = peak.map_or_else(
+        || "no activity".to_string(),
+        |(d, wd, v)| format!("peak {} on {d} ({wd})", metric.format_display(v, true)),
+    );
+    let legend_tiles = (0..5)
+        .map(|lvl| ctx.style(HEATMAP_ANSI_CODES[lvl], glyphs[lvl]))
         .collect::<Vec<_>>()
         .join(" ");
-    let legend = format!(
-        "{} {} {}",
-        style_wrap(no_color, "2", "Less"),
-        legend_tiles,
-        style_wrap(no_color, "2", "More"),
-    );
-    let span_weeks = if weeks.is_empty() {
+    let span = if weeks.is_empty() {
         ACTIVITY_WEEKS
     } else {
         weeks.len()
     };
     let title = if include_metric_tag {
-        format!("Activity ({span_weeks}w {sep} {}):", metric.label())
+        format!("Activity ({span}w {sep} {}):", metric.label())
     } else {
-        format!("Activity ({span_weeks}w):")
+        format!("Activity ({span}w):")
     };
-
     writeln!(
         out,
-        "\n{} {peak_note} {sep} {legend}",
-        style_wrap(no_color, "38;5;117", &title),
+        "\n{} {peak_note} {sep} {} {legend_tiles} {}",
+        ctx.style(TITLE, &title),
+        ctx.style(DIM, "Less"),
+        ctx.style(DIM, "More"),
     )?;
     if weeks.is_empty() {
         return Ok(());
     }
 
+    let week_dates: Vec<Option<Date>> = weeks.iter().map(|w| w.week_start.parse().ok()).collect();
     let month_hdr = build_month_header(&week_dates);
     if !month_hdr.is_empty() {
-        writeln!(
-            out,
-            "{}",
-            style_wrap(no_color, "2", &format!("       {month_hdr}"))
-        )?;
+        writeln!(out, "{}", ctx.style(DIM, &format!("       {month_hdr}")))?;
     }
 
     for (wd_idx, wd_name) in WEEKDAY_NAMES.iter().enumerate() {
-        let wd_label = style_wrap(no_color, "2", wd_name);
+        let wd_label = ctx.style(DIM, wd_name);
         if let Some(last_w) = weeks.iter().rposition(|w| w.daily[wd_idx].is_some()) {
-            let mut row_cells = Vec::with_capacity(last_w + 1);
-            for week in &weeks[..=last_w] {
-                match &week.daily[wd_idx] {
+            let cells: Vec<String> = weeks[..=last_w]
+                .iter()
+                .map(|week| match &week.daily[wd_idx] {
                     Some((_, val)) => {
                         let lvl = heatmap_level_f64(val.magnitude(), peak_mag);
-                        row_cells.push(style_wrap(no_color, HEATMAP_ANSI_CODES[lvl], glyphs[lvl]));
+                        ctx.style(HEATMAP_ANSI_CODES[lvl], glyphs[lvl])
                     }
-                    None => row_cells.push("  ".to_string()),
-                }
-            }
-            writeln!(out, "  {wd_label}  {}", row_cells.join(" "))?;
+                    None => "  ".to_string(),
+                })
+                .collect();
+            writeln!(out, "  {wd_label}  {}", cells.join(" "))?;
         } else {
             writeln!(out, "  {wd_label}")?;
         }
     }
-
     Ok(())
 }
 
@@ -240,8 +384,7 @@ fn static_bar(value: f64, max: f64, width: usize, ascii: bool) -> String {
     let filled = ((value / max).clamp(0.0, 1.0) * (width as f64))
         .round()
         .max(1.0) as usize;
-    let ch = if ascii { "#" } else { "█" };
-    ch.repeat(filled.min(width))
+    (if ascii { "#" } else { "█" }).repeat(filled.min(width))
 }
 
 fn write_daily_table<W: Write>(
@@ -249,95 +392,74 @@ fn write_daily_table<W: Write>(
     report: &StatsReport,
     metric: StatsMetric,
     show_cost: bool,
-    no_color: bool,
-    ascii: bool,
+    ctx: RenderCtx,
 ) -> io::Result<()> {
+    use Col::*;
     if report.daily.is_empty() {
         return Ok(());
     }
-
     // Show newest days first; cap unfiltered all-time static output to 14 active days.
     let mut rows: Vec<&DailyUsage> = report.daily.iter().rev().collect();
     let total_days = rows.len();
-    let omitted = if report.filter_days.is_none() && rows.len() > DEFAULT_STATIC_DAILY_LIMIT {
+    let omitted = if report.filter_days.is_none() && total_days > DEFAULT_STATIC_DAILY_LIMIT {
         rows.truncate(DEFAULT_STATIC_DAILY_LIMIT);
         total_days - rows.len()
     } else {
         0
     };
-
-    let sep = if ascii { "|" } else { "·" };
-    let section_title = if omitted > 0 {
+    let title = if omitted > 0 {
         format!(
-            "Daily (latest {} of {total_days}d {sep} {}):",
+            "Daily (latest {} of {total_days}d {} {}):",
             rows.len(),
+            ctx.sep(),
             metric.label()
         )
     } else {
-        format!("Daily ({total_days}d {sep} {}):", metric.label())
+        format!("Daily ({total_days}d {} {}):", ctx.sep(), metric.label())
     };
-    writeln!(
-        out,
-        "\n{}",
-        style_wrap(no_color, "38;5;117", &section_title)
-    )?;
+    ctx.title(out, &title)?;
 
-    let metric_hdr = metric.label();
     let cost_extra = show_cost && metric != StatsMetric::Cost;
-    let cost_col_hdr = if cost_extra { "  Est. Cost" } else { "" };
-    let hdr = format!(
-        "  {:<10} {:>6}  {:>8}  {:>8}  {:>8}  {:>9}  {:>10}{cost_col_hdr}  Bar",
-        "Date", "Turns", "Input", "Cache", "Output", "Cache Hit", metric_hdr
-    );
-    writeln!(out, "{}", style_wrap(no_color, "2", &hdr))?;
+    let tbl = ctx
+        .table(&[
+            L("Date", 10),
+            R1("Turns", 6),
+            R("Input", 8),
+            R("Cache", 8),
+            R("Output", 8),
+            R("Cache Hit", 9),
+            R(metric.label(), 10),
+        ])
+        .col_if(cost_extra, R("Est. Cost", 9))
+        .col_if(true, L("Bar", 0))
+        .open(out, false)?;
 
     let max_mag = rows
         .iter()
         .map(|d| metric.extract(*d).magnitude())
         .fold(0.0_f64, f64::max);
-
     for d in &rows {
-        let cache_tot = d.cache_read_tokens.saturating_add(d.cache_write_tokens);
-        let hit = format_pct(d.cache_hit_pct());
+        let cache = d.cache_read_tokens.saturating_add(d.cache_write_tokens);
         let val = metric.extract(*d);
-        let val_str = metric.format_display(val, true);
-        let bar = static_bar(val.magnitude(), max_mag, 10, ascii);
-        write!(
-            out,
-            "  {:<10} {:>6}  {:>8}  {:>8}  {:>8}  {:>9}  {}",
-            d.date,
-            d.requests,
-            fmt_tok(d.input_tokens),
-            fmt_tok(cache_tot),
-            fmt_tok(d.output_tokens),
-            hit,
-            style_wrap(no_color, "1;38;5;81", &format!("{val_str:>10}")),
-        )?;
-        if cost_extra {
-            let cost_val = StatsMetric::Cost.extract(*d);
-            write!(
-                out,
-                "  {:>9}",
-                StatsMetric::Cost.format_display(cost_val, true)
-            )?;
-        }
-        if !bar.is_empty() {
-            write!(out, "  {}", style_wrap(no_color, "38;5;42", &bar))?;
-        }
-        writeln!(out)?;
+        let bar = static_bar(val.magnitude(), max_mag, 10, ctx.ascii);
+        tbl.row()
+            .str(&d.date)
+            .u64(d.requests)
+            .tok(d.input_tokens)
+            .tok(cache)
+            .tok(d.output_tokens)
+            .str(&format_pct(d.cache_hit_pct()))
+            .styled(&metric.format_display(val, true), "1;38;5;81")
+            .if_then(cost_extra, |r| {
+                r.str(&StatsMetric::Cost.format_display(StatsMetric::Cost.extract(*d), true));
+            })
+            .styled(&bar, "38;5;42")
+            .write(out)?;
     }
-
     if omitted > 0 {
-        writeln!(
+        ctx.dim_note(
             out,
-            "  {}",
-            style_wrap(
-                no_color,
-                "2",
-                &format!(
-                    "... {omitted} older active days omitted (use --days N or interactive TUI)"
-                ),
-            )
+            &format!("... {omitted} older active days omitted (use --days N or interactive TUI)"),
         )?;
     }
     Ok(())
@@ -356,10 +478,9 @@ pub(super) fn format_quota_window_brief(
     win: &QuotaWindowReport,
     is_long_window: bool,
 ) -> String {
-    let metric = match win.remaining_amount {
-        Some(amt) => amt.to_string(),
-        None => format_quota_pct(win.remaining_pct),
-    };
+    let metric = win
+        .remaining_amount
+        .map_or_else(|| format_quota_pct(win.remaining_pct), |a| a.to_string());
     let display_label = if win.label.eq_ignore_ascii_case(pool_name) {
         if is_long_window {
             "7d"
@@ -373,9 +494,7 @@ pub(super) fn format_quota_window_brief(
     };
     let mut out = format!("{display_label} {metric}");
     if let Some(ref reset) = win.reset_compact {
-        out.push_str(" (");
-        out.push_str(reset);
-        out.push(')');
+        let _ = write!(out, " ({reset})");
     }
     if win.remaining_amount.is_none() && win.will_exhaust_before_reset && win.remaining_pct > 0.0 {
         out.push_str(" !");
@@ -383,199 +502,167 @@ pub(super) fn format_quota_window_brief(
     out
 }
 
-fn push_retry_class_parts(
+fn format_retry_inner(diag: &ScanDiagnostics, ascii: bool, compact: bool) -> Option<String> {
+    if diag.retry_count == 0 {
+        return None;
+    }
+    let times = if ascii { "x" } else { "×" };
+    let mut parts: Vec<String> = [
+        (diag.retries_429, "429"),
+        (diag.retries_503, "503"),
+        (
+            diag.retries_non_429_503(),
+            if compact { "err" } else { "other" },
+        ),
+    ]
+    .into_iter()
+    .filter(|&(n, _)| n > 0)
+    .map(|(n, lbl)| format!("{n}{times}{lbl}"))
+    .collect();
+    let delay = diag
+        .total_retry_delay_secs
+        .is_finite()
+        .then_some(diag.total_retry_delay_secs)
+        .filter(|&s| s >= 0.5);
+    if compact {
+        let base = if parts.is_empty() {
+            format!("{} retry", diag.retry_count)
+        } else {
+            parts.join(" ")
+        };
+        return Some(match delay {
+            Some(s) => format!(
+                "{base} ({})",
+                format_duration_compact(s.round().max(1.0) as u64)
+            ),
+            None => base,
+        });
+    }
+    if let Some(s) = delay {
+        let d = if s >= 60.0 {
+            format_duration_compact(s.round() as u64)
+        } else {
+            format!("{s:.1}s")
+        };
+        parts.push(format!("{d} delay"));
+    }
+    let noun = plural(diag.retry_count, "retry", "retries");
+    Some(if parts.is_empty() {
+        format!("{} {noun}", diag.retry_count)
+    } else {
+        format!("{} {noun} ({})", diag.retry_count, parts.join(", "))
+    })
+}
+
+fn diagnostic_parts(
     diag: &ScanDiagnostics,
     ascii: bool,
-    other_label: &str,
-    parts: &mut Vec<String>,
-) {
-    let times = if ascii { "x" } else { "×" };
-    if diag.retries_429 > 0 {
-        parts.push(format!("{}{times}429", diag.retries_429));
-    }
-    if diag.retries_503 > 0 {
-        parts.push(format!("{}{times}503", diag.retries_503));
-    }
-    let other = diag.retries_non_429_503();
-    if other > 0 {
-        parts.push(format!("{other}{times}{other_label}"));
-    }
+    compact: bool,
+) -> Vec<(&'static str, String)> {
+    let retry_ansi = if diag.retries_429 > 0 { RED } else { YELLOW };
+    let cmp_lbl = if compact {
+        "cmp"
+    } else {
+        plural(diag.compaction_steps, "compaction", "compactions")
+    };
+    let err_lbl = if compact {
+        "err"
+    } else {
+        plural(diag.error_steps, "error", "errors")
+    };
+    [
+        format_retry_inner(diag, ascii, compact).map(|s| (retry_ansi, s)),
+        (diag.compaction_steps > 0)
+            .then(|| (YELLOW, format!("{} {cmp_lbl}", diag.compaction_steps))),
+        (diag.error_steps > 0).then(|| (RED, format!("{} {err_lbl}", diag.error_steps))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn format_diagnostics_inner(diag: &ScanDiagnostics, ascii: bool, compact: bool) -> Option<String> {
+    let parts: Vec<String> = diagnostic_parts(diag, ascii, compact)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(if ascii { " | " } else { " · " }))
 }
 
 /// Compact retry anomaly label for tight TUI strips (e.g. `2×429 1×503 (12s)`).
 pub(super) fn format_retry_compact(diag: &ScanDiagnostics, ascii: bool) -> Option<String> {
-    if diag.retry_count == 0 {
-        return None;
-    }
-    let mut parts = Vec::new();
-    push_retry_class_parts(diag, ascii, "err", &mut parts);
-    let mut out = if parts.is_empty() {
-        format!("{} retry", diag.retry_count)
-    } else {
-        parts.join(" ")
-    };
-    if diag.total_retry_delay_secs.is_finite() && diag.total_retry_delay_secs >= 0.5 {
-        let secs = diag.total_retry_delay_secs.round().max(1.0) as u64;
-        let _ = write!(out, " ({})", format_duration_compact(secs));
-    }
-    Some(out)
+    format_retry_inner(diag, ascii, true)
 }
 
 /// Compact diagnostics summary for TUI summary cards (e.g. `2×429 1×503 (12s) · 2 cmp`).
 pub(super) fn format_diagnostics_compact(diag: &ScanDiagnostics, ascii: bool) -> Option<String> {
-    if diag.is_empty() {
-        return None;
-    }
-    let sep = if ascii { " | " } else { " · " };
-    let mut parts = Vec::new();
-    if let Some(retries) = format_retry_compact(diag, ascii) {
-        parts.push(retries);
-    }
-    if diag.compaction_steps > 0 {
-        parts.push(format!("{} cmp", diag.compaction_steps));
-    }
-    if diag.error_steps > 0 {
-        parts.push(format!("{} err", diag.error_steps));
-    }
-    (!parts.is_empty()).then(|| parts.join(sep))
-}
-
-pub(super) fn format_retry_breakdown(diag: &ScanDiagnostics, ascii: bool) -> Option<String> {
-    if diag.retry_count == 0 {
-        return None;
-    }
-    let mut parts = Vec::new();
-    push_retry_class_parts(diag, ascii, "other", &mut parts);
-    if diag.total_retry_delay_secs.is_finite() && diag.total_retry_delay_secs >= 0.5 {
-        let secs = diag.total_retry_delay_secs;
-        let delay = if secs >= 60.0 {
-            format_duration_compact(secs.round() as u64)
-        } else {
-            format!("{secs:.1}s")
-        };
-        parts.push(format!("{delay} delay"));
-    }
-    let noun = if diag.retry_count == 1 {
-        "retry"
-    } else {
-        "retries"
-    };
-    if parts.is_empty() {
-        Some(format!("{} {noun}", diag.retry_count))
-    } else {
-        Some(format!(
-            "{} {noun} ({})",
-            diag.retry_count,
-            parts.join(", ")
-        ))
-    }
-}
-
-pub(super) fn format_diagnostics_summary(diag: &ScanDiagnostics, ascii: bool) -> Option<String> {
-    if diag.is_empty() {
-        return None;
-    }
-    let sep = if ascii { " | " } else { " · " };
-    let mut parts = Vec::new();
-    if let Some(retries) = format_retry_breakdown(diag, ascii) {
-        parts.push(retries);
-    }
-    if diag.compaction_steps > 0 {
-        let noun = if diag.compaction_steps == 1 {
-            "compaction"
-        } else {
-            "compactions"
-        };
-        parts.push(format!("{} {noun}", diag.compaction_steps));
-    }
-    if diag.error_steps > 0 {
-        let noun = if diag.error_steps == 1 {
-            "error"
-        } else {
-            "errors"
-        };
-        parts.push(format!("{} {noun}", diag.error_steps));
-    }
-    (!parts.is_empty()).then(|| parts.join(sep))
-}
-
-fn quota_window_ansi(win: &QuotaWindowReport) -> &'static str {
-    match win.severity() {
-        QuotaSeverity::Critical => "1;38;5;203",
-        QuotaSeverity::Exhausting => "1;38;5;221",
-        QuotaSeverity::Warn => "38;5;221",
-        QuotaSeverity::Ok => "38;5;78",
-    }
+    format_diagnostics_inner(diag, ascii, true)
 }
 
 fn write_quota_section<W: Write>(
     out: &mut W,
     q: &StatsQuotaReport,
-    no_color: bool,
-    ascii: bool,
+    ctx: RenderCtx,
 ) -> io::Result<()> {
     if !q.has_visible_content() {
         return Ok(());
     }
-    let sep = if ascii { " | " } else { " · " };
-    let mut meta = Vec::new();
-    if let Some(tier) = q.plan_tier.as_deref() {
-        let clean = sanitize_inline_text(tier);
-        if !clean.is_empty() {
-            meta.push(clean);
-        }
-    }
-    if let Some(credits) = q.ai_credits {
-        let tag = match classify_credit_severity(credits) {
-            CreditSeverity::Critical => " [empty]",
-            CreditSeverity::Low => " [low]",
-            CreditSeverity::Ok => "",
-        };
-        meta.push(format!("AI credits {credits}{tag}"));
-    }
-    meta.push(format_quota_source_age(q));
+    let sep = if ctx.ascii { " | " } else { " · " };
+    let meta: Vec<String> = [
+        q.plan_tier
+            .as_deref()
+            .map(sanitize_inline_text)
+            .filter(|s| !s.is_empty()),
+        q.ai_credits.map(|credits| {
+            let tag = match classify_credit_severity(credits) {
+                CreditSeverity::Critical => " [empty]",
+                CreditSeverity::Low => " [low]",
+                CreditSeverity::Ok => "",
+            };
+            format!("AI credits {credits}{tag}")
+        }),
+        Some(format_quota_source_age(q)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    ctx.title(out, &format!("Quota ({}):", meta.join(sep)))?;
 
-    let hdr = format!("Quota ({}):", meta.join(sep));
-    writeln!(out, "\n{}", style_wrap(no_color, "38;5;117", &hdr))?;
-
-    let mut items = Vec::new();
-    for pool in &q.pools {
-        let mut wins = Vec::new();
-        if let Some(ref short) = pool.short_window {
-            wins.push(style_wrap(
-                no_color,
-                quota_window_ansi(short),
-                &format_quota_window_brief(&pool.name, short, false),
-            ));
-        }
-        if let Some(ref long) = pool.long_window {
-            wins.push(style_wrap(
-                no_color,
-                quota_window_ansi(long),
-                &format_quota_window_brief(&pool.name, long, true),
-            ));
-        }
-        if !wins.is_empty() {
-            items.push(format!(
-                "{} {}",
-                style_wrap(no_color, "1", &pool.name),
-                wins.join(", ")
-            ));
-        }
-    }
+    let mut items: Vec<String> = q
+        .pools
+        .iter()
+        .filter_map(|pool| {
+            let wins: Vec<String> = [
+                (pool.short_window.as_ref(), false),
+                (pool.long_window.as_ref(), true),
+            ]
+            .into_iter()
+            .filter_map(|(opt, is_long)| {
+                let win = opt?;
+                let code = match win.severity() {
+                    QuotaSeverity::Critical => "1;38;5;203",
+                    QuotaSeverity::Exhausting => "1;38;5;221",
+                    QuotaSeverity::Warn => YELLOW,
+                    QuotaSeverity::Ok => GREEN,
+                };
+                Some(ctx.style(code, &format_quota_window_brief(&pool.name, win, is_long)))
+            })
+            .collect();
+            (!wins.is_empty())
+                .then(|| format!("{} {}", ctx.style(BOLD, &pool.name), wins.join(", ")))
+        })
+        .collect();
     for credit in q.extra_credits() {
         let code = match credit.severity {
             CreditSeverity::Critical => "1;38;5;203",
-            CreditSeverity::Low => "38;5;221",
-            CreditSeverity::Ok => "38;5;78",
+            CreditSeverity::Low => YELLOW,
+            CreditSeverity::Ok => GREEN,
         };
-        items.push(style_wrap(
-            no_color,
+        items.push(ctx.style(
             code,
             &format!("{} {}", credit.label, credit.remaining_amount),
         ));
     }
-
     if !items.is_empty() {
         writeln!(out, "  {}", items.join(sep))?;
     }
@@ -586,58 +673,44 @@ fn write_models_table<W: Write>(
     out: &mut W,
     models: &[ModelStats],
     section_title: Option<&str>,
-    width_bounds: (usize, usize),
+    (min_w, max_w): (usize, usize),
     show_cost: bool,
-    no_color: bool,
-    ascii: bool,
+    ctx: RenderCtx,
 ) -> io::Result<()> {
-    let cost_hdr = if show_cost { "  Est. Cost" } else { "" };
+    use Col::*;
+    let model_w = clamped_width(models.iter().map(|m| m.model.as_str()), min_w, min_w, max_w);
     if let Some(title) = section_title {
-        writeln!(out, "\n{}", style_wrap(no_color, "38;5;117", title))?;
-    } else {
-        writeln!(out)?;
+        ctx.title(out, title)?;
     }
-    let (min_w, max_w) = width_bounds;
-    let model_w = models
-        .iter()
-        .map(|m| m.model.width())
-        .max()
-        .unwrap_or(min_w)
-        .clamp(min_w, max_w);
-    let model_hdr = format!(
-        "  {:<model_w$} {:>6}  {:>8}  {:>8}  {:>8}  {:>9}  {:>9}  {:>8}{cost_hdr}",
-        "Model", "Turns", "Tokens", "Output", "Thinking", "Cache Hit", "Med tok/s", "Med TTFT"
-    );
-    writeln!(out, "{}", style_wrap(no_color, "2", &model_hdr))?;
+    let tbl = ctx
+        .table(&[
+            T("Model", model_w),
+            R1("Turns", 6),
+            R("Tokens", 8),
+            R("Output", 8),
+            R("Thinking", 8),
+            R("Cache Hit", 9),
+            R("Med tok/s", 9),
+            R("Med TTFT", 8),
+        ])
+        .col_if(show_cost, R("Est. Cost", 9))
+        .open(out, section_title.is_none())?;
 
     for m in models {
-        let model_cell = pad_model_cell(&m.model, model_w, ascii);
-        let hit = format_styled_cache_hit(m.cache_hit_pct(), 9, no_color);
-        let speed_str = m
-            .median_tok_per_sec
-            .map_or_else(|| "-".to_string(), |s| format!("{s:.1}"));
-        let ttft_str = format_styled_ttft(m.median_ttft_secs, 8, no_color);
-        write!(
-            out,
-            "  {} {:>6}  {:>8}  {:>8}  {:>8}  {}  {:>9}  {}",
-            model_cell,
-            m.requests,
-            fmt_tok(m.total_tokens),
-            fmt_tok(m.output_tokens),
-            fmt_tok(m.thinking_tokens),
-            hit,
-            speed_str,
-            ttft_str
-        )?;
-        if show_cost {
-            let priced_reqs = m.requests.saturating_sub(m.unpriced_requests);
-            write!(
-                out,
-                "  {:>9}",
-                format_usd_full(m.priced_usd, priced_reqs, m.unpriced_requests)
-            )?;
-        }
-        writeln!(out)?;
+        let priced = m.requests.saturating_sub(m.unpriced_requests);
+        tbl.row()
+            .str(&m.model)
+            .u64(m.requests)
+            .tok(m.total_tokens)
+            .tok(m.output_tokens)
+            .tok(m.thinking_tokens)
+            .hit(m.cache_hit_pct())
+            .spd(m.median_tok_per_sec)
+            .ttft(m.median_ttft_secs)
+            .if_then(show_cost, |r| {
+                r.str(&format_usd_full(m.priced_usd, priced, m.unpriced_requests));
+            })
+            .write(out)?;
     }
     Ok(())
 }
@@ -651,66 +724,80 @@ pub(super) fn render_stats_report_with_metric<W: Write>(
     ascii: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let sep = if ascii { "|" } else { "·" };
-    let mut header = format!(
-        "agy-statusline stats {sep} Local {} ({})",
-        report.today_local, report.timezone
-    );
-    if let Some(d) = report.filter_days {
-        let _ = write!(header, " {sep} Last {d}d");
-    }
-    if metric != StatsMetric::Total {
-        let _ = write!(header, " {sep} Metric {}", metric.label());
-    }
-    if let Some(first) = &report.first_active_date {
-        let _ = write!(header, " {sep} first {first}");
-    }
-    writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
+    use Col::*;
+    let ctx = RenderCtx { no_color, ascii };
+    ctx.banner(
+        out,
+        [
+            Some("agy-statusline stats".to_string()),
+            Some(format!(
+                "Local {} ({})",
+                report.today_local, report.timezone
+            )),
+            report.filter_days.map(|d| format!("Last {d}d")),
+            (metric != StatsMetric::Total).then(|| format!("Metric {}", metric.label())),
+            report
+                .first_active_date
+                .as_deref()
+                .map(|f| format!("first {f}")),
+        ],
+    )?;
 
     let show_cost =
         report.windows.all_time.priced_requests > 0 || report.totals.priced_requests > 0;
-    let cost_hdr = if show_cost { "  Est. Cost" } else { "" };
+    let win_tbl = ctx
+        .table(&[
+            L("Window", 10),
+            R1("Turns", 6),
+            R("Input", 8),
+            R("Cache", 8),
+            R("Output", 8),
+            R("Thinking", 8),
+            R("Cache Hit", 9),
+        ])
+        .col_if(show_cost, L("Est. Cost", 0))
+        .open(out, false)?;
 
-    let window_header =
-        format!("  Window      Turns     Input     Cache    Output  Thinking  Cache Hit{cost_hdr}");
-    writeln!(out, "{}", style_wrap(no_color, "2", &window_header))?;
-
-    if let Some(d) = report.filter_days {
-        write_window_row(out, &format!("Last {d}d"), &report.totals, show_cost)?;
+    let filter_label = report.filter_days.map(|d| format!("Last {d}d"));
+    for (label, s) in filter_label
+        .as_deref()
+        .map(|l| (l, &report.totals))
+        .into_iter()
+        .chain([
+            ("Today", &report.windows.today),
+            ("7d", &report.windows.last_7d),
+            ("30d", &report.windows.last_30d),
+            ("All-Time", &report.windows.all_time),
+        ])
+    {
+        win_tbl
+            .row()
+            .str(label)
+            .period_tokens(s, s.cache_read_tokens)
+            .tok(s.thinking_tokens)
+            .str(&format_pct(s.cache_hit_pct()))
+            .summary_cost_if(show_cost, s)
+            .write(out)?;
     }
-    write_window_row(out, "Today", &report.windows.today, show_cost)?;
-    write_window_row(out, "7d", &report.windows.last_7d, show_cost)?;
-    write_window_row(out, "30d", &report.windows.last_30d, show_cost)?;
-    write_window_row(out, "All-Time", &report.windows.all_time, show_cost)?;
 
     if let Some(quota) = report.quota.as_ref() {
-        write_quota_section(out, quota, no_color, ascii)?;
+        write_quota_section(out, quota, ctx)?;
     }
-
     match (metric, metric_heatmap) {
         (m, Some(weeks)) if m != StatsMetric::Total => {
-            write_heatmap_grid(out, weeks, m, true, no_color, ascii)?;
+            write_heatmap_grid(out, weeks, m, true, ctx)?;
         }
         _ => {
             let fallback = weekly_usage_to_heatmap(report);
-            write_heatmap_grid(out, &fallback, StatsMetric::Total, false, no_color, ascii)?;
+            write_heatmap_grid(out, &fallback, StatsMetric::Total, false, ctx)?;
         }
     }
-
-    write_daily_table(out, report, metric, show_cost, no_color, ascii)?;
+    write_daily_table(out, report, metric, show_cost, ctx)?;
 
     if report.models.is_empty() {
         writeln!(out, "\nModels: none recorded")?;
     } else {
-        write_models_table(
-            out,
-            &report.models,
-            None,
-            (20, 36),
-            show_cost,
-            no_color,
-            ascii,
-        )?;
+        write_models_table(out, &report.models, None, (20, 36), show_cost, ctx)?;
     }
 
     let db_speed = report
@@ -723,32 +810,26 @@ pub(super) fn render_stats_report_with_metric<W: Write>(
         .map_or_else(|| "-".to_string(), |t| format!("{t:.2}s"));
     writeln!(
         out,
-        "\nSQLite Turns: {} turns across {} DBs {sep} med {} {sep} TTFT {}",
-        report.sqlite.completed_turns, report.sqlite.db_files, db_speed, db_ttft
+        "\nSQLite Turns: {} turns across {} DBs {} med {db_speed} {} TTFT {db_ttft}",
+        report.sqlite.completed_turns,
+        report.sqlite.db_files,
+        ctx.sep(),
+        ctx.sep(),
     )?;
-    if let Some(diag_line) = format_diagnostics_summary(&report.diagnostics, ascii) {
-        let diag_code = if report.diagnostics.retries_429 > 0 || report.diagnostics.error_steps > 0
-        {
-            "38;5;203"
+    if let Some(diag_line) = format_diagnostics_inner(&report.diagnostics, ascii, false) {
+        let code = if report.diagnostics.retries_429 > 0 || report.diagnostics.error_steps > 0 {
+            RED
         } else {
-            "38;5;221"
+            YELLOW
         };
-        writeln!(
-            out,
-            "Diagnostics:  {}",
-            style_wrap(no_color, diag_code, &diag_line)
-        )?;
+        writeln!(out, "Diagnostics:  {}", ctx.style(code, &diag_line))?;
     }
-
     Ok(())
 }
 
 pub(super) fn format_subagent_short_label(id: &str, agent: Option<&str>) -> String {
     let short: String = id.chars().take(8).collect();
-    match agent {
-        Some(a) => format!("{short} [{a}]"),
-        None => short,
-    }
+    agent.map_or_else(|| short.clone(), |a| format!("{short} [{a}]"))
 }
 
 pub(super) fn format_conversation_display_title(item: &ConversationListItem) -> String {
@@ -769,28 +850,25 @@ pub(super) fn format_conversation_display_title(item: &ConversationListItem) -> 
 }
 
 pub(super) fn format_conversation_cost(item: &ConversationListItem) -> String {
-    match item.priced_usd {
-        Some(usd) => {
+    item.priced_usd.map_or_else(
+        || "-".to_string(),
+        |usd| {
             let base = format_usd_short(usd);
             if item.unpriced_requests > 0 {
                 format!("{base}+")
             } else {
                 base
             }
-        }
-        None => "-".to_string(),
-    }
+        },
+    )
 }
 
 pub(super) fn format_turn_time(ts: Option<&str>, multi_day: bool) -> &str {
-    let Some(s) = ts else {
-        return "-";
-    };
+    let Some(s) = ts else { return "-" };
+    // "YYYY-MM-DD HH:MM:SS" -> "MM-DD HH:MM" or "HH:MM:SS"
     if multi_day {
-        // "YYYY-MM-DD HH:MM:SS" -> "MM-DD HH:MM"
         s.get(5..16).unwrap_or(s)
     } else {
-        // "YYYY-MM-DD HH:MM:SS" -> "HH:MM:SS"
         s.get(11..19).unwrap_or(s)
     }
 }
@@ -804,43 +882,17 @@ pub(super) fn format_ttft_compact(secs: f64) -> String {
     }
 }
 
-fn cache_hit_ansi(pct: Option<f64>) -> &'static str {
-    match pct.filter(|p| p.is_finite()) {
-        None => "2",
-        Some(p) if p >= 80.0 => "38;5;78",
-        Some(p) if p >= 50.0 => "38;5;221",
-        Some(_) => "38;5;203",
-    }
-}
-
-fn format_styled_cache_hit(pct: Option<f64>, width: usize, no_color: bool) -> String {
-    let padded = format!("{:>width$}", format_pct(pct));
-    style_wrap(no_color, cache_hit_ansi(pct), &padded)
-}
-
-fn format_styled_ttft(ttft: Option<f64>, width: usize, no_color: bool) -> String {
-    let raw = ttft.map_or_else(|| "-".to_string(), format_ttft_compact);
-    let padded = format!("{raw:>width$}");
-    match ttft {
-        Some(t) if t >= 60.0 => style_wrap(no_color, "38;5;203", &padded),
-        Some(t) if t >= 15.0 => style_wrap(no_color, "38;5;221", &padded),
-        _ => padded,
-    }
-}
-
 pub(super) fn format_time_span(
     first: Option<&str>,
     last: Option<&str>,
     duration_secs: Option<u64>,
     arrow: &str,
 ) -> Option<String> {
-    let first = first?;
-    let last = last?;
+    let (first, last) = (first?, last?);
     let base = if first == last {
         first.to_string()
     } else if first.get(..10) == last.get(..10) {
-        let end_time = last.get(11..19).unwrap_or(last);
-        format!("{first} {arrow} {end_time}")
+        format!("{first} {arrow} {}", last.get(11..19).unwrap_or(last))
     } else {
         format!("{first} {arrow} {last}")
     };
@@ -848,61 +900,6 @@ pub(super) fn format_time_span(
         Some(secs) if secs > 0 => format!("{base} ({})", format_duration_compact(secs)),
         _ => base,
     })
-}
-
-fn write_conv_summary_row<W: Write>(
-    out: &mut W,
-    scope: Option<&str>,
-    summary: &PeriodSummary,
-    speed_ttft: (Option<f64>, Option<f64>),
-    show_cost: bool,
-    no_color: bool,
-) -> io::Result<()> {
-    let (med_speed, med_ttft) = speed_ttft;
-    let cache_tot = summary
-        .cache_read_tokens
-        .saturating_add(summary.cache_write_tokens);
-    let hit_pct = summary.cache_hit_pct();
-    let speed_str = med_speed.map_or_else(|| "-".to_string(), |s| format!("{s:.1}"));
-    let ttft_str = format_styled_ttft(med_ttft, 8, no_color);
-    let hit_str = format_styled_cache_hit(hit_pct, 9, no_color);
-    if let Some(label) = scope {
-        write!(
-            out,
-            "  {:<10} {:>6}  {:>8}  {:>8}  {:>8}  {:>8}  {}  {:>9}  {}",
-            label,
-            summary.requests,
-            fmt_tok(summary.input_tokens),
-            fmt_tok(cache_tot),
-            fmt_tok(summary.output_tokens),
-            fmt_tok(summary.thinking_tokens),
-            hit_str,
-            speed_str,
-            ttft_str,
-        )?;
-    } else {
-        write!(
-            out,
-            "  {:>5}  {:>8}  {:>8}  {:>8}  {:>8}  {}  {:>9}  {}",
-            summary.requests,
-            fmt_tok(summary.input_tokens),
-            fmt_tok(cache_tot),
-            fmt_tok(summary.output_tokens),
-            fmt_tok(summary.thinking_tokens),
-            hit_str,
-            speed_str,
-            ttft_str,
-        )?;
-    }
-    if show_cost {
-        let cost = format_usd_full(
-            summary.priced_usd,
-            summary.priced_requests,
-            summary.unpriced_requests,
-        );
-        write!(out, "  {cost:>9}")?;
-    }
-    writeln!(out)
 }
 
 /// Renders a single-conversation usage report (`agy-statusline stats <CONVERSATION_ID>`).
@@ -914,233 +911,177 @@ pub(super) fn render_conversation_stats_report<W: Write>(
     ascii: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let sep = if ascii { "|" } else { "·" };
-    let arrow = if ascii { "->" } else { "→" };
-    let dash = if ascii { "-" } else { "–" };
-    let mut header = format!(
-        "agy-statusline stats {sep} Conversation {} {sep} {} {sep} {}",
-        report.conversation_id, report.source, report.timezone
-    );
-    if metric != StatsMetric::Total {
-        let _ = write!(header, " {sep} Metric {}", metric.label());
-    }
-    writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
+    use Col::*;
+    let ctx = RenderCtx { no_color, ascii };
+    let r = report;
+    let (sep, arrow, dash) = if ascii {
+        ("|", "->", "-")
+    } else {
+        ("·", "→", "–")
+    };
+    ctx.banner(
+        out,
+        [
+            Some("agy-statusline stats".to_string()),
+            Some(format!("Conversation {}", report.conversation_id)),
+            Some(report.source.clone()),
+            Some(report.timezone.clone()),
+            (metric != StatsMetric::Total).then(|| format!("Metric {}", metric.label())),
+        ],
+    )?;
 
     if let Some(title) = report.title.as_deref() {
-        writeln!(out, "  {}", style_wrap(no_color, "1", title))?;
+        writeln!(out, "  {}", ctx.style(BOLD, title))?;
     }
-    if report.parent_conversation_id.is_some() || report.agent_name.is_some() {
-        let mut meta_parts = Vec::new();
-        if let Some(agent) = report.agent_name.as_deref() {
-            meta_parts.push(format!("agent {agent}"));
-        }
-        if let Some(parent) = report.parent_conversation_id.as_deref() {
-            meta_parts.push(format!("parent {parent}"));
-        }
-        writeln!(
-            out,
-            "  {}",
-            style_wrap(no_color, "2", &meta_parts.join(&format!(" {sep} ")))
-        )?;
+    let meta: Vec<String> = [
+        report.agent_name.as_deref().map(|a| format!("agent {a}")),
+        report
+            .parent_conversation_id
+            .as_deref()
+            .map(|p| format!("parent {p}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !meta.is_empty() {
+        ctx.dim_note(out, &meta.join(&format!(" {sep} ")))?;
     }
 
-    let mut info_segments: Vec<String> = Vec::new();
-    if report.models.len() == 1 {
-        info_segments.push(style_wrap(no_color, "38;5;81", &report.models[0].model));
-    }
-    if let Some(span) = format_time_span(
-        report.first_turn_local.as_deref(),
-        report.last_turn_local.as_deref(),
-        report.duration_secs,
-        arrow,
-    ) {
-        info_segments.push(style_wrap(no_color, "2", &span));
-    }
-    if let Some(peak_ctx) = report.peak_context_tokens {
-        info_segments.push(style_wrap(
-            no_color,
-            "2",
-            &format!("peak ctx {}", fmt_tok(peak_ctx)),
-        ));
-    }
-    if report.mid_session_misses > 0 {
-        let noun = if report.mid_session_misses == 1 {
-            "cache miss"
-        } else {
-            "cache misses"
-        };
-        let text = if report.mid_session_miss_usd > 0.0 {
-            format!(
-                "{} {noun} ({})",
-                report.mid_session_misses,
-                format_usd_short(report.mid_session_miss_usd)
-            )
-        } else {
-            format!("{} {noun}", report.mid_session_misses)
-        };
-        info_segments.push(style_wrap(no_color, "38;5;203", &text));
-    }
+    let mut info: Vec<String> = [
+        (report.models.len() == 1).then(|| ctx.style(ACCENT, &report.models[0].model)),
+        format_time_span(
+            report.first_turn_local.as_deref(),
+            report.last_turn_local.as_deref(),
+            report.duration_secs,
+            arrow,
+        )
+        .map(|s| ctx.style(DIM, &s)),
+        report
+            .peak_context_tokens
+            .map(|p| ctx.style(DIM, &format!("peak ctx {}", fmt_tok(p)))),
+        (report.mid_session_misses > 0).then(|| {
+            let noun = plural(report.mid_session_misses, "cache miss", "cache misses");
+            let usd = if report.mid_session_miss_usd > 0.0 {
+                format!(" ({})", format_usd_short(report.mid_session_miss_usd))
+            } else {
+                String::new()
+            };
+            ctx.style(RED, &format!("{} {noun}{usd}", report.mid_session_misses))
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let diag = &report.diagnostics.total;
-    if diag.compaction_steps > 0 {
-        let noun = if diag.compaction_steps == 1 {
-            "compaction"
-        } else {
-            "compactions"
-        };
-        info_segments.push(style_wrap(
-            no_color,
-            "38;5;221",
-            &format!("{} {noun}", diag.compaction_steps),
-        ));
+    let mut diag_parts = diagnostic_parts(diag, ascii, false);
+    if diag.retry_count > 0 && diag.compaction_steps > 0 {
+        diag_parts.swap(0, 1);
     }
-    if let Some(retries) = format_retry_breakdown(diag, ascii) {
-        let code = if diag.retries_429 > 0 {
-            "38;5;203"
-        } else {
-            "38;5;221"
-        };
-        info_segments.push(style_wrap(no_color, code, &retries));
-    }
-    if diag.error_steps > 0 {
-        let noun = if diag.error_steps == 1 {
-            "error"
-        } else {
-            "errors"
-        };
-        info_segments.push(style_wrap(
-            no_color,
-            "38;5;203",
-            &format!("{} {noun}", diag.error_steps),
-        ));
-    }
-    if !info_segments.is_empty() {
-        let joiner = style_wrap(no_color, "2", &format!(" {sep} "));
-        writeln!(out, "  {}", info_segments.join(&joiner))?;
+    info.extend(
+        diag_parts
+            .into_iter()
+            .map(|(code, text)| ctx.style(code, &text)),
+    );
+    if !info.is_empty() {
+        writeln!(out, "  {}", info.join(&ctx.style(DIM, &format!(" {sep} "))))?;
     }
 
     let show_cost = report.totals.priced_requests > 0;
-    let cost_hdr = if show_cost { "  Est. Cost" } else { "" };
+    let has_sub = !report.subagents.is_empty();
+    let sum_tbl = ctx
+        .table(&[])
+        .col_if(has_sub, L("Scope", 10))
+        .cols(&[
+            if has_sub {
+                R1("Turns", 6)
+            } else {
+                R("Turns", 5)
+            },
+            R("Input", 8),
+            R("Cache", 8),
+            R("Output", 8),
+            R("Thinking", 8),
+            R("Cache Hit", 9),
+            R("Med tok/s", 9),
+            R("Med TTFT", 8),
+        ])
+        .col_if(show_cost, R("Est. Cost", 9))
+        .open(out, true)?;
 
-    if report.subagents.is_empty() {
-        let summary_hdr = format!(
-            "  Turns     Input     Cache    Output  Thinking  Cache Hit  Med tok/s  Med TTFT{cost_hdr}"
-        );
-        writeln!(out, "\n{}", style_wrap(no_color, "2", &summary_hdr))?;
-        write_conv_summary_row(
-            out,
-            None,
-            &report.totals,
-            (
-                report.sqlite.median_tok_per_sec,
-                report.sqlite.median_ttft_secs,
-            ),
-            show_cost,
-            no_color,
-        )?;
-    } else {
-        let summary_hdr = format!(
-            "  Scope       Turns     Input     Cache    Output  Thinking  Cache Hit  Med tok/s  Med TTFT{cost_hdr}"
-        );
-        writeln!(out, "\n{}", style_wrap(no_color, "2", &summary_hdr))?;
-        write_conv_summary_row(
+    let write_sum = |out: &mut W, scope: Option<&str>, s: &PeriodSummary, spd, ttft| {
+        let cache = s.cache_read_tokens.saturating_add(s.cache_write_tokens);
+        sum_tbl
+            .row()
+            .if_then(scope.is_some(), |row| {
+                row.str(scope.unwrap_or_default());
+            })
+            .period_tokens(s, cache)
+            .tok(s.thinking_tokens)
+            .hit(s.cache_hit_pct())
+            .spd(spd)
+            .ttft(ttft)
+            .summary_cost_if(show_cost, s)
+            .write(out)
+    };
+    let (tot_spd, tot_ttft) = (r.sqlite.median_tok_per_sec, r.sqlite.median_ttft_secs);
+    if has_sub {
+        let sub_lbl = format!("Sub ({})", r.subagents.len());
+        write_sum(
             out,
             Some("Main"),
-            &report.main,
-            (report.main_median_tok_per_sec, report.main_median_ttft_secs),
-            show_cost,
-            no_color,
+            &r.main,
+            r.main_median_tok_per_sec,
+            r.main_median_ttft_secs,
         )?;
-        let sub_label = format!("Sub ({})", report.subagents.len());
-        write_conv_summary_row(
+        write_sum(
             out,
-            Some(&sub_label),
-            &report.subagents_summary,
-            (
-                report.subagents_median_tok_per_sec,
-                report.subagents_median_ttft_secs,
-            ),
-            show_cost,
-            no_color,
+            Some(&sub_lbl),
+            &r.subagents_summary,
+            r.subagents_median_tok_per_sec,
+            r.subagents_median_ttft_secs,
         )?;
-        write_conv_summary_row(
-            out,
-            Some("Total"),
-            &report.totals,
-            (
-                report.sqlite.median_tok_per_sec,
-                report.sqlite.median_ttft_secs,
-            ),
-            show_cost,
-            no_color,
-        )?;
+        write_sum(out, Some("Total"), &r.totals, tot_spd, tot_ttft)?;
+    } else {
+        write_sum(out, None, &r.totals, tot_spd, tot_ttft)?;
     }
 
-    if !report.subagents.is_empty() {
-        writeln!(
-            out,
-            "\n{}",
-            style_wrap(
-                no_color,
-                "38;5;117",
-                &format!("Subagents ({}):", report.subagents.len()),
-            )
-        )?;
-        let sub_labels: Vec<String> = report
+    if has_sub {
+        ctx.title(out, &format!("Subagents ({}):", r.subagents.len()))?;
+        let sub_labels: Vec<String> = r
             .subagents
             .iter()
             .map(|sub| {
                 let base =
                     format_subagent_short_label(&sub.conversation_id, sub.agent_name.as_deref());
-                match sub.title.as_deref() {
-                    Some(title) => format!("{base} {title}"),
-                    None => base,
-                }
+                sub.title
+                    .as_deref()
+                    .map_or_else(|| base.clone(), |t| format!("{base} {t}"))
             })
             .collect();
-        let sub_w = sub_labels
-            .iter()
-            .map(|s| s.width())
-            .max()
-            .unwrap_or(16)
-            .clamp(16, 36);
-        let sub_hdr = format!(
-            "  {:<sub_w$} {:>6}  {:>8}  {:>8}  {:>8}  {:>9}  {:>9}{cost_hdr}",
-            "Subagent", "Turns", "Input", "Cache", "Output", "Cache Hit", "Med tok/s"
-        );
-        writeln!(out, "{}", style_wrap(no_color, "2", &sub_hdr))?;
-        for (sub, label) in report.subagents.iter().zip(&sub_labels) {
-            let cell = pad_model_cell(label, sub_w, ascii);
-            let cache_tot = sub
-                .summary
-                .cache_read_tokens
-                .saturating_add(sub.summary.cache_write_tokens);
-            let hit = format_styled_cache_hit(sub.summary.cache_hit_pct(), 9, no_color);
-            let speed_str = sub
-                .median_tok_per_sec
-                .map_or_else(|| "-".to_string(), |s| format!("{s:.1}"));
-            write!(
-                out,
-                "  {} {:>6}  {:>8}  {:>8}  {:>8}  {}  {:>9}",
-                cell,
-                sub.summary.requests,
-                fmt_tok(sub.summary.input_tokens),
-                fmt_tok(cache_tot),
-                fmt_tok(sub.summary.output_tokens),
-                hit,
-                speed_str
-            )?;
-            if show_cost {
-                write!(
-                    out,
-                    "  {:>9}",
-                    format_usd_full(
-                        sub.summary.priced_usd,
-                        sub.summary.priced_requests,
-                        sub.summary.unpriced_requests,
-                    )
-                )?;
-            }
-            writeln!(out)?;
+        let sub_w = clamped_width(sub_labels.iter().map(String::as_str), 16, 16, 36);
+        let sub_tbl = ctx
+            .table(&[
+                T("Subagent", sub_w),
+                R1("Turns", 6),
+                R("Input", 8),
+                R("Cache", 8),
+                R("Output", 8),
+                R("Cache Hit", 9),
+                R("Med tok/s", 9),
+            ])
+            .col_if(show_cost, R("Est. Cost", 9))
+            .open(out, false)?;
+        for (sub, label) in r.subagents.iter().zip(&sub_labels) {
+            let s = &sub.summary;
+            let cache = s.cache_read_tokens.saturating_add(s.cache_write_tokens);
+            sub_tbl
+                .row()
+                .str(label)
+                .period_tokens(s, cache)
+                .hit(s.cache_hit_pct())
+                .spd(sub.median_tok_per_sec)
+                .summary_cost_if(show_cost, s)
+                .write(out)?;
         }
     }
 
@@ -1148,15 +1089,7 @@ pub(super) fn render_conversation_stats_report<W: Write>(
         writeln!(out, "\nModels: none recorded")?;
     } else if report.models.len() > 1 {
         let title = format!("Models ({}):", report.models.len());
-        write_models_table(
-            out,
-            &report.models,
-            Some(&title),
-            (16, 36),
-            show_cost,
-            no_color,
-            ascii,
-        )?;
+        write_models_table(out, &report.models, Some(&title), (16, 36), show_cost, ctx)?;
     }
 
     if !report.turns.is_empty() {
@@ -1172,18 +1105,17 @@ pub(super) fn render_conversation_stats_report<W: Write>(
         } else {
             format!("Turns ({total_turns}):")
         };
-        writeln!(out, "\n{}", style_wrap(no_color, "38;5;117", &title))?;
+        ctx.title(out, &title)?;
 
-        let multi_day = match (
-            report.first_turn_local.as_deref().and_then(|s| s.get(..10)),
-            report.last_turn_local.as_deref().and_then(|s| s.get(..10)),
-        ) {
-            (Some(a), Some(b)) => a != b,
-            _ => false,
-        };
+        let multi_day = matches!(
+            (
+                report.first_turn_local.as_deref().and_then(|s| s.get(..10)),
+                report.last_turn_local.as_deref().and_then(|s| s.get(..10)),
+            ),
+            (Some(a), Some(b)) if a != b
+        );
         let idx_w = total_turns.to_string().len().max(2);
-        let time_w = if multi_day { 11 } else { 8 };
-        let show_model_col = report.models.len() > 1 || !report.subagents.is_empty();
+        let show_model_col = report.models.len() > 1 || has_sub;
         let labels: Vec<String> = if show_model_col {
             visible
                 .iter()
@@ -1198,100 +1130,66 @@ pub(super) fn render_conversation_stats_report<W: Write>(
         } else {
             Vec::new()
         };
-        let model_w = labels
-            .iter()
-            .map(|s| s.width())
-            .max()
-            .unwrap_or(14)
-            .clamp(14, 28);
-        let turn_cost_hdr = if show_cost { "      Cost" } else { "" };
-        let model_hdr_part = if show_model_col {
-            format!("  {:<model_w$}", "Model")
-        } else {
-            String::new()
-        };
+        let model_w = clamped_width(labels.iter().map(String::as_str), 14, 14, 28);
         let num_w = if show_model_col { 7 } else { 8 };
-        let turn_hdr = format!(
-            "  {:>idx_w$}  {:<time_w$}{model_hdr_part}  {:>7}  {:>num_w$}  {:>num_w$}  {:>num_w$}  {:>9}  {:>7}  {:>7}{turn_cost_hdr}",
-            "#", "Time", "Ctx", "Input", "Cache", "Output", "Cache Hit", "tok/s", "TTFT"
-        );
-        writeln!(out, "{}", style_wrap(no_color, "2", &turn_hdr))?;
-
+        let turn_tbl = ctx
+            .table(&[R("#", idx_w), L("Time", if multi_day { 11 } else { 8 })])
+            .col_if(show_model_col, T("Model", model_w))
+            .cols(&[
+                R("Ctx", 7),
+                R("Input", num_w),
+                R("Cache", num_w),
+                R("Output", num_w),
+                R("Cache Hit", 9),
+                R("tok/s", 7),
+                R("TTFT", 7),
+            ])
+            .col_if(show_cost, R("Cost", 8))
+            .open(out, false)?;
         if start > 0 {
-            writeln!(
+            ctx.dim_note(
                 out,
-                "  {}",
-                style_wrap(
-                    no_color,
-                    "2",
-                    &format!("... turns #1{dash}#{start} omitted (use --all or --json)"),
-                )
+                &format!("... turns #1{dash}#{start} omitted (use --all or --json)"),
             )?;
         }
-
         for (pos, t) in visible.iter().enumerate() {
-            let time_str = format_turn_time(t.timestamp_local.as_deref(), multi_day);
-            let cache_tot = t.cache_read_tokens.saturating_add(t.cache_write_tokens);
-            let ctx_tot = t.input_tokens.saturating_add(cache_tot);
-            let hit = format_styled_cache_hit(t.cache_hit_pct, 9, no_color);
-            let speed_str = t
-                .tok_per_sec
-                .map_or_else(|| "-".to_string(), |s| format!("{s:.1}"));
-            let ttft_str = format_styled_ttft(t.ttft_secs, 7, no_color);
-            let model_part = if show_model_col {
-                format!("  {}", pad_model_cell(&labels[pos], model_w, ascii))
-            } else {
-                String::new()
-            };
-            write!(
-                out,
-                "  {:>idx_w$}  {:<time_w$}{model_part}  {:>7}  {:>num_w$}  {:>num_w$}  {:>num_w$}  {}  {:>7}  {}",
-                t.index,
-                time_str,
-                fmt_tok(ctx_tot),
-                fmt_tok(t.input_tokens),
-                fmt_tok(cache_tot),
-                fmt_tok(t.output_tokens),
-                hit,
-                speed_str,
-                ttft_str
-            )?;
-            if show_cost {
-                let raw_cost = t
-                    .priced_usd
-                    .map_or_else(|| "-".to_string(), format_usd_short);
-                let padded = format!("{raw_cost:>8}");
-                let styled_cost = if t.priced_usd.is_some_and(|usd| usd >= 0.50) {
-                    style_wrap(no_color, "38;5;221", &padded)
-                } else {
-                    padded
-                };
-                write!(out, "  {styled_cost}")?;
-            }
-            writeln!(out)?;
+            let cache = t.cache_read_tokens.saturating_add(t.cache_write_tokens);
+            let ctx_tok = t.input_tokens.saturating_add(cache);
+            turn_tbl
+                .row()
+                .u64(t.index as u64)
+                .str(format_turn_time(t.timestamp_local.as_deref(), multi_day))
+                .if_then(show_model_col, |r| {
+                    r.str(&labels[pos]);
+                })
+                .tok(ctx_tok)
+                .tok(t.input_tokens)
+                .tok(cache)
+                .tok(t.output_tokens)
+                .hit(t.cache_hit_pct)
+                .spd(t.tok_per_sec)
+                .ttft(t.ttft_secs)
+                .if_then(show_cost, |r| {
+                    let raw = t
+                        .priced_usd
+                        .map_or_else(|| "-".to_string(), format_usd_short);
+                    r.push(
+                        &raw,
+                        t.priced_usd.is_some_and(|u| u >= 0.50).then_some(YELLOW),
+                    );
+                })
+                .write(out)?;
         }
     }
 
     if report.sqlite.db_files > 1 || report.sqlite.completed_turns != report.totals.requests {
-        let db_unit = if report.sqlite.db_files == 1 {
-            "DB"
-        } else {
-            "DBs"
-        };
-        writeln!(
-            out,
-            "\n{}",
-            style_wrap(
-                no_color,
-                "2",
-                &format!(
-                    "SQLite: {} speed samples across {} {db_unit}",
-                    report.sqlite.completed_turns, report.sqlite.db_files,
-                ),
-            )
-        )?;
+        let db_unit = plural(report.sqlite.db_files, "DB", "DBs");
+        let msg = format!(
+            "SQLite: {} speed samples across {} {db_unit}",
+            report.sqlite.completed_turns, report.sqlite.db_files,
+        );
+        writeln!(out, "\n{}", ctx.style(DIM, &msg))?;
     }
-
     Ok(())
 }
 
@@ -1335,8 +1233,6 @@ pub(super) fn format_conversation_source_tag(it: &ConversationListItem) -> &'sta
     }
 }
 
-const DEFAULT_STATIC_CONVERSATION_LIMIT: usize = 30;
-
 /// Renders a static historical conversation table (`agy-statusline conversations --plain`).
 pub(super) fn render_conversations_list<W: Write>(
     items: &[ConversationListItem],
@@ -1345,151 +1241,130 @@ pub(super) fn render_conversations_list<W: Write>(
     opts: &super::StatsOptions<'_>,
     out: &mut W,
 ) -> io::Result<()> {
-    let (no_color, ascii) = (opts.no_color, opts.ascii);
-    let sep = if ascii { "|" } else { "·" };
-    let mut header = format!(
-        "agy-statusline conversations {sep} {} found {sep} {timezone}",
-        items.len()
-    );
-    if view.show_subagents {
-        let _ = write!(header, " {sep} +Sub");
-    }
-    if let Some(dir) = view.effective_cwd_filter() {
-        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or(".");
-        let _ = write!(header, " {sep} Cwd:{dir_name}");
-    }
-    if view.group_by_workspace {
-        let _ = write!(header, " {sep} Grouped");
-    }
-    if let Some(q) = view.query.map(str::trim).filter(|q| !q.is_empty()) {
-        let _ = write!(header, " {sep} /{q}");
-    }
-    writeln!(out, "{}", style_wrap(no_color, "1;38;5;78", &header))?;
+    use Col::*;
+    let ctx = RenderCtx {
+        no_color: opts.no_color,
+        ascii: opts.ascii,
+    };
+    ctx.banner(
+        out,
+        [
+            Some("agy-statusline conversations".to_string()),
+            Some(format!("{} found", items.len())),
+            Some(timezone.to_string()),
+            view.show_subagents.then(|| "+Sub".to_string()),
+            view.effective_cwd_filter().map(|d| {
+                format!(
+                    "Cwd:{}",
+                    d.file_name().and_then(|n| n.to_str()).unwrap_or(".")
+                )
+            }),
+            view.group_by_workspace.then(|| "Grouped".to_string()),
+            view.query
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(|q| format!("/{q}")),
+        ],
+    )?;
 
     if items.is_empty() {
-        writeln!(
-            out,
-            "\n  {}",
-            style_wrap(no_color, "2", "No matching local conversations found.")
-        )?;
-        return Ok(());
+        writeln!(out)?;
+        return ctx.dim_note(out, "No matching local conversations found.");
     }
 
-    let max_rows = view.limit.unwrap_or(DEFAULT_STATIC_CONVERSATION_LIMIT);
-    let shown = &items[..items.len().min(max_rows)];
-    let has_cli = items.iter().any(|it| it.source == "cli");
-    let has_desktop = items.iter().any(|it| it.source == "desktop");
-    let show_src = has_cli && has_desktop;
+    let shown = &items[..items
+        .len()
+        .min(view.limit.unwrap_or(DEFAULT_STATIC_CONVERSATION_LIMIT))];
+    let show_src =
+        items.iter().any(|it| it.source == "cli") && items.iter().any(|it| it.source == "desktop");
     let show_cost = shown.iter().any(|it| it.priced_usd.is_some());
     let show_diag = shown.iter().any(|it| !it.diagnostics.is_empty());
 
-    let title_w = shown
+    let titles: Vec<String> = shown
         .iter()
-        .map(|it| format_conversation_display_title(it).width())
-        .max()
-        .unwrap_or(20)
-        .clamp(16, 40);
-    let model_w = shown
-        .iter()
-        .filter_map(|it| it.model.as_deref().map(UnicodeWidthStr::width))
-        .max()
-        .unwrap_or(8)
-        .clamp(8, 18);
-    let ws_w = shown
-        .iter()
-        .filter_map(|it| it.workspace.as_deref().map(UnicodeWidthStr::width))
-        .max()
-        .unwrap_or(9)
-        .clamp(9, 18);
-
-    let cost_hdr = if show_cost { "     Cost" } else { "" };
-    let diag_hdr = if show_diag { "  Diag" } else { "" };
-    let src_hdr = if show_src { "  Src" } else { "" };
-    let ws_col_hdr = if view.group_by_workspace {
-        String::new()
-    } else {
-        format!("  {:<ws_w$}", "Workspace")
-    };
-    let tbl_hdr = format!(
-        "  {:<16}  {:<8}  {:<title_w$}  {:<model_w$}{ws_col_hdr}  {:>5}  {:>7}  {:>6}{cost_hdr}  {:>6}  {:>3}{diag_hdr}{src_hdr}",
-        "Modified", "ID", "Title", "Model", "Turns", "Tokens", "Hit%", "Dur", "Sub"
+        .map(format_conversation_display_title)
+        .collect();
+    let title_w = clamped_width(titles.iter().map(String::as_str), 20, 16, 40);
+    let model_w = clamped_width(shown.iter().filter_map(|it| it.model.as_deref()), 8, 8, 18);
+    let ws_w = clamped_width(
+        shown.iter().filter_map(|it| it.workspace.as_deref()),
+        9,
+        9,
+        18,
     );
-    writeln!(out, "\n{}", style_wrap(no_color, "2", &tbl_hdr))?;
 
-    let write_row = |out: &mut W, it: &ConversationListItem| -> io::Result<()> {
+    let tbl = ctx
+        .table(&[
+            L("Modified", 16),
+            L("ID", 8),
+            T("Title", title_w),
+            T("Model", model_w),
+        ])
+        .col_if(!view.group_by_workspace, T("Workspace", ws_w))
+        .cols(&[R("Turns", 5), R("Tokens", 7), R("Hit%", 6)])
+        .col_if(show_cost, R("Cost", 7))
+        .cols(&[R("Dur", 6), R("Sub", 3)])
+        .col_if(show_diag, L("Diag", 0))
+        .col_if(show_src, L("Src", 0))
+        .open(out, true)?;
+
+    let write_row = |out: &mut W, idx: usize| -> io::Result<()> {
+        let it = &shown[idx];
         let modified = if it.last_modified_local.is_empty() {
             "-"
         } else {
             &it.last_modified_local
         };
         let short_id: String = it.conversation_id.chars().take(8).collect();
-        let is_sub = it.parent_conversation_id.is_some();
-        let raw_title = format_conversation_display_title(it);
-        let title_cell = pad_model_cell(&raw_title, title_w, ascii);
-        let styled_title = if it.status == Some(ConversationStatus::Running) {
-            style_wrap(no_color, "1;38;5;78", &title_cell)
-        } else if is_sub {
-            style_wrap(no_color, "38;5;177", &title_cell)
+        let title_ansi = if it.status == Some(ConversationStatus::Running) {
+            Some(BANNER)
+        } else if it.parent_conversation_id.is_some() {
+            Some(SUB)
         } else if it.title.is_none() || it.status == Some(ConversationStatus::Killed) {
-            style_wrap(no_color, "2", &title_cell)
+            Some(DIM)
         } else {
-            title_cell
+            None
         };
-        let model_cell = pad_model_cell(it.model.as_deref().unwrap_or("-"), model_w, ascii);
-        let turns_str = format_conversation_turns(it);
-        let tok_str = format_conversation_tokens(it);
-        let hit_str = format_pct(it.cache_hit_pct);
-        let dur_str = format_conversation_duration(it);
-        let sub_raw = format_conversation_subagents(it);
-        let sub_padded = format!("{sub_raw:>3}");
-        let sub_styled = if it.subagent_count > 0 {
-            style_wrap(no_color, "38;5;177", &sub_padded)
-        } else {
-            style_wrap(no_color, "2", &sub_padded)
-        };
-        write!(
-            out,
-            "  {}  {}  {}  {}",
-            style_wrap(no_color, "2", &format!("{modified:<16}")),
-            style_wrap(no_color, "38;5;81", &short_id),
-            styled_title,
-            style_wrap(no_color, "38;5;117", &model_cell),
-        )?;
-        if !view.group_by_workspace {
-            let ws_cell = pad_model_cell(it.workspace.as_deref().unwrap_or("-"), ws_w, ascii);
-            write!(out, "  {}", style_wrap(no_color, "38;5;75", &ws_cell))?;
-        }
-        write!(out, "  {turns_str:>5}  {tok_str:>7}  {hit_str:>6}")?;
-        if show_cost {
-            let cost_str = format_conversation_cost(it);
-            write!(out, "  {cost_str:>7}")?;
-        }
-        write!(out, "  {dur_str:>6}  {sub_styled}")?;
-        if show_diag {
-            let diag_str = format_diagnostics_compact(&it.diagnostics, ascii)
-                .unwrap_or_else(|| "-".to_string());
-            let diag_style = if it.diagnostics.is_empty() {
-                "2"
-            } else {
-                "38;5;214"
-            };
-            write!(out, "  {}", style_wrap(no_color, diag_style, &diag_str))?;
-        }
-        if show_src {
-            write!(
-                out,
-                "  {}",
-                style_wrap(no_color, "2", format_conversation_source_tag(it))
-            )?;
-        }
-        writeln!(out)
+        let sub_ansi = if it.subagent_count > 0 { SUB } else { DIM };
+        tbl.row()
+            .styled(modified, DIM)
+            .styled(&short_id, ACCENT)
+            .push(&titles[idx], title_ansi)
+            .styled(it.model.as_deref().unwrap_or("-"), TITLE)
+            .if_then(!view.group_by_workspace, |r| {
+                r.styled(it.workspace.as_deref().unwrap_or("-"), "38;5;75");
+            })
+            .str(&format_conversation_turns(it))
+            .str(&format_conversation_tokens(it))
+            .str(&format_pct(it.cache_hit_pct))
+            .if_then(show_cost, |r| {
+                r.str(&format_conversation_cost(it));
+            })
+            .str(&format_conversation_duration(it))
+            .styled(&format_conversation_subagents(it), sub_ansi)
+            .if_then(show_diag, |r| {
+                let s = format_diagnostics_compact(&it.diagnostics, ctx.ascii)
+                    .unwrap_or_else(|| "-".to_string());
+                r.styled(
+                    &s,
+                    if it.diagnostics.is_empty() {
+                        DIM
+                    } else {
+                        "38;5;214"
+                    },
+                );
+            })
+            .if_then(show_src, |r| {
+                r.styled(format_conversation_source_tag(it), DIM);
+            })
+            .write(out)
     };
 
     if view.group_by_workspace {
         let indices: Vec<usize> = (0..shown.len()).collect();
-        let groups = group_conversations_by_workspace(shown, &indices);
-        let arrow = if ascii { ">" } else { "▸" };
-        for group in &groups {
+        let arrow = if ctx.ascii { ">" } else { "▸" };
+        let sep = ctx.sep();
+        for group in &group_conversations_by_workspace(shown, &indices) {
             let cost_part = if group.has_priced {
                 format!(" {sep} {}", format_usd_short(group.priced_usd))
             } else {
@@ -1502,33 +1377,28 @@ pub(super) fn render_conversations_list<W: Write>(
                 group.indices.len(),
                 fmt_tok(group.total_tokens),
             );
-            writeln!(out, "\n  {}", style_wrap(no_color, "1;38;5;75", &grp_line))?;
+            writeln!(out, "\n  {}", ctx.style("1;38;5;75", &grp_line))?;
             for &idx in &group.indices {
-                write_row(out, &shown[idx])?;
+                write_row(out, idx)?;
             }
         }
     } else {
-        for it in shown {
-            write_row(out, it)?;
+        for idx in 0..shown.len() {
+            write_row(out, idx)?;
         }
     }
 
     if shown.len() < items.len() {
-        writeln!(
+        writeln!(out)?;
+        ctx.dim_note(
             out,
-            "\n  {}",
-            style_wrap(
-                no_color,
-                "2",
-                &format!(
-                    "... showing {} of {} conversations (use --limit N or run interactively in a TTY)",
-                    shown.len(),
-                    items.len(),
-                ),
-            )
+            &format!(
+                "... showing {} of {} conversations (use --limit N or run interactively in a TTY)",
+                shown.len(),
+                items.len(),
+            ),
         )?;
     }
-
     Ok(())
 }
 
@@ -1537,16 +1407,69 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::stats::{build_weekly_usage, ModelStats, WeeklyUsage};
-    use crate::sys::time::unix_day_from_civil_date;
+    use crate::stats::test_util::day;
+    use crate::stats::{
+        build_weekly_usage, ConversationTurnStats, ModelStats, SqliteStats, WeeklyUsage,
+    };
 
     fn weekly_for(today: &str, daily: &[(&str, u64)]) -> Vec<WeeklyUsage> {
-        let today_idx = unix_day_from_civil_date(today.parse().unwrap());
-        let map: HashMap<i64, u64> = daily
-            .iter()
-            .map(|&(d, tok)| (unix_day_from_civil_date(d.parse().unwrap()), tok))
-            .collect();
-        build_weekly_usage(today_idx, &map)
+        let map: HashMap<i64, u64> = daily.iter().map(|&(d, tok)| (day(d), tok)).collect();
+        build_weekly_usage(day(today), &map)
+    }
+
+    fn render_stats(report: &StatsReport, no_color: bool, ascii: bool) -> String {
+        let mut out = Vec::new();
+        render_stats_report_with_metric(
+            report,
+            StatsMetric::Total,
+            None,
+            no_color,
+            ascii,
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn render_conv(report: &ConversationStatsReport, show_all: bool) -> String {
+        let mut out = Vec::new();
+        render_conversation_stats_report(
+            report,
+            StatsMetric::Total,
+            show_all,
+            true,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn conv_turn(
+        index: usize,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        hit_pct: f64,
+        usd: f64,
+        ttft_secs: f64,
+    ) -> ConversationTurnStats {
+        ConversationTurnStats {
+            index,
+            conversation_id: "a724a956-091b-4bc9-a168-c301b572b1ed".to_string(),
+            is_subagent: false,
+            timestamp_local: Some(format!("2026-11-24 17:{index:02}:00")),
+            model: "Gemini 4 Neon".to_string(),
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens: 0,
+            output_tokens: 500,
+            thinking_tokens: 100,
+            total_tokens: input_tokens + cache_read_tokens + 500,
+            cache_hit_pct: Some(hit_pct),
+            priced_usd: Some(usd),
+            tok_per_sec: Some(135.0),
+            ttft_secs: Some(ttft_secs),
+        }
     }
 
     #[test]
@@ -1562,24 +1485,14 @@ mod tests {
                     ("2026-11-15", 1_000_000),
                     ("2026-11-16", 500_000),
                     ("2026-11-17", 750_000),
-                    // Clock-skewed future date after today_local ("2026-11-18" Wed) must stay blank and uncounted.
+                    // Clock-skewed future date after today_local must stay blank and uncounted.
                     ("2026-11-20", 9_999_999),
                 ],
             ),
             ..Default::default()
         };
 
-        let mut unicode_out = Vec::new();
-        render_stats_report_with_metric(
-            &report,
-            StatsMetric::Total,
-            None,
-            true,
-            false,
-            &mut unicode_out,
-        )
-        .unwrap();
-        let unicode_text = String::from_utf8(unicode_out).unwrap();
+        let unicode_text = render_stats(&report, true, false);
         assert!(unicode_text
             .contains("Activity (20w): peak 1M on 2026-11-15 (Sun) · Less ·· ░░ ▒▒ ▓▓ ██ More"));
         assert!(
@@ -1596,8 +1509,7 @@ mod tests {
         assert!(unicode_text
             .contains("  Sun  ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ·· ██\n"));
 
-        // Trailing-month week 0 (2026-11-11 -> w=0 is 2026-06-29 Jun, w=1 is 2026-07-06 Jul) omits Jun collision,
-        // and year-rollover (2027-01-06 -> w=19 is 2027-01-04 Jan) renders Jan cleanly.
+        // Trailing-month week 0 omits Jun collision, and year-rollover renders Jan cleanly.
         let trailing = StatsReport {
             today_local: "2026-11-11".to_string(),
             timezone: "UTC".to_string(),
@@ -1605,17 +1517,7 @@ mod tests {
             weekly: weekly_for("2026-11-11", &[]),
             ..Default::default()
         };
-        let mut trailing_out = Vec::new();
-        render_stats_report_with_metric(
-            &trailing,
-            StatsMetric::Total,
-            None,
-            true,
-            true,
-            &mut trailing_out,
-        )
-        .unwrap();
-        let trailing_text = String::from_utf8(trailing_out).unwrap();
+        let trailing_text = render_stats(&trailing, true, true);
         assert!(!trailing_text.contains("JunJul"));
         assert!(trailing_text.contains("          Jul         Aug"));
 
@@ -1626,17 +1528,7 @@ mod tests {
             weekly: weekly_for("2027-01-06", &[]),
             ..Default::default()
         };
-        let mut rollover_out = Vec::new();
-        render_stats_report_with_metric(
-            &rollover,
-            StatsMetric::Total,
-            None,
-            false,
-            true,
-            &mut rollover_out,
-        )
-        .unwrap();
-        let rollover_text = String::from_utf8(rollover_out).unwrap();
+        let rollover_text = render_stats(&rollover, false, true);
         assert!(rollover_text.contains("\x1b["));
         assert!(rollover_text.contains("Dec         Jan"));
     }
@@ -1674,10 +1566,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut out = Vec::new();
-        render_stats_report_with_metric(&report, StatsMetric::Total, None, true, false, &mut out)
-            .unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let text = render_stats(&report, true, false);
         let lines: Vec<&str> = text.lines().collect();
         let hdr_idx = lines
             .iter()
@@ -1704,61 +1593,11 @@ mod tests {
 
     #[test]
     fn conversation_report_hides_redundant_single_model_and_formats_anomalies() {
-        use crate::stats::{ConversationTurnStats, ModelStats, SqliteStats};
-
         let mut turns: Vec<ConversationTurnStats> = (1..=20)
-            .map(|idx| ConversationTurnStats {
-                index: idx,
-                conversation_id: "a724a956-091b-4bc9-a168-c301b572b1ed".to_string(),
-                is_subagent: false,
-                timestamp_local: Some(format!("2026-11-24 17:{idx:02}:00")),
-                model: "Gemini 4 Neon".to_string(),
-                input_tokens: 5_000,
-                cache_read_tokens: 100_000,
-                cache_write_tokens: 0,
-                output_tokens: 500,
-                thinking_tokens: 100,
-                total_tokens: 105_500,
-                cache_hit_pct: Some(95.2),
-                priced_usd: Some(0.08),
-                tok_per_sec: Some(135.0),
-                ttft_secs: Some(5.2),
-            })
+            .map(|idx| conv_turn(idx, 5_000, 100_000, 95.2, 0.08, 5.2))
             .collect();
-        turns.push(ConversationTurnStats {
-            index: 21,
-            conversation_id: "a724a956-091b-4bc9-a168-c301b572b1ed".to_string(),
-            is_subagent: false,
-            timestamp_local: Some("2026-11-24 17:21:00".to_string()),
-            model: "Gemini 4 Neon".to_string(),
-            input_tokens: 300_000,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            output_tokens: 500,
-            thinking_tokens: 100,
-            total_tokens: 300_500,
-            cache_hit_pct: Some(0.0),
-            priced_usd: Some(1.02),
-            tok_per_sec: Some(135.0),
-            ttft_secs: Some(5.2),
-        });
-        turns.push(ConversationTurnStats {
-            index: 22,
-            conversation_id: "a724a956-091b-4bc9-a168-c301b572b1ed".to_string(),
-            is_subagent: false,
-            timestamp_local: Some("2026-11-24 17:22:00".to_string()),
-            model: "Gemini 4 Neon".to_string(),
-            input_tokens: 5_000,
-            cache_read_tokens: 100_000,
-            cache_write_tokens: 0,
-            output_tokens: 500,
-            thinking_tokens: 100,
-            total_tokens: 105_500,
-            cache_hit_pct: Some(95.2),
-            priced_usd: Some(0.08),
-            tok_per_sec: Some(135.0),
-            ttft_secs: Some(121.7),
-        });
+        turns.push(conv_turn(21, 300_000, 0, 0.0, 1.02, 5.2));
+        turns.push(conv_turn(22, 5_000, 100_000, 95.2, 0.08, 121.7));
 
         let report = ConversationStatsReport {
             conversation_id: "a724a956-091b-4bc9-a168-c301b572b1ed".to_string(),
@@ -1798,17 +1637,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut truncated = Vec::new();
-        render_conversation_stats_report(
-            &report,
-            StatsMetric::Total,
-            false,
-            true,
-            false,
-            &mut truncated,
-        )
-        .unwrap();
-        let text = String::from_utf8(truncated).unwrap();
+        let text = render_conv(&report, false);
         assert!(text.contains("Gemini 4 Neon · 2026-11-24 17:01:00 → 17:22:00 (21m) · peak ctx 300K · 1 cache miss (~$1.02)"), "{text}");
         assert!(!text.contains("Scope"));
         assert!(!text.contains("Models ("));
@@ -1822,11 +1651,7 @@ mod tests {
         let turn3_pos = text.find("  3  17:03:00").unwrap();
         assert!(omitted_pos < turn3_pos, "{text}");
 
-        // `--all` prints every turn without an omitted notice.
-        let mut full = Vec::new();
-        render_conversation_stats_report(&report, StatsMetric::Total, true, true, false, &mut full)
-            .unwrap();
-        let full_text = String::from_utf8(full).unwrap();
+        let full_text = render_conv(&report, true);
         assert!(!full_text.contains("omitted"), "{full_text}");
         assert!(full_text.contains("Turns (22):"), "{full_text}");
         assert!(full_text.contains("  1  17:01:00"), "{full_text}");

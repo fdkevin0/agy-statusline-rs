@@ -148,52 +148,11 @@ fn push_space_runs(runs: &mut Vec<StyledRun>, mut count: usize) {
 }
 
 impl Renderer<'_> {
-    fn pill_colors(&self, seg: &Segment) -> (u8, u8, bool) {
+    fn segment_colors(&self, seg: &Segment, default_bg: u8) -> (u8, u8, bool) {
         match seg.accent_bg {
-            Some(abg) => (abg, self.pal.pl_accent_fg, true),
-            None => (self.pal.pill_bg, seg.fg, seg.bold),
+            Some(bg) => (bg, self.pal.pl_accent_fg, true),
+            None => (default_bg, seg.fg, seg.bold),
         }
-    }
-
-    fn powerline_colors(&self, idx: usize, seg: &Segment) -> (u8, u8, bool) {
-        match seg.accent_bg {
-            Some(accent) => (accent, self.pal.pl_accent_fg, true),
-            None => (
-                if idx.is_multiple_of(2) {
-                    self.pal.pl_bg_a
-                } else {
-                    self.pal.pl_bg_b
-                },
-                seg.fg,
-                seg.bold,
-            ),
-        }
-    }
-
-    fn two_group_gap(
-        &self,
-        left: &[Segment],
-        right: &[Segment],
-        term_width: Option<usize>,
-    ) -> usize {
-        let w = self.geom.slice_visible_width(left) + self.geom.slice_visible_width(right);
-        term_width.unwrap_or(0).saturating_sub(w).max(1)
-    }
-
-    fn three_group_gaps(
-        &self,
-        left: &[Segment],
-        center: &[Segment],
-        right: &[Segment],
-        term_width: Option<usize>,
-    ) -> (usize, usize) {
-        let w = self.geom.slice_visible_width(left)
-            + self.geom.slice_visible_width(center)
-            + self.geom.slice_visible_width(right);
-        let rem = term_width.unwrap_or(0).saturating_sub(w);
-        let gap1 = (rem / 2).max(1);
-        let gap2 = rem.saturating_sub(gap1).max(1);
-        (gap1, gap2)
     }
 
     fn lower_row_groups(
@@ -202,23 +161,32 @@ impl Renderer<'_> {
         term_width: Option<usize>,
     ) -> Vec<StyledRun> {
         let mut runs = Vec::new();
-        match groups {
-            [] => {}
-            [only] => self.lower_slice(only, &mut runs),
-            [left, right] => {
-                let gap = self.two_group_gap(left, right, term_width);
-                self.lower_slice(left, &mut runs);
-                push_space_runs(&mut runs, gap);
+        let [first, rest @ ..] = groups else {
+            return runs;
+        };
+        self.lower_slice(first, &mut runs);
+        if rest.is_empty() {
+            return runs;
+        }
+        let used: usize = groups
+            .iter()
+            .take(3)
+            .map(|g| self.geom.slice_visible_width(g))
+            .sum();
+        let rem = term_width.unwrap_or(0).saturating_sub(used);
+        match rest {
+            [right] => {
+                push_space_runs(&mut runs, rem.max(1));
                 self.lower_slice(right, &mut runs);
             }
-            [left, center, right, ..] => {
-                let (gap1, gap2) = self.three_group_gaps(left, center, right, term_width);
-                self.lower_slice(left, &mut runs);
+            [center, right, ..] => {
+                let gap1 = (rem / 2).max(1);
                 push_space_runs(&mut runs, gap1);
                 self.lower_slice(center, &mut runs);
-                push_space_runs(&mut runs, gap2);
+                push_space_runs(&mut runs, rem.saturating_sub(gap1).max(1));
                 self.lower_slice(right, &mut runs);
             }
+            [] => {}
         }
         runs
     }
@@ -251,7 +219,7 @@ impl Renderer<'_> {
                     if i > 0 {
                         runs.push(StyledRun::raw(" "));
                     }
-                    let (bg, fg, bold) = self.pill_colors(seg);
+                    let (bg, fg, bold) = self.segment_colors(seg, pal.pill_bg);
                     if let Some((cap_l, cap_r)) = glyphs.pill_caps {
                         runs.push(StyledRun::styled(cap_l, bg, None, false));
                         runs.push(StyledRun::styled(seg.text.clone(), fg, Some(bg), bold));
@@ -269,7 +237,12 @@ impl Renderer<'_> {
             VisualStyle::Powerline => {
                 let mut prev_bg: Option<u8> = None;
                 for (i, seg) in segments.iter().enumerate() {
-                    let (bg, fg, bold) = self.powerline_colors(i, seg);
+                    let default_bg = if i.is_multiple_of(2) {
+                        pal.pl_bg_a
+                    } else {
+                        pal.pl_bg_b
+                    };
+                    let (bg, fg, bold) = self.segment_colors(seg, default_bg);
                     if let Some(p_bg) = prev_bg {
                         runs.push(StyledRun::styled(glyphs.pl_right, p_bg, Some(bg), false));
                     }
@@ -347,55 +320,45 @@ mod tests {
         ]
     }
 
-    fn assert_group_slice_parity(
-        renderer: &Renderer<'_>,
-        active_groups: &[Vec<Segment>],
-        label: &str,
-    ) {
-        let runs = renderer.lower_row_groups(active_groups, Some(80));
+    fn assert_group_slice_parity(renderer: &Renderer<'_>, groups: &[Vec<Segment>], label: &str) {
+        let runs = renderer.lower_row_groups(groups, Some(80));
         let mut ansi_buf = Vec::new();
         renderer
-            .write_row_groups(active_groups, Some(80), &mut ansi_buf)
-            .expect("writing ANSI row groups succeeds");
-        let ansi_str = String::from_utf8(ansi_buf).expect("ANSI output is valid UTF-8");
-        let stripped = strip_ansi_escapes::strip_str(&ansi_str);
-        let line = renderer
-            .render_row_groups_line(active_groups, Some(80))
-            .expect("non-empty groups yield a ratatui Line");
+            .write_row_groups(groups, Some(80), &mut ansi_buf)
+            .unwrap();
+        let stripped = strip_ansi_escapes::strip_str(String::from_utf8(ansi_buf).unwrap());
+        let line = renderer.render_row_groups_line(groups, Some(80)).unwrap();
         let line_text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-
         assert_eq!(
             stripped.trim_end_matches('\n'),
             line_text,
-            "ANSI and ratatui visible text match for {label}"
+            "visible text mismatch for {label}"
         );
-        let span_styles: Vec<(&str, Option<Color>, Option<Color>, bool)> = line
+
+        let span_styles: Vec<_> = line
             .spans
             .iter()
-            .map(|span| {
+            .map(|s| {
                 (
-                    span.content.as_ref(),
-                    span.style.fg,
-                    span.style.bg,
-                    span.style.add_modifier.contains(Modifier::BOLD),
+                    s.content.as_ref(),
+                    s.style.fg,
+                    s.style.bg,
+                    s.style.add_modifier.contains(Modifier::BOLD),
                 )
             })
             .collect();
-        let run_styles: Vec<(&str, Option<Color>, Option<Color>, bool)> = runs
+        let run_styles: Vec<_> = runs
             .iter()
-            .map(|run| {
+            .map(|r| {
                 (
-                    run.text.as_ref(),
-                    run.fg.map(Color::Indexed),
-                    run.bg.map(Color::Indexed),
-                    run.bold,
+                    r.text.as_ref(),
+                    r.fg.map(Color::Indexed),
+                    r.bg.map(Color::Indexed),
+                    r.bold,
                 )
             })
             .collect();
-        assert_eq!(
-            span_styles, run_styles,
-            "ratatui spans match lowered StyledRuns for {label}"
-        );
+        assert_eq!(span_styles, run_styles, "span styles mismatch for {label}");
     }
 
     fn assert_ansi_ratatui_parity(style: VisualStyle, theme: ThemeStyle, glyph_mode: GlyphMode) {
@@ -408,9 +371,9 @@ mod tests {
         let renderer = Renderer::new(&cfg);
         let groups = sample_groups();
         let prefix = format!("{style:?}/{theme:?}/{glyph_mode:?}");
-        assert_group_slice_parity(&renderer, &groups[..1], &format!("{prefix} (1 group)"));
-        assert_group_slice_parity(&renderer, &groups[..2], &format!("{prefix} (2 groups)"));
-        assert_group_slice_parity(&renderer, &groups[..3], &format!("{prefix} (3 groups)"));
+        for n in 1..=3 {
+            assert_group_slice_parity(&renderer, &groups[..n], &format!("{prefix} ({n} groups)"));
+        }
     }
 
     #[test]
@@ -427,13 +390,8 @@ mod tests {
         let cfg = LayoutConfig::preset_minimal();
         let renderer = Renderer::new(&cfg);
         let mut out = Vec::new();
-        renderer
-            .write_row_groups(&[], Some(80), &mut out)
-            .expect("empty groups write cleanly");
-        assert!(out.is_empty(), "empty groups write zero bytes");
-        assert!(
-            renderer.render_row_groups_line(&[], Some(80)).is_none(),
-            "empty groups yield None line"
-        );
+        renderer.write_row_groups(&[], Some(80), &mut out).unwrap();
+        assert_eq!(out, Vec::<u8>::new());
+        assert!(renderer.render_row_groups_line(&[], Some(80)).is_none());
     }
 }

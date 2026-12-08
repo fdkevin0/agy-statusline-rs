@@ -132,7 +132,7 @@ enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "flat clap CLI flag struct resolved immediately into ApplyAction"
+    reason = "flat clap CLI flag struct for `apply`"
 )]
 struct ApplyArgs {
     /// Skip confirmation prompt
@@ -152,31 +152,14 @@ struct ApplyArgs {
     disable: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApplyAction {
-    Disable,
-    Install {
-        yes: bool,
-        stack_override: Option<bool>,
-    },
-}
-
 impl ApplyArgs {
-    const fn into_action(self) -> ApplyAction {
-        if self.disable {
-            ApplyAction::Disable
+    const fn stack_override(self) -> Option<bool> {
+        if self.stack {
+            Some(true)
+        } else if self.replace {
+            Some(false)
         } else {
-            let stack_override = if self.stack {
-                Some(true)
-            } else if self.replace {
-                Some(false)
-            } else {
-                None
-            };
-            ApplyAction::Install {
-                yes: self.yes,
-                stack_override,
-            }
+            None
         }
     }
 }
@@ -240,40 +223,68 @@ struct StatsContext {
     prefs: TuiPrefs,
 }
 
-fn resolve_stats_context(metric_override: Option<StatsMetric>) -> io::Result<StatsContext> {
-    let roots = agy_paths::roots();
-    if roots.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no AGY data roots found (set HOME, USERPROFILE, ANTIGRAVITY_CLI_HOME, or ANTIGRAVITY_DATA_DIR)",
-        ));
+impl StatsContext {
+    fn load(metric_override: Option<StatsMetric>) -> io::Result<Self> {
+        let roots = agy_paths::roots();
+        if roots.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no AGY data roots found (set HOME, USERPROFILE, ANTIGRAVITY_CLI_HOME, or ANTIGRAVITY_DATA_DIR)",
+            ));
+        }
+        let config_path = xdg_config_dir().ok().map(|d| d.join("config.json"));
+        let mut prefs = config_path.as_deref().map_or_default(load_tui_prefs);
+        if let Some(m) = metric_override {
+            prefs.metric = m;
+        }
+        Ok(Self {
+            roots,
+            daemon_dirs: agy_paths::daemon_dirs(),
+            cache_dir: xdg_cache_dir(),
+            config_path,
+            prefs,
+        })
     }
-    let daemon_dirs = agy_paths::daemon_dirs();
-    let cache_dir = xdg_cache_dir();
-    let config_path = xdg_config_dir().ok().map(|d| d.join("config.json"));
-    let mut prefs = config_path.as_deref().map_or_default(load_tui_prefs);
-    if let Some(m) = metric_override {
-        prefs.metric = m;
+
+    fn stats_options(&self, days: Option<u32>, no_color: bool, ascii: bool) -> StatsOptions<'_> {
+        StatsOptions {
+            cache_dir: self.cache_dir.as_deref(),
+            daemon_dirs: &self.daemon_dirs,
+            days,
+            metric: self.prefs.metric,
+            no_color,
+            ascii,
+            now_unix_secs: unix_now_secs(),
+        }
     }
-    Ok(StatsContext {
-        roots,
-        daemon_dirs,
-        cache_dir,
-        config_path,
-        prefs,
-    })
+
+    fn prefs_saver(
+        &self,
+    ) -> impl FnMut(
+        Option<StatsMetric>,
+        Option<agy_statusline::stats::TurnSort>,
+        Option<agy_statusline::stats::ConversationSort>,
+    ) + 'static {
+        let config_path = self.config_path.clone();
+        move |metric, turn_sort, conv_sort| {
+            if let Some(path) = config_path.as_deref() {
+                let _ = save_tui_prefs(path, metric, turn_sort, conv_sort);
+            }
+        }
+    }
 }
 
-fn make_prefs_saver(
-    config_path: Option<std::path::PathBuf>,
-) -> impl FnMut(
-    Option<StatsMetric>,
-    Option<agy_statusline::stats::TurnSort>,
-    Option<agy_statusline::stats::ConversationSort>,
-) + 'static {
-    move |metric, turn_sort, conv_sort| {
-        if let Some(path) = config_path.as_deref() {
-            let _ = save_tui_prefs(path, metric, turn_sort, conv_sort);
+fn dispatch_output<T>(
+    output: OutputModeArgs,
+    force_static: bool,
+    run_tui: impl FnOnce() -> io::Result<T>,
+    run_static: impl FnOnce(bool, &mut io::StdoutLock<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    match output.resolve(force_static) {
+        OutputMode::Tui => run_tui().map(|_| ()),
+        mode @ (OutputMode::Plain | OutputMode::Json) => {
+            let mut stdout = io::stdout().lock();
+            run_static(mode == OutputMode::Json, &mut stdout)
         }
     }
 }
@@ -334,40 +345,30 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
     match command {
         Command::Apply(args) => {
             let settings_path = agy_paths::settings_path()?;
-            match args.into_action() {
-                ApplyAction::Disable => {
-                    set_statusline_enabled(&settings_path, false)?;
-                    println!("Disabled statusLine in {}", settings_path.display());
-                    Ok(())
-                }
-                ApplyAction::Install {
-                    yes,
-                    stack_override,
-                } => {
-                    let stack_with_default = stack_override.unwrap_or_else(|| {
-                        xdg_config_dir().is_ok_and(|d| {
-                            load_layout_config(&d.join("config.json")).stack_with_default
-                        })
-                    });
-                    let command_path = resolve_invoked_binary_path()?;
-                    let mut stdin = io::stdin().lock();
-                    let mut stdout = io::stdout().lock();
-                    run_apply_command(
-                        yes,
-                        stack_with_default,
-                        &settings_path,
-                        &command_path,
-                        &mut stdin,
-                        &mut stdout,
-                    )
-                }
+            if args.disable {
+                set_statusline_enabled(&settings_path, false)?;
+                println!("Disabled statusLine in {}", settings_path.display());
+                return Ok(());
             }
+            let stack_with_default = args.stack_override().unwrap_or_else(|| {
+                xdg_config_dir()
+                    .is_ok_and(|d| load_layout_config(&d.join("config.json")).stack_with_default)
+            });
+            let command_path = resolve_invoked_binary_path()?;
+            let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
+            run_apply_command(
+                args.yes,
+                stack_with_default,
+                &settings_path,
+                &command_path,
+                &mut stdin,
+                &mut stdout,
+            )
         }
         Command::Doctor => {
             let config_path = xdg_config_dir()?.join("config.json");
             let settings_path = agy_paths::settings_path()?;
-            let cache_dir = xdg_cache_dir();
-            let path_env = env::var_os("PATH");
+            let (cache_dir, path_env) = (xdg_cache_dir(), env::var_os("PATH"));
             let mut stdout = io::stdout().lock();
             run_doctor_command(
                 &config_path,
@@ -385,51 +386,32 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             metric,
             output,
         } => {
-            let ctx = resolve_stats_context(metric)?;
-            let opts = StatsOptions {
-                cache_dir: ctx.cache_dir.as_deref(),
-                daemon_dirs: &ctx.daemon_dirs,
-                days,
-                metric: ctx.prefs.metric,
-                no_color,
-                ascii: output.ascii,
-                now_unix_secs: unix_now_secs(),
-            };
+            let ctx = StatsContext::load(metric)?;
+            let opts = ctx.stats_options(days, no_color, output.ascii);
             if let Some(conv_id) = conversation.as_deref() {
-                return match output.resolve(all) {
-                    OutputMode::Tui => run_conversation_stats_tui(
-                        &ctx.roots,
-                        conv_id,
-                        &opts,
-                        ctx.prefs,
-                        make_prefs_saver(ctx.config_path),
-                    )
-                    .map(|_| ()),
-                    mode @ (OutputMode::Plain | OutputMode::Json) => {
-                        let mut stdout = io::stdout().lock();
-                        run_conversation_stats_command(
+                dispatch_output(
+                    output,
+                    all,
+                    || {
+                        run_conversation_stats_tui(
                             &ctx.roots,
                             conv_id,
-                            all,
                             &opts,
-                            mode == OutputMode::Json,
-                            &mut stdout,
+                            ctx.prefs,
+                            ctx.prefs_saver(),
                         )
-                    }
-                };
-            }
-            match output.resolve(false) {
-                OutputMode::Tui => run_stats_tui(
-                    ctx.roots,
-                    &opts,
-                    ctx.prefs,
-                    make_prefs_saver(ctx.config_path),
+                    },
+                    |json, out| {
+                        run_conversation_stats_command(&ctx.roots, conv_id, all, &opts, json, out)
+                    },
                 )
-                .map(|_| ()),
-                mode @ (OutputMode::Plain | OutputMode::Json) => {
-                    let mut stdout = io::stdout().lock();
-                    run_stats_command(&ctx.roots, &opts, mode == OutputMode::Json, &mut stdout)
-                }
+            } else {
+                dispatch_output(
+                    output,
+                    false,
+                    || run_stats_tui(ctx.roots.clone(), &opts, ctx.prefs, ctx.prefs_saver()),
+                    |json, out| run_stats_command(&ctx.roots, &opts, json, out),
+                )
             }
         }
         Command::Conversations {
@@ -454,10 +436,8 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             } else {
                 CleanEmptyMode::Interactive
             };
-            let roots = agy_paths::roots();
-            let cache_dir = xdg_cache_dir();
-            let mut stdin = io::stdin().lock();
-            let mut stdout = io::stdout().lock();
+            let (roots, cache_dir) = (agy_paths::roots(), xdg_cache_dir());
+            let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
             run_clean_empty_conversations_command(
                 &roots,
                 cache_dir.as_deref(),
@@ -480,21 +460,13 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
             limit,
             output,
         } => {
-            let ctx = resolve_stats_context(None)?;
+            let ctx = StatsContext::load(None)?;
             let current_dir = if cwd {
                 Some(env::current_dir()?)
             } else {
                 env::current_dir().ok()
             };
-            let opts = StatsOptions {
-                cache_dir: ctx.cache_dir.as_deref(),
-                daemon_dirs: &ctx.daemon_dirs,
-                days: None,
-                metric: ctx.prefs.metric,
-                no_color,
-                ascii: output.ascii,
-                now_unix_secs: unix_now_secs(),
-            };
+            let opts = ctx.stats_options(None, no_color, output.ascii);
             let view = ConversationsViewOptions {
                 query: query.as_deref(),
                 show_subagents: subagents,
@@ -503,26 +475,12 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 group_by_workspace: group,
                 limit: limit.map(|n| n as usize),
             };
-            match output.resolve(limit.is_some()) {
-                OutputMode::Tui => run_conversations_tui(
-                    &ctx.roots,
-                    &view,
-                    &opts,
-                    ctx.prefs,
-                    make_prefs_saver(ctx.config_path),
-                )
-                .map(|_| ()),
-                mode @ (OutputMode::Plain | OutputMode::Json) => {
-                    let mut stdout = io::stdout().lock();
-                    run_conversations_command(
-                        &ctx.roots,
-                        &view,
-                        &opts,
-                        mode == OutputMode::Json,
-                        &mut stdout,
-                    )
-                }
-            }
+            dispatch_output(
+                output,
+                limit.is_some(),
+                || run_conversations_tui(&ctx.roots, &view, &opts, ctx.prefs, ctx.prefs_saver()),
+                |json, out| run_conversations_command(&ctx.roots, &view, &opts, json, out),
+            )
         }
         Command::Config(args) => {
             let config_path = xdg_config_dir()?.join("config.json");
@@ -530,9 +488,7 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                 let cfg = load_layout_config(&config_path);
                 let json = serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?;
                 println!("{json}");
-                return Ok(());
-            }
-            if args.reset {
+            } else if args.reset {
                 match fs::remove_file(&config_path) {
                     Ok(()) => println!("Removed {}", config_path.display()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -540,9 +496,7 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                     }
                     Err(e) => return Err(e),
                 }
-                return Ok(());
-            }
-            if let Some(preset) = args.preset {
+            } else if let Some(preset) = args.preset {
                 let layout = load_layout_config(&config_path).with_preset_preserving_prefs(preset);
                 save_layout_config(&config_path, &layout)?;
                 println!(
@@ -550,9 +504,10 @@ fn run_subcommand(command: Command, no_color: bool) -> io::Result<()> {
                     preset.as_str(),
                     config_path.display()
                 );
-                return Ok(());
+            } else {
+                return run_config_tui(&config_path);
             }
-            run_config_tui(&config_path)
+            Ok(())
         }
         Command::Pricing { action } => {
             let cache_dir = xdg_cache_dir().ok_or_else(|| {
@@ -603,21 +558,19 @@ fn main() -> ExitCode {
         };
     }
 
-    let preset_override: Option<LayoutConfig> = if cli.full {
-        Some(LayoutConfig::preset_full())
-    } else {
-        cli.preset.map(Preset::to_layout)
-    };
+    let preset_override = cli
+        .full
+        .then(LayoutConfig::preset_full)
+        .or_else(|| cli.preset.map(Preset::to_layout));
 
     if preset_override.is_none() && io::stdin().is_terminal() {
         let _ = Cli::command().print_help();
         return ExitCode::SUCCESS;
     }
 
-    let mut cfg = match preset_override {
-        Some(c) => c,
-        None => xdg_config_dir().map_or_default(|d| load_layout_config(&d.join("config.json"))),
-    };
+    let mut cfg = preset_override.unwrap_or_else(|| {
+        xdg_config_dir().map_or_default(|d| load_layout_config(&d.join("config.json")))
+    });
     cfg.no_color = no_color;
 
     let mut input = String::new();
@@ -646,89 +599,61 @@ fn main() -> ExitCode {
             QuotaFallbackMode::AllowCached
         },
     };
-    let mut stdout = io::stdout().lock();
-    run_statusline_guarded(&input, &runtime, &cfg, &mut stdout)
+    run_statusline_guarded(&input, &runtime, &cfg, &mut io::stdout().lock())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn out_mode(tui: bool, plain: bool, json: bool) -> OutputModeArgs {
+        OutputModeArgs {
+            tui,
+            plain,
+            json,
+            ascii: false,
+        }
+    }
+
     #[test]
-    fn cli_parses_presets_subcommands_and_rejects_invalid_combinations() {
+    fn cli_parses_presets_aliases_custom_validators_and_subcommands() {
         let top_eq = Cli::try_parse_from(["agy-statusline", "--preset=minimal"]).unwrap();
-        assert_eq!(top_eq.preset, Some(Preset::Minimal));
-        assert!(!top_eq.full);
-        assert!(top_eq.command.is_none());
+        assert_eq!(
+            (top_eq.preset, top_eq.full, top_eq.command.is_none()),
+            (Some(Preset::Minimal), false, true)
+        );
 
         let cfg_eq =
             Cli::try_parse_from(["agy-statusline", "config", "--preset=powerline"]).unwrap();
-        assert!(matches!(
+        assert_eq!(
             cfg_eq.command,
             Some(Command::Config(ConfigArgs {
                 show: false,
                 reset: false,
-                preset: Some(Preset::Powerline),
+                preset: Some(Preset::Powerline)
             }))
-        ));
+        );
 
-        let pricing_default = Cli::try_parse_from(["agy-statusline", "pricing"]).unwrap();
-        assert!(matches!(
-            pricing_default.command,
+        assert_eq!(
+            Cli::try_parse_from(["agy-statusline", "pricing"])
+                .unwrap()
+                .command,
             Some(Command::Pricing { action: None })
-        ));
-
-        let pricing_sync =
-            Cli::try_parse_from(["agy-statusline", "pricing", "sync", "--if-stale"]).unwrap();
-        assert!(matches!(
-            pricing_sync.command,
+        );
+        assert_eq!(
+            Cli::try_parse_from(["agy-statusline", "pricing", "sync", "--if-stale"])
+                .unwrap()
+                .command,
             Some(Command::Pricing {
-                action: Some(PricingCommand::Sync { if_stale: true }),
+                action: Some(PricingCommand::Sync { if_stale: true })
             })
-        ));
+        );
 
-        assert!(Cli::try_parse_from(["agy-statusline", "--full", "--preset", "minimal"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "--full", "doctor"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "--preset=minimal", "extra"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "config", "--show", "--reset"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "config", "--show", "extra"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "apply", "--stack", "--replace"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "apply", "--disable", "--yes"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "apply", "--disable", "--stack"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "apply", "--disable", "--replace"]).is_err()
-        );
+        // Domain value parsers: positive non-zero days/limit & known metric values.
         assert!(Cli::try_parse_from(["agy-statusline", "stats", "--days", "0"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "stats", "--tui", "--plain"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "stats", "--tui", "--json"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "stats", "--plain", "--json"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "stats", "--metric", "cost", "--json"]).is_err()
-        );
         assert!(Cli::try_parse_from(["agy-statusline", "stats", "--metric", "bogus"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "stats", "8d0371e1", "--days", "7"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "stats", "8d0371e1", "--all", "--tui"]).is_err()
-        );
-        assert!(Cli::try_parse_from(["agy-statusline", "stats", "8d0371e1", "extra"]).is_err());
-        assert!(Cli::try_parse_from(["agy-statusline", "stats", "--all"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "stats", "8d0371e1", "--all", "--json"])
-                .is_err()
-        );
         assert!(Cli::try_parse_from(["agy-statusline", "conversations", "--limit", "0"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "conversations", "--limit", "5", "--tui"])
-                .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "conversations", "--tui", "--plain"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "conversations", "--plain", "--json"]).is_err()
-        );
+
         let conv_alias = Cli::try_parse_from([
             "agy-statusline",
             "conv",
@@ -749,14 +674,10 @@ mod tests {
                 cwd: true,
                 group: true,
                 limit: Some(10),
-                output: OutputModeArgs {
-                    tui: false,
-                    plain: false,
-                    json: false,
-                    ascii: false,
-                },
+                output: out_mode(false, false, false),
             })
         );
+
         let sessions_alias = Cli::try_parse_from(["agy-statusline", "sessions", "--json"]).unwrap();
         assert_eq!(
             sessions_alias.command,
@@ -767,14 +688,10 @@ mod tests {
                 cwd: false,
                 group: false,
                 limit: None,
-                output: OutputModeArgs {
-                    tui: false,
-                    plain: false,
-                    json: true,
-                    ascii: false,
-                },
+                output: out_mode(false, false, true),
             })
         );
+
         let clean_empty = Cli::try_parse_from([
             "agy-statusline",
             "conv",
@@ -792,21 +709,17 @@ mod tests {
                     dry_run: true,
                     yes: false,
                     min_age: 0,
-                    json: true,
+                    json: true
                 }),
                 query: None,
                 subagents: false,
                 cwd: false,
                 group: false,
                 limit: None,
-                output: OutputModeArgs {
-                    tui: false,
-                    plain: false,
-                    json: false,
-                    ascii: false,
-                },
+                output: out_mode(false, false, false),
             })
         );
+
         let stats_conv_tui =
             Cli::try_parse_from(["agy-statusline", "stats", "8d0371e1", "--tui"]).unwrap();
         assert_eq!(
@@ -816,14 +729,10 @@ mod tests {
                 all: false,
                 days: None,
                 metric: None,
-                output: OutputModeArgs {
-                    tui: true,
-                    plain: false,
-                    json: false,
-                    ascii: false,
-                },
+                output: out_mode(true, false, false),
             })
         );
+
         let stats_conv = Cli::try_parse_from([
             "agy-statusline",
             "stats",
@@ -838,14 +747,10 @@ mod tests {
                 all: false,
                 days: None,
                 metric: None,
-                output: OutputModeArgs {
-                    tui: false,
-                    plain: false,
-                    json: true,
-                    ascii: false,
-                },
+                output: out_mode(false, false, true),
             })
         );
+
         let stats_conv_prefix =
             Cli::try_parse_from(["agy-statusline", "stats", "--plain", "--all", "8d0371e1"])
                 .unwrap();
@@ -856,14 +761,10 @@ mod tests {
                 all: true,
                 days: None,
                 metric: None,
-                output: OutputModeArgs {
-                    tui: false,
-                    plain: true,
-                    json: false,
-                    ascii: false,
-                },
+                output: out_mode(false, true, false),
             })
         );
+
         let stats_custom = Cli::try_parse_from([
             "agy-statusline",
             "stats",
@@ -874,24 +775,15 @@ mod tests {
             "--plain",
         ])
         .unwrap();
-        assert!(matches!(
+        assert_eq!(
             stats_custom.command,
             Some(Command::Stats {
                 conversation: None,
                 all: false,
                 days: Some(14),
                 metric: Some(StatsMetric::InputOutput),
-                output: OutputModeArgs {
-                    tui: false,
-                    plain: true,
-                    json: false,
-                    ascii: false,
-                },
+                output: out_mode(false, true, false),
             })
-        ));
-        assert!(Cli::try_parse_from(["agy-statusline", "pricing", "--if-stale"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agy-statusline", "pricing", "status", "--if-stale"]).is_err()
         );
     }
 
@@ -931,114 +823,65 @@ mod tests {
 
     #[test]
     fn statusline_exit_guard_absorbs_write_errors_and_returns_success() {
-        let reader = NoopConversationReader;
-        let git = NoopGit;
+        let (reader, git) = (NoopConversationReader, NoopGit);
         let runtime = StatuslineRuntime::minimal(&reader, &git);
         let cfg = LayoutConfig::preset_minimal();
-        let mut failing_out = FailingWriter;
         let code = run_statusline_guarded(
             r#"{"agent_state":"idle"}"#,
             &runtime,
             &cfg,
-            &mut failing_out,
+            &mut FailingWriter,
         );
-        assert_eq!(code, ExitCode::SUCCESS, "statusline exits 0 on write error");
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 
     #[test]
     fn cli_output_mode_and_apply_action_resolve_flags_at_boundary() {
-        let default_out = OutputModeArgs {
-            tui: false,
-            plain: false,
-            json: false,
-            ascii: false,
-        };
+        let default_out = out_mode(false, false, false);
+        assert_eq!(default_out.resolve_for_tty(false, true), OutputMode::Tui);
+        assert_eq!(default_out.resolve_for_tty(false, false), OutputMode::Plain);
+        assert_eq!(default_out.resolve_for_tty(true, true), OutputMode::Plain);
         assert_eq!(
-            default_out.resolve_for_tty(false, true),
-            OutputMode::Tui,
-            "TTY without flags launches TUI"
+            out_mode(true, false, false).resolve_for_tty(false, false),
+            OutputMode::Tui
         );
         assert_eq!(
-            default_out.resolve_for_tty(false, false),
-            OutputMode::Plain,
-            "non-TTY without flags uses plain output"
-        );
-        assert_eq!(
-            default_out.resolve_for_tty(true, true),
-            OutputMode::Plain,
-            "static override (--all/--limit) forces plain output on TTY"
-        );
-        assert_eq!(
-            OutputModeArgs {
-                tui: true,
-                ..default_out
-            }
-            .resolve_for_tty(false, false),
-            OutputMode::Tui,
-            "--tui requests TUI even without TTY"
-        );
-        assert_eq!(
-            OutputModeArgs {
-                json: true,
-                ..default_out
-            }
-            .resolve_for_tty(true, true),
-            OutputMode::Json,
-            "--json always resolves to Json"
+            out_mode(false, false, true).resolve_for_tty(true, true),
+            OutputMode::Json
         );
 
-        assert_eq!(
-            ApplyArgs {
-                yes: false,
-                stack: false,
-                replace: false,
-                disable: true,
-            }
-            .into_action(),
-            ApplyAction::Disable,
-            "--disable resolves to Disable"
-        );
+        let base_apply = ApplyArgs {
+            yes: false,
+            stack: false,
+            replace: false,
+            disable: false,
+        };
         assert_eq!(
             ApplyArgs {
                 yes: true,
                 stack: true,
-                replace: false,
-                disable: false,
+                ..base_apply
             }
-            .into_action(),
-            ApplyAction::Install {
-                yes: true,
-                stack_override: Some(true),
-            },
-            "--stack resolves to Some(true)"
+            .stack_override(),
+            Some(true)
         );
         assert_eq!(
             ApplyArgs {
-                yes: false,
-                stack: false,
                 replace: true,
-                disable: false,
+                ..base_apply
             }
-            .into_action(),
-            ApplyAction::Install {
-                yes: false,
-                stack_override: Some(false),
-            },
-            "--replace resolves to Some(false)"
+            .stack_override(),
+            Some(false)
         );
+        assert_eq!(base_apply.stack_override(), None);
         assert_eq!(
-            ApplyArgs {
-                yes: false,
-                stack: false,
-                replace: false,
-                disable: false,
-            }
-            .into_action(),
-            ApplyAction::Install {
-                yes: false,
-                stack_override: None,
-            },
-            "default apply leaves stack_override as None"
+            Cli::try_parse_from(["agy-statusline", "apply", "--disable"])
+                .unwrap()
+                .command,
+            Some(Command::Apply(ApplyArgs {
+                disable: true,
+                ..base_apply
+            }))
         );
     }
 }

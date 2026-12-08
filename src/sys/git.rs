@@ -3,11 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::sys::fs::{
     atomic_write_cache, canonical_or_self, collect_regular_files_with_mtime, evict_oldest_files,
-    is_safe_cache_target, read_bounded_file_to_string, read_bounded_regular_file,
+    modified_timestamp, read_bounded_file_to_string, read_bounded_regular_file,
 };
 use crate::sys::process::run_command_stdout_bounded;
 use crate::sys::time::{unix_now_secs, SECS_PER_DAY, SECS_PER_HOUR};
@@ -54,21 +54,17 @@ impl GitProbe for SystemGitProbe {
             return GitInfo::default();
         };
         let branch = read_head_branch(&gitdir);
-        let (added, deleted) = if include_diff {
-            if let Some(cache_dir) = &self.cache_dir {
-                probe_diff_cached(
-                    dir,
-                    &gitdir,
-                    cache_dir,
-                    unix_now_secs(),
-                    DEFAULT_DIFF_CACHE_TTL_SECS,
-                    || run_git_diff_bounded(dir, DEFAULT_GIT_TIMEOUT),
-                )
-            } else {
-                run_git_diff_bounded(dir, DEFAULT_GIT_TIMEOUT).unwrap_or((0, 0))
-            }
-        } else {
-            (0, 0)
+        let (added, deleted) = match (include_diff, &self.cache_dir) {
+            (false, _) => (0, 0),
+            (true, Some(cache_dir)) => probe_diff_cached(
+                dir,
+                &gitdir,
+                cache_dir,
+                unix_now_secs(),
+                DEFAULT_DIFF_CACHE_TTL_SECS,
+                || run_git_diff_bounded(dir, DEFAULT_GIT_TIMEOUT),
+            ),
+            (true, None) => run_git_diff_bounded(dir, DEFAULT_GIT_TIMEOUT).unwrap_or((0, 0)),
         };
         GitInfo {
             branch,
@@ -94,12 +90,7 @@ fn resolve_git_repo(dir: &Path) -> Option<(PathBuf, Option<String>)> {
             if gitdir_str.is_empty() {
                 return None;
             }
-            let raw_path = PathBuf::from(gitdir_str);
-            let gitdir = if raw_path.is_relative() {
-                d.join(raw_path)
-            } else {
-                raw_path
-            };
+            let gitdir = d.join(gitdir_str);
             let worktree = extract_worktree_name(&gitdir);
             return Some((gitdir, worktree));
         }
@@ -112,38 +103,24 @@ fn resolve_git_repo(dir: &Path) -> Option<(PathBuf, Option<String>)> {
 /// path for a main repository and all of its linked `git worktree` checkouts.
 pub(crate) fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
     let (gitdir, worktree) = resolve_git_repo(dir)?;
-    let commondir_file = gitdir.join("commondir");
-    if commondir_file.is_file() {
-        if let Ok(raw) = read_bounded_file_to_string(&commondir_file, MAX_GIT_METADATA_FILE_BYTES) {
-            let rel = raw.trim();
-            if !rel.is_empty() {
-                let path = PathBuf::from(rel);
-                let resolved = if path.is_relative() {
-                    gitdir.join(path)
-                } else {
-                    path
-                };
-                return Some(canonical_or_self(&resolved));
-            }
+    if let Ok(raw) =
+        read_bounded_file_to_string(&gitdir.join("commondir"), MAX_GIT_METADATA_FILE_BYTES)
+    {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            return Some(canonical_or_self(&gitdir.join(rel)));
         }
     }
-    if worktree.is_some() {
-        if let Some(common) = gitdir.parent().and_then(Path::parent) {
-            return Some(canonical_or_self(common));
-        }
-    }
-    Some(canonical_or_self(&gitdir))
+    let common = worktree
+        .and_then(|_| gitdir.parent().and_then(Path::parent))
+        .unwrap_or(&gitdir);
+    Some(canonical_or_self(common))
 }
 
 fn extract_worktree_name(gitdir: &Path) -> Option<String> {
-    let mut comps = gitdir.components().rev();
-    let wt_name = comps.next()?.as_os_str().to_str()?.to_string();
-    let parent = comps.next()?.as_os_str().to_str()?;
-    if parent == "worktrees" && !wt_name.is_empty() {
-        Some(wt_name)
-    } else {
-        None
-    }
+    let name = gitdir.file_name()?.to_str()?;
+    let parent = gitdir.parent()?.file_name()?.to_str()?;
+    (parent == "worktrees" && !name.is_empty()).then(|| name.to_string())
 }
 
 /// Reads the current branch or detached `@<short_sha>` directly from `<gitdir>/HEAD`.
@@ -176,10 +153,12 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 fn index_mtime_nanos(gitdir: &Path) -> u128 {
     fs::metadata(gitdir.join("index"))
-        .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
+        .map(|m| modified_timestamp(&m))
+        .filter(|&(secs, _)| secs >= 0)
+        .map_or(0, |(secs, nanos)| {
+            u128::from(secs as u64) * 1_000_000_000 + u128::from(nanos)
+        })
 }
 
 fn is_diff_cache_filename(name: &str) -> bool {
@@ -192,24 +171,23 @@ fn is_diff_cache_filename(name: &str) -> bool {
 /// orphans (left by `SIGKILL`-interrupted `NamedTempFile` writes) on cold/hourly misses
 /// without scanning the directory on hot cache hits or normal 3s TTL refreshes.
 fn prune_stale_diff_caches(cache_dir: &Path, current_file: &str, now_unix_secs: u64) {
-    let candidates = collect_regular_files_with_mtime(cache_dir, MAX_DIFF_PRUNE_SCAN, |name| {
-        name != current_file && (name.starts_with(".tmp") || is_diff_cache_filename(name))
-    });
     let mut active = Vec::new();
-    for ((mtime_secs, mtime_nanos), path) in candidates {
-        let is_tmp_orphan = path
+    for (mtime, path) in collect_regular_files_with_mtime(cache_dir, MAX_DIFF_PRUNE_SCAN, |n| {
+        n != current_file && (n.starts_with(".tmp") || is_diff_cache_filename(n))
+    }) {
+        let is_tmp = path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with(".tmp"));
-        let stale_threshold = if is_tmp_orphan {
+        let max_age = if is_tmp {
             TMP_ORPHAN_STALE_SECS
         } else {
             DIFF_CACHE_STALE_SECS
         };
-        if mtime_secs >= 0 && now_unix_secs.saturating_sub(mtime_secs as u64) >= stale_threshold {
+        if mtime.0 >= 0 && now_unix_secs.saturating_sub(mtime.0 as u64) >= max_age {
             let _ = fs::remove_file(&path);
-        } else if !is_tmp_orphan {
-            active.push(((mtime_secs, mtime_nanos), path));
+        } else if !is_tmp {
+            active.push((mtime, path));
         }
     }
     evict_oldest_files(active, MAX_DIFF_CACHE_FILES.saturating_sub(1));
@@ -232,67 +210,49 @@ where
     let cache_path = cache_dir.join(&file_name);
     let idx_mtime = index_mtime_nanos(gitdir);
 
-    let mut previous_ts: Option<u64> = None;
-    if let Ok((bytes, _)) = read_bounded_regular_file(&cache_path, MAX_DIFF_CACHE_FILE_BYTES) {
-        if let Ok(cached) = std::str::from_utf8(&bytes) {
-            let mut parts = cached.split_whitespace();
-            if let (Some(m), Some(t), Some(first_val)) = (
-                parts.next().and_then(|s| s.parse::<u128>().ok()),
-                parts.next().and_then(|s| s.parse::<u64>().ok()),
-                parts.next(),
-            ) {
-                previous_ts = Some(t);
-                if m == idx_mtime && now_unix_secs.saturating_sub(t) < ttl_secs {
-                    if first_val == "timeout" {
-                        return (0, 0);
-                    }
-                    if let (Ok(a), Some(d)) = (
-                        first_val.parse::<u64>(),
-                        parts.next().and_then(|s| s.parse::<u64>().ok()),
-                    ) {
-                        return (a, d);
-                    }
-                }
-            }
+    let cached = read_bounded_regular_file(&cache_path, MAX_DIFF_CACHE_FILE_BYTES)
+        .ok()
+        .and_then(|(bytes, _)| {
+            let mut parts = std::str::from_utf8(&bytes).ok()?.split_whitespace();
+            let m: u128 = parts.next()?.parse().ok()?;
+            let t: u64 = parts.next()?.parse().ok()?;
+            let val = match parts.next()? {
+                "timeout" => Some((0, 0)),
+                a => a
+                    .parse()
+                    .ok()
+                    .zip(parts.next().and_then(|s| s.parse().ok())),
+            };
+            Some((m, t, val))
+        });
+    if let Some((m, t, Some(val))) = cached {
+        if m == idx_mtime && now_unix_secs.saturating_sub(t) < ttl_secs {
+            return val;
         }
     }
 
-    let should_prune = previous_ts
-        .is_none_or(|t| now_unix_secs.saturating_sub(t) >= DIFF_CACHE_PRUNE_INTERVAL_SECS);
+    let should_prune = cached
+        .is_none_or(|(_, t, _)| now_unix_secs.saturating_sub(t) >= DIFF_CACHE_PRUNE_INTERVAL_SECS);
     let (payload, result) = match runner() {
-        Some((added, deleted)) => (
-            format!("{idx_mtime} {now_unix_secs} {added} {deleted}\n"),
-            (added, deleted),
-        ),
+        Some((a, d)) => (format!("{idx_mtime} {now_unix_secs} {a} {d}\n"), (a, d)),
         None => (format!("{idx_mtime} {now_unix_secs} timeout\n"), (0, 0)),
     };
-    if is_safe_cache_target(&cache_path) {
-        let _ = atomic_write_cache(&cache_path, payload.as_bytes());
-        if should_prune {
-            prune_stale_diff_caches(cache_dir, &file_name, now_unix_secs);
-        }
+    if atomic_write_cache(&cache_path, payload.as_bytes()).is_ok() && should_prune {
+        prune_stale_diff_caches(cache_dir, &file_name, now_unix_secs);
     }
     result
 }
 
 fn parse_numstat(bytes: &[u8]) -> (u64, u64) {
-    let text = String::from_utf8_lossy(bytes);
-    let mut added = 0u64;
-    let mut deleted = 0u64;
-    for line in text.lines() {
-        let mut parts = line.split('\t');
-        let a = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let d = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        added = added.saturating_add(a);
-        deleted = deleted.saturating_add(d);
-    }
-    (added, deleted)
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .fold((0u64, 0u64), |(added, deleted), line| {
+            let mut parts = line.split('\t').map(|s| s.parse::<u64>().unwrap_or(0));
+            (
+                added.saturating_add(parts.next().unwrap_or(0)),
+                deleted.saturating_add(parts.next().unwrap_or(0)),
+            )
+        })
 }
 
 fn run_git_diff_bounded(dir: &Path, timeout: Duration) -> Option<(u64, u64)> {
@@ -305,17 +265,32 @@ fn run_git_diff_bounded(dir: &Path, timeout: Duration) -> Option<(u64, u64)> {
         "HEAD",
     ]);
     let out = run_command_stdout_bounded(&mut cmd, timeout, 2 * 1024 * 1024).ok()?;
-    if !out.truncated && out.status.is_some_and(|s| s.success()) {
-        Some(parse_numstat(&out.stdout))
-    } else {
-        None
-    }
+    (!out.truncated && out.status.is_some_and(|s| s.success())).then(|| parse_numstat(&out.stdout))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::time::UNIX_EPOCH;
+
+    fn set_mtime(path: &Path, unix_secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(unix_secs))
+            .unwrap();
+    }
+
+    fn setup_git_cache_env() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let gitdir = dir.path().join(".git");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("index"), b"v1").unwrap();
+        (dir, gitdir, cache_dir)
+    }
 
     #[test]
     fn detects_linked_worktree_from_dot_git_file() {
@@ -364,147 +339,79 @@ mod tests {
     fn main_worktree_dot_git_dir_returns_none() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".git")).unwrap();
-
         assert_eq!(resolve_git_repo(dir.path()).and_then(|(_, wt)| wt), None);
     }
 
     #[test]
     fn probe_diff_cached_respects_ttl_and_index_mtime() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, gitdir, cache_dir) = setup_git_cache_env();
         let root = dir.path();
-        let gitdir = root.join(".git");
-        let cache_dir = root.join("cache");
-        fs::create_dir_all(&gitdir).unwrap();
-        fs::write(gitdir.join("index"), b"v1").unwrap();
-
         let calls = Cell::new(0usize);
-        let first = probe_diff_cached(root, &gitdir, &cache_dir, 100, 3, || {
-            calls.set(calls.get() + 1);
-            Some((12, 4))
-        });
-        assert_eq!(first, (12, 4));
-        assert_eq!(calls.get(), 1);
+        let run = |now, out| {
+            probe_diff_cached(root, &gitdir, &cache_dir, now, 3, || {
+                calls.set(calls.get() + 1);
+                out
+            })
+        };
 
+        assert_eq!((run(100, Some((12, 4))), calls.get()), ((12, 4), 1));
         // Cache hit within TTL does not invoke runner.
-        let hit = probe_diff_cached(root, &gitdir, &cache_dir, 102, 3, || {
-            calls.set(calls.get() + 1);
-            Some((99, 99))
-        });
-        assert_eq!(hit, (12, 4));
-        assert_eq!(calls.get(), 1);
-
+        assert_eq!((run(102, Some((99, 99))), calls.get()), ((12, 4), 1));
         // TTL expiry refreshes value.
-        let expired = probe_diff_cached(root, &gitdir, &cache_dir, 103, 3, || {
-            calls.set(calls.get() + 1);
-            Some((20, 5))
-        });
-        assert_eq!(expired, (20, 5));
-        assert_eq!(calls.get(), 2);
-
+        assert_eq!((run(103, Some((20, 5))), calls.get()), ((20, 5), 2));
         // Changing .git/index mtime invalidates cache even within TTL.
-        let idx_file = fs::OpenOptions::new()
-            .write(true)
-            .open(gitdir.join("index"))
-            .unwrap();
-        idx_file
-            .set_modified(UNIX_EPOCH + Duration::from_secs(500))
-            .unwrap();
-        let invalidated = probe_diff_cached(root, &gitdir, &cache_dir, 104, 3, || {
-            calls.set(calls.get() + 1);
-            Some((7, 1))
-        });
-        assert_eq!(invalidated, (7, 1));
-        assert_eq!(calls.get(), 3);
+        set_mtime(&gitdir.join("index"), 500);
+        assert_eq!((run(104, Some((7, 1))), calls.get()), ((7, 1), 3));
     }
 
     #[test]
     fn probe_diff_cached_negative_caches_timeout_within_ttl() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, gitdir, cache_dir) = setup_git_cache_env();
         let root = dir.path();
-        let gitdir = root.join(".git");
-        let cache_dir = root.join("cache");
-        fs::create_dir_all(&gitdir).unwrap();
-        fs::write(gitdir.join("index"), b"v1").unwrap();
-
         let calls = Cell::new(0usize);
-        let timed_out = probe_diff_cached(root, &gitdir, &cache_dir, 200, 3, || {
-            calls.set(calls.get() + 1);
-            None
-        });
-        assert_eq!(timed_out, (0, 0));
-        assert_eq!(calls.get(), 1);
+        let run = |now, out| {
+            probe_diff_cached(root, &gitdir, &cache_dir, now, 3, || {
+                calls.set(calls.get() + 1);
+                out
+            })
+        };
 
+        assert_eq!((run(200, None), calls.get()), ((0, 0), 1));
         // Within TTL, cached failure avoids re-running the probe.
-        let cached_fail = probe_diff_cached(root, &gitdir, &cache_dir, 202, 3, || {
-            calls.set(calls.get() + 1);
-            Some((50, 10))
-        });
-        assert_eq!(cached_fail, (0, 0));
-        assert_eq!(calls.get(), 1);
-
+        assert_eq!((run(202, Some((50, 10))), calls.get()), ((0, 0), 1));
         // After TTL expiry, probe runs again and succeeds.
-        let recovered = probe_diff_cached(root, &gitdir, &cache_dir, 203, 3, || {
-            calls.set(calls.get() + 1);
-            Some((50, 10))
-        });
-        assert_eq!(recovered, (50, 10));
-        assert_eq!(calls.get(), 2);
+        assert_eq!((run(203, Some((50, 10))), calls.get()), ((50, 10), 2));
     }
 
     #[test]
     fn probe_diff_cached_prunes_stale_diff_files_and_preserves_other_cache_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let gitdir = root.join(".git");
-        let cache_dir = root.join("cache");
-        fs::create_dir_all(&gitdir).unwrap();
+        let (dir, gitdir, cache_dir) = setup_git_cache_env();
         fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(gitdir.join("index"), b"v1").unwrap();
 
         let now_unix_secs = 200_000u64;
-        let stale_diff = cache_dir.join("diff_0000000000000001.txt");
-        let fresh_diff = cache_dir.join("diff_0000000000000002.txt");
-        let stale_tmp = cache_dir.join(".tmpOrphanOld");
-        let fresh_tmp = cache_dir.join(".tmpInFlight");
-        let unrelated = cache_dir.join("quota_snapshot.json");
-        fs::write(&stale_diff, b"0 100 1 1\n").unwrap();
-        fs::write(&fresh_diff, b"0 199990 2 2\n").unwrap();
-        fs::write(&stale_tmp, b"partial").unwrap();
-        fs::write(&fresh_tmp, b"active").unwrap();
-        fs::write(&unrelated, b"{}").unwrap();
+        let write_timed = |name: &str, body: &[u8], mtime: u64| {
+            let p = cache_dir.join(name);
+            fs::write(&p, body).unwrap();
+            set_mtime(&p, mtime);
+            p
+        };
+        let stale_diff = write_timed("diff_0000000000000001.txt", b"0 100 1 1\n", 100);
+        let fresh_diff = write_timed(
+            "diff_0000000000000002.txt",
+            b"0 199990 2 2\n",
+            now_unix_secs - 60,
+        );
+        let stale_tmp = write_timed(
+            ".tmpOrphanOld",
+            b"partial",
+            now_unix_secs - SECS_PER_HOUR - 10,
+        );
+        let fresh_tmp = write_timed(".tmpInFlight", b"active", now_unix_secs - 60);
+        let unrelated = write_timed("quota_snapshot.json", b"{}", 100);
 
-        fs::File::options()
-            .write(true)
-            .open(&stale_diff)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(100))
-            .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&fresh_diff)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(now_unix_secs - 60))
-            .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&stale_tmp)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(now_unix_secs - SECS_PER_HOUR - 10))
-            .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&fresh_tmp)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(now_unix_secs - 60))
-            .unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&unrelated)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(100))
-            .unwrap();
-
-        let got = probe_diff_cached(root, &gitdir, &cache_dir, now_unix_secs, 3, || Some((3, 1)));
+        let got = probe_diff_cached(dir.path(), &gitdir, &cache_dir, now_unix_secs, 3, || {
+            Some((3, 1))
+        });
         assert_eq!(got, (3, 1));
         assert!(!stale_diff.exists());
         assert!(fresh_diff.exists());
@@ -516,22 +423,24 @@ mod tests {
     #[test]
     fn oversized_dot_git_and_head_files_degrade_to_none() {
         let dir = tempfile::tempdir().unwrap();
+        let pad = " ".repeat(MAX_GIT_METADATA_FILE_BYTES as usize);
+
         let wt_dir = dir.path().join("oversized_wt");
         fs::create_dir_all(&wt_dir).unwrap();
-        let oversized_dot_git = format!(
-            "gitdir: /repo/.git/worktrees/feat{}\n",
-            " ".repeat(MAX_GIT_METADATA_FILE_BYTES as usize)
-        );
-        fs::write(wt_dir.join(".git"), oversized_dot_git).unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: /repo/.git/worktrees/feat{pad}\n"),
+        )
+        .unwrap();
         assert_eq!(resolve_git_repo(&wt_dir), None);
 
         let repo_git = dir.path().join("repo/.git");
         fs::create_dir_all(&repo_git).unwrap();
-        let oversized_head = format!(
-            "ref: refs/heads/main{}\n",
-            " ".repeat(MAX_GIT_METADATA_FILE_BYTES as usize)
-        );
-        fs::write(repo_git.join("HEAD"), oversized_head).unwrap();
+        fs::write(
+            repo_git.join("HEAD"),
+            format!("ref: refs/heads/main{pad}\n"),
+        )
+        .unwrap();
         assert_eq!(read_head_branch(&repo_git), None);
     }
 
@@ -551,18 +460,21 @@ mod tests {
         let sym_cache = dir.path().join("sym_cache");
         symlink(&real_cache, &sym_cache).unwrap();
 
-        let got = probe_diff_cached(&root, &gitdir, &sym_cache, 100, 3, || Some((4, 2)));
-        assert_eq!(got, (4, 2));
+        assert_eq!(
+            probe_diff_cached(&root, &gitdir, &sym_cache, 100, 3, || Some((4, 2))),
+            (4, 2)
+        );
         assert_eq!(fs::read_dir(&real_cache).unwrap().count(), 0);
 
         let hash = fnv1a_64(root.to_string_lossy().as_bytes());
-        let file_name = format!("diff_{hash:016x}.txt");
         let sentinel = dir.path().join("sentinel.txt");
         fs::write(&sentinel, b"sentinel").unwrap();
-        symlink(&sentinel, real_cache.join(&file_name)).unwrap();
+        symlink(&sentinel, real_cache.join(format!("diff_{hash:016x}.txt"))).unwrap();
 
-        let got2 = probe_diff_cached(&root, &gitdir, &real_cache, 100, 3, || Some((6, 1)));
-        assert_eq!(got2, (6, 1));
+        assert_eq!(
+            probe_diff_cached(&root, &gitdir, &real_cache, 100, 3, || Some((6, 1))),
+            (6, 1)
+        );
         assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
     }
 }

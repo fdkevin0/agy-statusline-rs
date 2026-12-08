@@ -31,43 +31,76 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
 
 fn expand_tilde_os(raw: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
     let raw = raw.filter(|v| !v.is_empty())?;
-    match raw.to_str() {
-        Some(s) => Some(expand_tilde(s, home)),
-        None => Some(PathBuf::from(raw)),
-    }
-}
-
-fn classify_data_dir_source(path: &Path) -> &'static str {
-    match path.file_name().and_then(OsStr::to_str) {
-        Some("antigravity") => "desktop",
-        _ => "cli",
-    }
+    Some(
+        raw.to_str()
+            .map_or_else(|| PathBuf::from(raw), |s| expand_tilde(s, home)),
+    )
 }
 
 fn parse_data_dir_entries(raw: Option<&OsStr>, home: Option<&Path>) -> Vec<PathBuf> {
     let Some(raw) = raw.filter(|v| !v.is_empty()) else {
         return Vec::new();
     };
-    match raw.to_str() {
-        Some(s) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| expand_tilde(entry, home))
-            .collect(),
-        None => vec![PathBuf::from(raw)],
-    }
+    raw.to_str().map_or_else(
+        || vec![PathBuf::from(raw)],
+        |s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(|e| expand_tilde(e, home))
+                .collect()
+        },
+    )
 }
 
-fn push_unique<T>(
-    out: &mut Vec<T>,
-    seen: &mut HashSet<PathBuf>,
-    path: PathBuf,
-    wrap: impl FnOnce(PathBuf) -> T,
-) {
-    if seen.insert(canonical_or_self(&path)) {
-        out.push(wrap(path));
+fn walk_priority_roots(
+    home: Option<&Path>,
+    data_dir: Option<&OsStr>,
+    cli_home: Option<&OsStr>,
+    default_subs: &[(&'static str, &'static str)],
+    skip_default_cli: bool,
+    suffix: Option<&str>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |tag: &'static str, mut path: PathBuf| {
+        if let Some(sub) = suffix {
+            path = path.join(sub);
+        }
+        if seen.insert(canonical_or_self(&path)) {
+            out.push((tag, path));
+        }
+    };
+
+    let explicit_cli = expand_tilde_os(cli_home, home);
+    let has_explicit_cli = explicit_cli.is_some();
+    if let Some(p) = explicit_cli {
+        push("cli", p);
     }
+    for p in parse_data_dir_entries(data_dir, home) {
+        let tag = match p.file_name().and_then(OsStr::to_str) {
+            Some("antigravity") => "desktop",
+            _ => "cli",
+        };
+        push(tag, p);
+    }
+    if let Some(gemini) = home.map(|h| h.join(".gemini")) {
+        for &(tag, sub) in default_subs {
+            if !(skip_default_cli && has_explicit_cli && sub == "antigravity-cli") {
+                push(tag, gemini.join(sub));
+            }
+        }
+    }
+    out
+}
+
+fn with_env_inputs<T>(f: impl FnOnce(Option<&Path>, Option<&OsStr>, Option<&OsStr>) -> T) -> T {
+    let (home, data_dir, cli_home) = (
+        home_dir(),
+        env::var_os("ANTIGRAVITY_DATA_DIR"),
+        env::var_os("ANTIGRAVITY_CLI_HOME"),
+    );
+    f(home.as_deref(), data_dir.as_deref(), cli_home.as_deref())
 }
 
 /// Resolves all official AGY CLI, Desktop, and explicit custom data roots from explicit inputs,
@@ -78,44 +111,20 @@ fn roots_from(
     antigravity_data_dir: Option<&OsStr>,
     antigravity_cli_home: Option<&OsStr>,
 ) -> Vec<(&'static str, PathBuf)> {
-    let mut roots = Vec::new();
-    let mut seen = HashSet::new();
-    let explicit_cli_home = expand_tilde_os(antigravity_cli_home, home);
-    let has_explicit_cli_home = explicit_cli_home.is_some();
-
-    if let Some(path) = explicit_cli_home {
-        push_unique(&mut roots, &mut seen, path, |p| ("cli", p));
-    }
-    for path in parse_data_dir_entries(antigravity_data_dir, home) {
-        let source = classify_data_dir_source(&path);
-        push_unique(&mut roots, &mut seen, path, |p| (source, p));
-    }
-    if let Some(h) = home {
-        let gemini = h.join(".gemini");
-        if !has_explicit_cli_home {
-            push_unique(&mut roots, &mut seen, gemini.join("antigravity-cli"), |p| {
-                ("cli", p)
-            });
-        }
-        push_unique(&mut roots, &mut seen, gemini.join("antigravity"), |p| {
-            ("desktop", p)
-        });
-    }
-
-    roots
+    walk_priority_roots(
+        home,
+        antigravity_data_dir,
+        antigravity_cli_home,
+        &[("cli", "antigravity-cli"), ("desktop", "antigravity")],
+        true,
+        None,
+    )
 }
 
 /// Resolves all AGY data roots from `HOME`/`USERPROFILE`, `ANTIGRAVITY_CLI_HOME`,
 /// and `ANTIGRAVITY_DATA_DIR`.
 pub fn roots() -> Vec<(&'static str, PathBuf)> {
-    let resolved_home = home_dir();
-    let data_dir = env::var_os("ANTIGRAVITY_DATA_DIR");
-    let cli_home = env::var_os("ANTIGRAVITY_CLI_HOME");
-    roots_from(
-        resolved_home.as_deref(),
-        data_dir.as_deref(),
-        cli_home.as_deref(),
-    )
+    with_env_inputs(roots_from)
 }
 
 /// Resolves all candidate AGY `daemon/` directories from explicit environment inputs,
@@ -127,36 +136,27 @@ pub fn daemon_dirs_from(
     antigravity_data_dir: Option<&OsStr>,
     antigravity_cli_home: Option<&OsStr>,
 ) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(cli_dir) = expand_tilde_os(antigravity_cli_home, home) {
-        push_unique(&mut dirs, &mut seen, cli_dir.join("daemon"), |p| p);
-    }
-    for base in parse_data_dir_entries(antigravity_data_dir, home) {
-        push_unique(&mut dirs, &mut seen, base.join("daemon"), |p| p);
-    }
-    if let Some(h) = home {
-        let gemini = h.join(".gemini");
-        for sub in ["antigravity-cli", "antigravity", "antigravity-ide"] {
-            push_unique(&mut dirs, &mut seen, gemini.join(sub).join("daemon"), |p| p);
-        }
-    }
-
-    dirs
+    walk_priority_roots(
+        home,
+        antigravity_data_dir,
+        antigravity_cli_home,
+        &[
+            ("cli", "antigravity-cli"),
+            ("desktop", "antigravity"),
+            ("cli", "antigravity-ide"),
+        ],
+        false,
+        Some("daemon"),
+    )
+    .into_iter()
+    .map(|(_, p)| p)
+    .collect()
 }
 
 /// Resolves all candidate AGY `daemon/` directories from `HOME`/`USERPROFILE`,
 /// `ANTIGRAVITY_CLI_HOME`, and `ANTIGRAVITY_DATA_DIR`.
 pub fn daemon_dirs() -> Vec<PathBuf> {
-    let resolved_home = home_dir();
-    let data_dir = env::var_os("ANTIGRAVITY_DATA_DIR");
-    let cli_home = env::var_os("ANTIGRAVITY_CLI_HOME");
-    daemon_dirs_from(
-        resolved_home.as_deref(),
-        data_dir.as_deref(),
-        cli_home.as_deref(),
-    )
+    with_env_inputs(daemon_dirs_from)
 }
 
 fn cli_dir_from(antigravity_cli_home: Option<&OsStr>, home: Option<PathBuf>) -> Option<PathBuf> {
@@ -164,28 +164,24 @@ fn cli_dir_from(antigravity_cli_home: Option<&OsStr>, home: Option<PathBuf>) -> 
         .or_else(|| home.map(|h| h.join(".gemini").join("antigravity-cli")))
 }
 
-fn settings_path_from(cli_dir: Option<PathBuf>) -> io::Result<PathBuf> {
-    let dir = cli_dir.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "neither ANTIGRAVITY_CLI_HOME, HOME, nor USERPROFILE environment variable is set",
-        )
-    })?;
-    Ok(dir.join("settings.json"))
-}
-
 /// Resolves the AGY CLI data directory (`ANTIGRAVITY_CLI_HOME`
 /// or `<home>/.gemini/antigravity-cli`).
 pub fn cli_dir() -> Option<PathBuf> {
-    let cli_home = env::var_os("ANTIGRAVITY_CLI_HOME");
-    cli_dir_from(cli_home.as_deref(), home_dir())
+    cli_dir_from(env::var_os("ANTIGRAVITY_CLI_HOME").as_deref(), home_dir())
 }
 
 /// Returns the default AGY settings path (`<agy_cli_dir>/settings.json`).
 ///
 /// Honors `ANTIGRAVITY_CLI_HOME` or `<home>/.gemini/antigravity-cli`.
 pub fn settings_path() -> io::Result<PathBuf> {
-    settings_path_from(cli_dir())
+    cli_dir()
+        .map(|dir| dir.join("settings.json"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "neither ANTIGRAVITY_CLI_HOME, HOME, nor USERPROFILE environment variable is set",
+            )
+        })
 }
 
 /// Returns `<home>/.gemini/antigravity-cli/settings.json` for a given home directory.
@@ -201,20 +197,30 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn pb(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    fn mkdir(base: &Path, rel: &str) -> PathBuf {
+        let p = base.join(rel);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
     #[test]
     fn resolves_cli_dir_precedence() {
-        let home = Some(PathBuf::from("/home/alice"));
+        let home = Some(pb("/home/alice"));
         assert_eq!(
             cli_dir_from(Some(OsStr::new("/custom/cli")), home.clone()),
-            Some(PathBuf::from("/custom/cli"))
+            Some(pb("/custom/cli"))
         );
         assert_eq!(
             cli_dir_from(Some(OsStr::new("~/custom-cli")), home.clone()),
-            Some(PathBuf::from("/home/alice/custom-cli"))
+            Some(pb("/home/alice/custom-cli"))
         );
         assert_eq!(
             cli_dir_from(Some(OsStr::new("")), home),
-            Some(PathBuf::from("/home/alice/.gemini/antigravity-cli"))
+            Some(pb("/home/alice/.gemini/antigravity-cli"))
         );
         assert_eq!(cli_dir_from(None, None), None);
     }
@@ -222,22 +228,16 @@ mod tests {
     #[test]
     fn expands_tilde_only_for_exact_or_separator_prefix() {
         let home = Path::new("/home/alice");
-        assert_eq!(expand_tilde("~", Some(home)), PathBuf::from("/home/alice"));
+        assert_eq!(expand_tilde("~", Some(home)), pb("/home/alice"));
         assert_eq!(
             expand_tilde("~/sub/dir", Some(home)),
-            PathBuf::from("/home/alice/sub/dir")
+            pb("/home/alice/sub/dir")
         );
-        assert_eq!(expand_tilde("~/", Some(home)), PathBuf::from("/home/alice"));
-        assert_eq!(
-            expand_tilde("~bob/sub", Some(home)),
-            PathBuf::from("~bob/sub")
-        );
-        assert_eq!(expand_tilde("", Some(home)), PathBuf::from(""));
-        assert_eq!(
-            expand_tilde("/abs/path", Some(home)),
-            PathBuf::from("/abs/path")
-        );
-        assert_eq!(expand_tilde("~/sub/dir", None), PathBuf::from("~/sub/dir"));
+        assert_eq!(expand_tilde("~/", Some(home)), pb("/home/alice"));
+        assert_eq!(expand_tilde("~bob/sub", Some(home)), pb("~bob/sub"));
+        assert_eq!(expand_tilde("", Some(home)), pb(""));
+        assert_eq!(expand_tilde("/abs/path", Some(home)), pb("/abs/path"));
+        assert_eq!(expand_tilde("~/sub/dir", None), pb("~/sub/dir"));
     }
 
     #[test]
@@ -245,38 +245,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
 
-        let data_cli = home.join("extra-data");
-        let data_desk = home.join("extra").join("antigravity");
-        fs::create_dir_all(&data_cli).unwrap();
-        fs::create_dir_all(&data_desk).unwrap();
+        let data_cli = mkdir(home, "extra-data");
+        let data_desk = mkdir(home, "extra/antigravity");
 
         let data_dir_val = OsStr::new(" ~/extra-data , , ~/extra/antigravity , ~/extra-data ");
-        let roots = roots_from(Some(home), Some(data_dir_val), None);
         assert_eq!(
-            roots,
+            roots_from(Some(home), Some(data_dir_val), None),
             vec![
                 ("cli", data_cli),
                 ("desktop", data_desk),
-                ("cli", home.join(".gemini").join("antigravity-cli")),
-                ("desktop", home.join(".gemini").join("antigravity")),
+                ("cli", home.join(".gemini/antigravity-cli")),
+                ("desktop", home.join(".gemini/antigravity")),
             ]
         );
 
         // Explicit ANTIGRAVITY_CLI_HOME replaces the default `.gemini/antigravity-cli`
         // and wins `"cli"` priority over a matching desktop data dir.
-        let shared_ag = home.join("shared").join("antigravity");
-        fs::create_dir_all(&shared_ag).unwrap();
-
-        let explicit_roots = roots_from(
-            Some(home),
-            Some(OsStr::new("~/shared/antigravity")),
-            Some(shared_ag.as_os_str()),
-        );
+        let shared_ag = mkdir(home, "shared/antigravity");
         assert_eq!(
-            explicit_roots,
+            roots_from(
+                Some(home),
+                Some(OsStr::new("~/shared/antigravity")),
+                Some(shared_ag.as_os_str())
+            ),
             vec![
                 ("cli", shared_ag),
-                ("desktop", home.join(".gemini").join("antigravity")),
+                ("desktop", home.join(".gemini/antigravity"))
             ]
         );
     }
@@ -291,13 +285,10 @@ mod tests {
 
         // Symlinked `.gemini/antigravity` pointing to `.gemini/antigravity-cli` deduplicates
         // to the canonical target while preserving `"cli"` source priority.
-        let cli_dir = home.join(".gemini").join("antigravity-cli");
-        let desk_dir = home.join(".gemini").join("antigravity");
-        fs::create_dir_all(&cli_dir).unwrap();
-        symlink(&cli_dir, &desk_dir).unwrap();
+        let cli_dir = mkdir(home, ".gemini/antigravity-cli");
+        symlink(&cli_dir, home.join(".gemini/antigravity")).unwrap();
 
-        let roots = roots_from(Some(home), None, None);
-        assert_eq!(roots, vec![("cli", cli_dir)]);
+        assert_eq!(roots_from(Some(home), None, None), vec![("cli", cli_dir)]);
     }
 
     #[test]
@@ -305,21 +296,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
 
+        let custom_daemon = mkdir(home, "custom-cli/daemon");
+        let extra_daemon = mkdir(home, "extra-data/daemon");
         let custom_cli = home.join("custom-cli");
-        let extra_data = home.join("extra-data");
-        fs::create_dir_all(custom_cli.join("daemon")).unwrap();
-        fs::create_dir_all(extra_data.join("daemon")).unwrap();
 
         let data_val = OsStr::new(" ~/extra-data , , ~/custom-cli ");
-        let dirs = daemon_dirs_from(Some(home), Some(data_val), Some(custom_cli.as_os_str()));
         assert_eq!(
-            dirs,
+            daemon_dirs_from(Some(home), Some(data_val), Some(custom_cli.as_os_str())),
             vec![
-                custom_cli.join("daemon"),
-                extra_data.join("daemon"),
-                home.join(".gemini").join("antigravity-cli").join("daemon"),
-                home.join(".gemini").join("antigravity").join("daemon"),
-                home.join(".gemini").join("antigravity-ide").join("daemon"),
+                custom_daemon,
+                extra_daemon,
+                home.join(".gemini/antigravity-cli/daemon"),
+                home.join(".gemini/antigravity/daemon"),
+                home.join(".gemini/antigravity-ide/daemon"),
             ]
         );
     }

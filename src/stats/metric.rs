@@ -115,24 +115,25 @@ impl StatsMetric {
             (
                 Self::Cost,
                 MetricValue::Usd {
+                    priced_turns: 0, ..
+                },
+            ) => "-".to_string(),
+            (
+                Self::Cost,
+                MetricValue::Usd {
                     usd,
                     priced_turns,
                     unpriced_turns,
                 },
-            ) => {
-                if priced_turns == 0 {
-                    "-".to_string()
-                } else if compact {
-                    let base = format_usd_short(usd);
-                    if unpriced_turns > 0 {
-                        format!("{base}+")
-                    } else {
-                        base
-                    }
-                } else {
-                    format_usd_full(usd, priced_turns, unpriced_turns)
-                }
-            }
+            ) if !compact => format_usd_full(usd, priced_turns, unpriced_turns),
+            (
+                Self::Cost,
+                MetricValue::Usd {
+                    usd,
+                    unpriced_turns,
+                    ..
+                },
+            ) if unpriced_turns > 0 => format!("{}+", format_usd_short(usd)),
             (Self::Turns, MetricValue::Count(n)) => format_grouped_u64(n),
             (_, MetricValue::Count(n)) => fmt_tok(n),
             (_, MetricValue::Usd { usd, .. }) => format_usd_short(usd),
@@ -149,15 +150,10 @@ impl StatsMetric {
             (
                 Self::Cost,
                 MetricValue::Usd {
-                    usd, priced_turns, ..
+                    priced_turns: 0, ..
                 },
-            ) => {
-                if priced_turns == 0 {
-                    "-".to_string()
-                } else {
-                    format_usd_short(usd / denom)
-                }
-            }
+            ) => "-".to_string(),
+            (_, MetricValue::Usd { usd, .. }) => format_usd_short(usd / denom),
             (Self::Turns, MetricValue::Count(n)) => {
                 let avg = (n as f64) / denom;
                 if avg >= 100.0 {
@@ -167,7 +163,6 @@ impl StatsMetric {
                 }
             }
             (_, MetricValue::Count(n)) => fmt_tok(((n as f64) / denom).round() as u64),
-            (_, MetricValue::Usd { usd, .. }) => format_usd_short(usd / denom),
         }
     }
 }
@@ -195,10 +190,7 @@ impl MetricValue {
     }
 
     pub fn is_positive(self) -> bool {
-        match self {
-            Self::Count(n) => n > 0,
-            Self::Usd { .. } => self.magnitude() > 0.0,
-        }
+        self.magnitude() > 0.0
     }
 
     pub fn cmp_desc(self, other: Self) -> Ordering {
@@ -214,15 +206,11 @@ pub(super) fn heatmap_level_f64(value: f64, peak: f64) -> usize {
     if !value.is_finite() || !peak.is_finite() || value <= 0.0 || peak <= 0.0 {
         return 0;
     }
-    let pct = value / peak;
-    if pct <= 0.25 {
-        1
-    } else if pct <= 0.50 {
-        2
-    } else if pct <= 0.75 {
-        3
-    } else {
-        4
+    match value / peak {
+        p if p <= 0.25 => 1,
+        p if p <= 0.50 => 2,
+        p if p <= 0.75 => 3,
+        _ => 4,
     }
 }
 
@@ -265,141 +253,62 @@ pub(super) fn format_grouped_u64(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats::test_util::{csort, tsort};
 
     #[test]
     fn metric_parsing_and_serde_roundtrip() {
-        assert_eq!("total".parse::<StatsMetric>().unwrap(), StatsMetric::Total);
-        assert_eq!("cost".parse::<StatsMetric>().unwrap(), StatsMetric::Cost);
-        assert_eq!("usd".parse::<StatsMetric>().unwrap(), StatsMetric::Cost);
-        assert_eq!(
-            "io".parse::<StatsMetric>().unwrap(),
-            StatsMetric::InputOutput
-        );
-        assert_eq!(
-            "input+output".parse::<StatsMetric>().unwrap(),
-            StatsMetric::InputOutput
-        );
-        assert_eq!("out".parse::<StatsMetric>().unwrap(), StatsMetric::Output);
-        assert_eq!("turns".parse::<StatsMetric>().unwrap(), StatsMetric::Turns);
+        let pm = |s: &str| s.parse::<StatsMetric>();
+        assert_eq!(pm("total").unwrap(), StatsMetric::Total);
+        assert_eq!(pm("cost").unwrap(), StatsMetric::Cost);
+        assert_eq!(pm("usd").unwrap(), StatsMetric::Cost);
+        assert_eq!(pm("io").unwrap(), StatsMetric::InputOutput);
+        assert_eq!(pm("input+output").unwrap(), StatsMetric::InputOutput);
+        assert_eq!(pm("out").unwrap(), StatsMetric::Output);
+        assert_eq!(pm("turns").unwrap(), StatsMetric::Turns);
 
-        let encoded = serde_json::to_string(&StatsMetric::InputOutput).unwrap();
-        assert_eq!(encoded, "\"io\"");
+        let enc = serde_json::to_string(&StatsMetric::InputOutput).unwrap();
+        assert_eq!(enc, "\"io\"");
         assert_eq!(
-            serde_json::from_str::<StatsMetric>(&encoded).unwrap(),
+            serde_json::from_str::<StatsMetric>(&enc).unwrap(),
             StatsMetric::InputOutput
         );
-
-        assert!("".parse::<StatsMetric>().is_err());
-        assert!("bogus".parse::<StatsMetric>().is_err());
-        assert!("input+".parse::<StatsMetric>().is_err());
+        assert!(pm("").is_err() && pm("bogus").is_err() && pm("input+").is_err());
     }
 
     #[test]
     fn sort_types_parse_aliases_default_dirs_and_reject_invalid() {
-        assert_eq!(
-            "turn".parse::<TurnSort>().unwrap(),
-            TurnSort {
-                field: TurnSortField::Turn,
-                dir: SortDir::Asc,
-            }
-        );
-        assert_eq!(
-            "cost".parse::<TurnSort>().unwrap(),
-            TurnSort {
-                field: TurnSortField::Cost,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            "hit:desc".parse::<TurnSort>().unwrap(),
-            TurnSort {
-                field: TurnSortField::CacheHit,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            "tok/s:asc".parse::<TurnSort>().unwrap(),
-            TurnSort {
-                field: TurnSortField::Speed,
-                dir: SortDir::Asc,
-            }
-        );
-        assert!("cost:sideways".parse::<TurnSort>().is_err());
-        assert!("unknown:asc".parse::<TurnSort>().is_err());
+        use ConversationSortField as C;
+        use SortDir::{Asc, Desc};
+        use TurnSortField as T;
+
+        let pt = |s: &str| s.parse::<TurnSort>();
+        assert_eq!(pt("turn").unwrap(), tsort(T::Turn, Asc));
+        assert_eq!(pt("cost").unwrap(), tsort(T::Cost, Desc));
+        assert_eq!(pt("hit:desc").unwrap(), tsort(T::CacheHit, Desc));
+        assert_eq!(pt("tok/s:asc").unwrap(), tsort(T::Speed, Asc));
+        assert!(pt("cost:sideways").is_err() && pt("unknown:asc").is_err());
+
+        let pc = |s: &str| s.parse::<ConversationSort>();
+        assert_eq!(pc("ws").unwrap(), csort(C::Workspace, Asc));
+        assert_eq!(pc("sub").unwrap(), csort(C::Subagents, Desc));
+        assert_eq!(pc("time:asc").unwrap(), csort(C::Modified, Asc));
+        assert_eq!(pc("model").unwrap(), csort(C::Model, Asc));
+        assert_eq!(pc("cost").unwrap(), csort(C::Cost, Desc));
+        assert_eq!(pc("tok:asc").unwrap(), csort(C::Tokens, Asc));
+        assert_eq!(pc("hit").unwrap(), csort(C::CacheHit, Desc));
+        assert_eq!(pc("dur").unwrap(), csort(C::Duration, Desc));
+        assert_eq!(pc("turns").unwrap(), csort(C::Turns, Desc));
+        assert!(pc("steps:up").is_err() && pc("bogus:desc").is_err());
 
         assert_eq!(
-            "ws".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Workspace,
-                dir: SortDir::Asc,
-            }
+            (Asc.apply(Ordering::Less), Desc.apply(Ordering::Less)),
+            (Ordering::Less, Ordering::Greater)
         );
-        assert_eq!(
-            "sub".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Subagents,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            "time:asc".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Modified,
-                dir: SortDir::Asc,
-            }
-        );
-        assert_eq!(
-            "model".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Model,
-                dir: SortDir::Asc,
-            }
-        );
-        assert_eq!(
-            "cost".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Cost,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            "tok:asc".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Tokens,
-                dir: SortDir::Asc,
-            }
-        );
-        assert_eq!(
-            "hit".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::CacheHit,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            "dur".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Duration,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            "turns".parse::<ConversationSort>().unwrap(),
-            ConversationSort {
-                field: ConversationSortField::Turns,
-                dir: SortDir::Desc,
-            }
-        );
-        assert!("steps:up".parse::<ConversationSort>().is_err());
-        assert!("bogus:desc".parse::<ConversationSort>().is_err());
-
-        assert_eq!(SortDir::Asc.apply(Ordering::Less), Ordering::Less);
-        assert_eq!(SortDir::Desc.apply(Ordering::Less), Ordering::Greater);
     }
 
     #[test]
     fn metric_extracts_values_and_computes_cache_hit_pct() {
-        let summary = PeriodSummary {
+        let s = PeriodSummary {
             requests: 12,
             input_tokens: 1_000,
             cache_read_tokens: 9_000,
@@ -411,25 +320,18 @@ mod tests {
             priced_requests: 10,
             unpriced_requests: 2,
         };
-
+        assert_eq!(StatsMetric::Total.extract(&s), MetricValue::Count(10_900));
         assert_eq!(
-            StatsMetric::Total.extract(&summary),
-            MetricValue::Count(10_900)
-        );
-        assert_eq!(
-            StatsMetric::InputOutput.extract(&summary),
+            StatsMetric::InputOutput.extract(&s),
             MetricValue::Count(1_400)
         );
+        assert_eq!(StatsMetric::Output.extract(&s), MetricValue::Count(400));
+        assert_eq!(StatsMetric::Turns.extract(&s), MetricValue::Count(12));
         assert_eq!(
-            StatsMetric::Output.extract(&summary),
-            MetricValue::Count(400)
-        );
-        assert_eq!(StatsMetric::Turns.extract(&summary), MetricValue::Count(12));
-        assert_eq!(
-            StatsMetric::Cost.format_display(StatsMetric::Cost.extract(&summary), false),
+            StatsMetric::Cost.format_display(StatsMetric::Cost.extract(&s), false),
             "~$1.25 (+2)"
         );
-        assert_eq!(format_pct(summary.cache_hit_pct()), "85.7%");
+        assert_eq!(format_pct(s.cache_hit_pct()), "85.7%");
         assert_eq!(format_pct(PeriodSummary::default().cache_hit_pct()), "-");
     }
 }

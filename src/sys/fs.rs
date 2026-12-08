@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 /// Error returned by symlink-safe, size-bounded regular-file inspection and reads.
 #[derive(Debug)]
@@ -25,23 +24,38 @@ pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn check_non_symlink(
+    path: &Path,
+    valid_type: fn(&fs::FileType) -> bool,
+) -> Result<fs::Metadata, BoundedReadError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            BoundedReadError::Missing
+        } else {
+            BoundedReadError::Io(err)
+        }
+    })?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        Err(BoundedReadError::Symlink)
+    } else if !valid_type(&ft) {
+        Err(BoundedReadError::NotAFile)
+    } else {
+        Ok(meta)
+    }
+}
+
 /// Returns `true` when `path` is an existing non-symlink directory.
 pub(crate) fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        let ft = meta.file_type();
-        !ft.is_symlink() && ft.is_dir()
-    })
+    check_non_symlink(path, fs::FileType::is_dir).is_ok()
 }
 
 /// Returns `true` when `path` is absent or an existing non-symlink regular file.
 pub(crate) fn is_absent_or_real_file(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let ft = meta.file_type();
-            !ft.is_symlink() && ft.is_file()
-        }
-        Err(err) => err.kind() == io::ErrorKind::NotFound,
-    }
+    matches!(
+        check_non_symlink(path, fs::FileType::is_file),
+        Ok(_) | Err(BoundedReadError::Missing)
+    )
 }
 
 /// Returns `true` when `path`'s immediate parent (if any) is absent or a non-symlink directory,
@@ -57,56 +71,28 @@ pub(crate) fn is_safe_cache_target(path: &Path) -> bool {
 /// symlinked files, and non-regular files.
 pub(crate) fn safe_regular_metadata(path: &Path) -> Result<fs::Metadata, BoundedReadError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                let ft = meta.file_type();
-                if ft.is_symlink() {
-                    return Err(BoundedReadError::Symlink);
-                }
-                if !ft.is_dir() {
-                    return Err(BoundedReadError::NotAFile);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(BoundedReadError::Missing);
-            }
-            Err(err) => return Err(BoundedReadError::Io(err)),
-        }
+        check_non_symlink(parent, fs::FileType::is_dir)?;
     }
-
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(BoundedReadError::Missing),
-        Err(err) => return Err(BoundedReadError::Io(err)),
-    };
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        return Err(BoundedReadError::Symlink);
-    }
-    if !ft.is_file() {
-        return Err(BoundedReadError::NotAFile);
-    }
-    Ok(meta)
+    check_non_symlink(path, fs::FileType::is_file)
 }
 
 fn read_open_bounded(
     path: &Path,
     meta: &fs::Metadata,
     max_bytes: u64,
-) -> Result<Vec<u8>, BoundedReadError> {
+) -> io::Result<Result<Vec<u8>, u64>> {
     if meta.len() > max_bytes {
-        return Err(BoundedReadError::Oversized(meta.len()));
+        return Ok(Err(meta.len()));
     }
-    let file = fs::File::open(path).map_err(BoundedReadError::Io)?;
+    let file = fs::File::open(path)?;
     let cap = meta.len().min(max_bytes).min(64 * 1024) as usize;
     let mut bytes = Vec::with_capacity(cap);
     file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(BoundedReadError::Io)?;
+        .read_to_end(&mut bytes)?;
     if (bytes.len() as u64) > max_bytes {
-        return Err(BoundedReadError::Oversized(bytes.len() as u64));
+        return Ok(Err(bytes.len() as u64));
     }
-    Ok(bytes)
+    Ok(Ok(bytes))
 }
 
 /// Reads a non-symlink regular file under a non-symlink parent directory up to `max_bytes`,
@@ -116,7 +102,9 @@ pub(crate) fn read_bounded_regular_file(
     max_bytes: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), BoundedReadError> {
     let meta = safe_regular_metadata(path)?;
-    let bytes = read_open_bounded(path, &meta, max_bytes)?;
+    let bytes = read_open_bounded(path, &meta, max_bytes)
+        .map_err(BoundedReadError::Io)?
+        .map_err(BoundedReadError::Oversized)?;
     Ok((bytes, meta))
 }
 
@@ -133,43 +121,33 @@ pub(crate) fn read_bounded_file_to_string(path: &Path, max_bytes: u64) -> io::Re
             format!("{} is not a regular file", path.display()),
         ));
     }
-    let bytes = read_open_bounded(path, &meta, max_bytes).map_err(|err| match err {
-        BoundedReadError::Oversized(size) => io::Error::new(
+    let bytes = read_open_bounded(path, &meta, max_bytes)?.map_err(|size| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "{} exceeds size limit ({size} > {max_bytes} bytes)",
                 path.display(),
             ),
-        ),
-        BoundedReadError::Io(e) => e,
-        BoundedReadError::Missing => io::Error::new(io::ErrorKind::NotFound, "file not found"),
-        BoundedReadError::Symlink | BoundedReadError::NotAFile => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ),
+        )
     })?;
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Extracts a file's modification time as signed Unix `(secs, nanos)`.
 pub(crate) fn modified_timestamp(meta: &fs::Metadata) -> (i64, u32) {
-    match meta.modified() {
-        Ok(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => (
-                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                d.subsec_nanos(),
-            ),
-            Err(e) => {
-                let d = e.duration();
-                let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-                if d.subsec_nanos() == 0 {
-                    (-secs, 0)
-                } else {
-                    (-secs.saturating_add(1), 1_000_000_000 - d.subsec_nanos())
-                }
-            }
-        },
-        Err(_) => (0, 0),
+    let Some(ts) = meta
+        .modified()
+        .ok()
+        .and_then(|t| jiff::Timestamp::try_from(t).ok())
+    else {
+        return (0, 0);
+    };
+    let (secs, nanos) = (ts.as_second(), ts.subsec_nanosecond());
+    // Convert jiff's truncated-toward-zero pre-epoch nanos to floored `(secs, 0..1e9)`.
+    if nanos < 0 {
+        (secs - 1, (1_000_000_000 + nanos) as u32)
+    } else {
+        (secs, nanos as u32)
     }
 }
 
@@ -186,26 +164,17 @@ pub(crate) fn collect_regular_files_with_mtime(
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut matched = Vec::new();
-    for entry in entries.flatten().take(max_scan) {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !predicate(name_str) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() || !ft.is_file() {
-            continue;
-        }
-        matched.push((modified_timestamp(&meta), path));
-    }
-    matched
+    entries
+        .flatten()
+        .take(max_scan)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            predicate(name.to_str()?).then_some(())?;
+            let path = entry.path();
+            let meta = check_non_symlink(&path, fs::FileType::is_file).ok()?;
+            Some((modified_timestamp(&meta), path))
+        })
+        .collect()
 }
 
 /// Removes the oldest files (ascending by mtime key) so at most `max_keep` remain.
@@ -267,23 +236,8 @@ pub(crate) fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> io::Res
 }
 
 /// Atomically writes a regenerable cache file (`NamedTempFile` + `rename`, no `fsync`) to `path`,
-/// rejecting symlinked parent directories, symlinked targets, and non-regular files.
+/// preserving existing regular-file permissions and rejecting symlinked parents/targets or non-files.
 pub(crate) fn atomic_write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if !is_safe_cache_target(path) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to write cache to unsafe target {}",
-                path.display()
-            ),
-        ));
-    }
-    atomic_write_impl(path, bytes, None, false)
-}
-
-/// Atomically writes a regenerable cache file (`NamedTempFile` + `rename`, no `fsync`) while
-/// preserving existing regular-file permissions and rejecting symlinks or non-regular files.
-pub(crate) fn atomic_write_cache_preserving_mode(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let permissions = match safe_regular_metadata(path) {
         Ok(meta) => Some(meta.permissions()),
         Err(BoundedReadError::Missing | BoundedReadError::Oversized(_)) => None,
@@ -305,14 +259,29 @@ pub(crate) fn atomic_write_cache_preserving_mode(path: &Path, bytes: &[u8]) -> i
 mod tests {
     use super::*;
 
+    fn assert_err_kind<T: std::fmt::Debug>(res: io::Result<T>, kind: io::ErrorKind) {
+        assert_eq!(res.unwrap_err().kind(), kind);
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
     fn atomic_write_creates_parents_and_overwrites() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("nested").join("config.json");
+        let target = dir.path().join("nested/config.json");
 
         atomic_write(&target, b"first").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"first");
-
         atomic_write(&target, b"second").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"second");
     }
@@ -324,8 +293,7 @@ mod tests {
         fs::write(&file, b"12345").unwrap();
 
         let (bytes, meta) = read_bounded_regular_file(&file, 5).unwrap();
-        assert_eq!(bytes, b"12345");
-        assert_eq!(meta.len(), 5);
+        assert_eq!((bytes.as_slice(), meta.len()), (&b"12345"[..], 5));
 
         assert!(matches!(
             read_bounded_regular_file(&file, 4),
@@ -383,45 +351,39 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn atomic_write_preserving_mode_keeps_existing_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("settings.json");
         fs::write(&target, b"old").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mode(&target, 0o600);
 
         atomic_write_preserving_mode(&target, b"new").unwrap();
-
         assert_eq!(fs::read(&target).unwrap(), b"new");
-        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(file_mode(&target), 0o600);
     }
 
     #[cfg(unix)]
     #[test]
     fn atomic_write_preserving_mode_replaces_symlink_target() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
         let dotfiles = dir.path().join("dotfiles");
         fs::create_dir_all(&dotfiles).unwrap();
         let real_target = dotfiles.join("settings.json");
         fs::write(&real_target, b"initial").unwrap();
-        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o640)).unwrap();
+        set_mode(&real_target, 0o640);
 
         let link_path = dir.path().join("linked_settings.json");
         symlink(&real_target, &link_path).unwrap();
 
         atomic_write_preserving_mode(&link_path, b"updated").unwrap();
-
         assert!(fs::symlink_metadata(&link_path)
             .unwrap()
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(&real_target).unwrap(), b"updated");
         assert_eq!(fs::read(&link_path).unwrap(), b"updated");
-        let mode = fs::metadata(&real_target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640);
+        assert_eq!(file_mode(&real_target), 0o640);
     }
 
     #[test]
@@ -431,31 +393,27 @@ mod tests {
         fs::write(&file, "hello").unwrap();
 
         assert_eq!(read_bounded_file_to_string(&file, 5).unwrap(), "hello");
-        assert_eq!(
-            read_bounded_file_to_string(&file, 4).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+        assert_err_kind(
+            read_bounded_file_to_string(&file, 4),
+            io::ErrorKind::InvalidData,
         );
-        assert_eq!(
-            read_bounded_file_to_string(&dir.path().join("missing.json"), 64)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
+        assert_err_kind(
+            read_bounded_file_to_string(&dir.path().join("missing.json"), 64),
+            io::ErrorKind::NotFound,
         );
 
         let sub = dir.path().join("subdir");
         fs::create_dir(&sub).unwrap();
-        assert_eq!(
-            read_bounded_file_to_string(&sub, 64).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
+        assert_err_kind(
+            read_bounded_file_to_string(&sub, 64),
+            io::ErrorKind::InvalidInput,
         );
 
         let invalid_utf8 = dir.path().join("bad.bin");
         fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
-        assert_eq!(
-            read_bounded_file_to_string(&invalid_utf8, 64)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
+        assert_err_kind(
+            read_bounded_file_to_string(&invalid_utf8, 64),
+            io::ErrorKind::InvalidData,
         );
     }
 
@@ -474,20 +432,19 @@ mod tests {
             read_bounded_file_to_string(&link, 64).unwrap(),
             "{\"ok\":true}"
         );
-        assert_eq!(
-            read_bounded_file_to_string(&link, 4).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+        assert_err_kind(
+            read_bounded_file_to_string(&link, 4),
+            io::ErrorKind::InvalidData,
         );
     }
 
     #[test]
     fn atomic_write_cache_overwrites_atomically() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("nested").join("cache.json");
+        let target = dir.path().join("nested/cache.json");
 
         atomic_write_cache(&target, b"v1").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"v1");
-
         atomic_write_cache(&target, b"v2").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"v2");
     }
@@ -495,53 +452,34 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn atomic_write_cache_rejects_symlinks_and_preserves_mode_on_regular_file() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
         let real_dir = dir.path().join("real");
         fs::create_dir_all(&real_dir).unwrap();
         let regular = real_dir.join("cache.json");
         fs::write(&regular, b"old").unwrap();
-        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mode(&regular, 0o600);
 
-        atomic_write_cache_preserving_mode(&regular, b"new").unwrap();
+        atomic_write_cache(&regular, b"new").unwrap();
         assert_eq!(fs::read(&regular).unwrap(), b"new");
-        assert_eq!(
-            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(file_mode(&regular), 0o600);
 
         let sentinel = dir.path().join("sentinel.json");
         fs::write(&sentinel, b"keep").unwrap();
         let link_file = real_dir.join("link.json");
         symlink(&sentinel, &link_file).unwrap();
-        assert_eq!(
-            atomic_write_cache(&link_file, b"clobber")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            atomic_write_cache_preserving_mode(&link_file, b"clobber")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
+        assert_err_kind(
+            atomic_write_cache(&link_file, b"clobber"),
+            io::ErrorKind::InvalidInput,
         );
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
 
         let link_dir = dir.path().join("sym_dir");
         symlink(&real_dir, &link_dir).unwrap();
-        assert_eq!(
-            atomic_write_cache(&link_dir.join("new.json"), b"clobber")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            atomic_write_cache_preserving_mode(&link_dir.join("new.json"), b"clobber")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
+        assert_err_kind(
+            atomic_write_cache(&link_dir.join("new.json"), b"clobber"),
+            io::ErrorKind::InvalidInput,
         );
     }
 }

@@ -10,7 +10,9 @@ mod pricing;
 mod query;
 mod render;
 mod scan;
-mod tui;
+#[cfg(test)]
+mod test_util;
+pub(crate) mod tui;
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -80,18 +82,17 @@ impl PeriodSummary {
             None => self.unpriced_requests += 1,
         }
     }
-}
-
-fn accumulate_period(summary: &mut PeriodSummary, ev: &UsageEvent) {
-    summary.record_usage(UsageDelta {
-        input_tokens: ev.input_tokens,
-        cache_read_tokens: ev.cache_read_tokens,
-        cache_write_tokens: ev.cache_write_tokens,
-        output_tokens: ev.output_tokens,
-        thinking_tokens: ev.thinking_tokens,
-        total_tokens: ev.total_tokens,
-        cost_usd: ev.cost_usd,
-    });
+    fn record_event(&mut self, ev: &UsageEvent) {
+        self.record_usage(UsageDelta {
+            input_tokens: ev.input_tokens,
+            cache_read_tokens: ev.cache_read_tokens,
+            cache_write_tokens: ev.cache_write_tokens,
+            output_tokens: ev.output_tokens,
+            thinking_tokens: ev.thinking_tokens,
+            total_tokens: ev.total_tokens,
+            cost_usd: ev.cost_usd,
+        });
+    }
 }
 
 #[derive(Default)]
@@ -100,6 +101,21 @@ struct ModelAccumulator {
     summary: PeriodSummary,
     speeds: Vec<f64>,
     ttfts: Vec<f64>,
+}
+
+impl ModelAccumulator {
+    fn record_samples(&mut self, ev: &UsageEvent) {
+        self.summary.record_event(ev);
+        self.speeds.extend(ev.decode_speed);
+        self.ttfts.extend(ev.ttft_secs);
+    }
+
+    fn record_model_event(&mut self, ev: &UsageEvent) {
+        if self.pricing_key.is_none() {
+            self.pricing_key.clone_from(&ev.pricing_key);
+        }
+        self.record_samples(ev);
+    }
 }
 
 fn finalize_models(
@@ -151,24 +167,44 @@ pub(super) fn activity_week_mondays(today_idx: i64) -> impl Iterator<Item = i64>
 fn build_weekly_usage(today_idx: i64, daily_by_day: &HashMap<i64, u64>) -> Vec<WeeklyUsage> {
     activity_week_mondays(today_idx)
         .map(|week_mon| {
-            let mut daily_tokens = [None; 7];
-            let mut total_tokens = 0u64;
-            for (d, slot) in daily_tokens.iter_mut().enumerate() {
+            let daily_tokens = std::array::from_fn(|d| {
                 let day_idx = week_mon + (d as i64);
-                if day_idx <= today_idx {
-                    let tok = daily_by_day.get(&day_idx).copied().unwrap_or(0);
-                    *slot = Some(tok);
-                    total_tokens = total_tokens.saturating_add(tok);
-                }
-            }
+                (day_idx <= today_idx).then(|| daily_by_day.get(&day_idx).copied().unwrap_or(0))
+            });
             WeeklyUsage {
                 week_start: format_day(week_mon),
                 week_end: format_day(week_mon + DAYS_PER_WEEK - 1),
+                total_tokens: daily_tokens
+                    .into_iter()
+                    .flatten()
+                    .fold(0u64, u64::saturating_add),
                 daily_tokens,
-                total_tokens,
             }
         })
         .collect()
+}
+
+pub(crate) fn load_pricing_blocking(
+    cache_dir: Option<&Path>,
+    now_unix_secs: u64,
+) -> PricingCatalog {
+    PricingCatalog::load_effective_with(
+        cache_dir,
+        SyncMode::BlockingIfStale,
+        now_unix_secs,
+        DEFAULT_PRICING_TTL_SECS,
+        pricing::fetch_models_dev_via_curl,
+    )
+}
+
+fn write_pretty_json<T: serde::Serialize, W: Write>(
+    value: &T,
+    label: &str,
+    out: &mut W,
+) -> io::Result<()> {
+    let formatted = serde_json::to_string_pretty(value)
+        .map_err(|e| io::Error::other(format!("failed to serialize {label} JSON: {e}")))?;
+    writeln!(out, "{formatted}")
 }
 
 #[cfg(test)]
@@ -236,10 +272,7 @@ pub fn run_stats_command<W: Write>(
     );
 
     if json {
-        let formatted = serde_json::to_string_pretty(&report)
-            .map_err(|e| io::Error::other(format!("failed to serialize stats JSON: {e}")))?;
-        writeln!(out, "{formatted}")?;
-        return Ok(());
+        return write_pretty_json(&report, "stats", out);
     }
 
     let metric_heatmap = (opts.metric != StatsMetric::Total).then(|| {
@@ -266,13 +299,7 @@ pub fn run_conversation_stats_command<W: Write>(
     json: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let pricing = PricingCatalog::load_effective_with(
-        opts.cache_dir,
-        SyncMode::BlockingIfStale,
-        opts.now_unix_secs,
-        DEFAULT_PRICING_TTL_SECS,
-        pricing::fetch_models_dev_via_curl,
-    );
+    let pricing = load_pricing_blocking(opts.cache_dir, opts.now_unix_secs);
     let tz = TimeZoneSpec::local();
     let sort_metric = if json {
         StatsMetric::Total
@@ -289,11 +316,7 @@ pub fn run_conversation_stats_command<W: Write>(
     )?;
 
     if json {
-        let formatted = serde_json::to_string_pretty(&report).map_err(|e| {
-            io::Error::other(format!("failed to serialize conversation stats JSON: {e}"))
-        })?;
-        writeln!(out, "{formatted}")?;
-        return Ok(());
+        return write_pretty_json(&report, "conversation stats", out);
     }
 
     render_conversation_stats_report(
@@ -331,13 +354,7 @@ pub fn run_conversations_command<W: Write>(
     json: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let pricing = PricingCatalog::load_effective_with(
-        opts.cache_dir,
-        SyncMode::BlockingIfStale,
-        opts.now_unix_secs,
-        DEFAULT_PRICING_TTL_SECS,
-        pricing::fetch_models_dev_via_curl,
-    );
+    let pricing = load_pricing_blocking(opts.cache_dir, opts.now_unix_secs);
     let tz = TimeZoneSpec::local();
     let timezone = tz.format_offset_at(i64::try_from(opts.now_unix_secs).unwrap_or(i64::MAX));
     let all_items = list_conversations(roots, &tz, opts.cache_dir, &pricing);
@@ -355,94 +372,23 @@ pub fn run_conversations_command<W: Write>(
         if let Some(max_n) = view.limit {
             matched.truncate(max_n);
         }
-        let formatted = serde_json::to_string_pretty(&matched).map_err(|e| {
-            io::Error::other(format!("failed to serialize conversations JSON: {e}"))
-        })?;
-        writeln!(out, "{formatted}")?;
-        return Ok(());
+        return write_pretty_json(&matched, "conversations", out);
     }
 
     render_conversations_list(&matched, &timezone, view, opts, out)
 }
 
 #[cfg(test)]
-pub(super) mod test_helpers {
-    use crate::agy::protobuf::{encode_gen_blob, GenBlobSpec};
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test helper mirrors GenBlobSpec fields"
-    )]
-    pub(super) fn build_gen_blob(
-        step_idx: Option<u64>,
-        model_enum: u64,
-        resp_model: &str,
-        disp_name: &str,
-        input_tok: u64,
-        cache_read_tok: u64,
-        output_tok: u64,
-        thinking_tok: u64,
-        dur_secs: u64,
-        ttft_ms: u64,
-        model_cost: Option<f32>,
-    ) -> Vec<u8> {
-        encode_gen_blob(GenBlobSpec {
-            step_indices: step_idx.into_iter().collect(),
-            model_enum,
-            resp_model: Some(resp_model).filter(|s| !s.is_empty()),
-            disp_name: Some(disp_name).filter(|s| !s.is_empty()),
-            model_cost,
-            input_tok,
-            output_tok,
-            cache_read_tok,
-            thinking_tok,
-            ttft_secs: (ttft_ms / 1_000) as i64,
-            ttft_nanos: ((ttft_ms % 1_000) * 1_000_000) as i64,
-            dur_secs: dur_secs as i64,
-            ..Default::default()
-        })
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
-    use std::fs;
-
     use super::*;
-    use crate::agy::protobuf::{encode_gen_blob, encode_step_meta_blob, GenBlobSpec};
-    use crate::sys::time::parse_rfc3339_unix_secs;
+    use crate::agy::protobuf::GenBlobSpec;
+    use crate::stats::test_util::{gen_spec, rfc3339, seed_pricing_json, ConvDbBuilder};
 
-    fn create_conv_db_tables(db_path: &Path) -> Connection {
-        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        let conn = Connection::open(db_path).unwrap();
-        conn.execute(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
-            [],
-        )
-        .unwrap();
-        conn
-    }
-
-    fn insert_step(conn: &Connection, idx: i64, created_at_secs: i64) {
-        conn.execute(
-            "INSERT INTO steps (idx, metadata) VALUES (?1, ?2)",
-            rusqlite::params![idx, encode_step_meta_blob(created_at_secs)],
-        )
-        .unwrap();
-    }
-
-    fn insert_gen(conn: &Connection, idx: i64, spec: GenBlobSpec<'_>) {
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
-            rusqlite::params![idx, encode_gen_blob(spec)],
-        )
-        .unwrap();
+    fn render_ascii(report: &StatsReport) -> String {
+        let mut out = Vec::new();
+        render_stats_report_with_metric(report, StatsMetric::Total, None, true, true, &mut out)
+            .unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     #[test]
@@ -451,139 +397,122 @@ mod tests {
         let home = dir.path();
         let uuid = "11111111-1111-4111-8111-111111111111";
         let desk_uuid = "22222222-2222-4222-8222-222222222222";
+        let ts_today = rfc3339("2026-11-17T20:00:00Z"); // 2026-11-18T04:00:00+08:00
+        let ts_desk = rfc3339("2026-11-17T21:00:00Z");
+        let ts_old = rfc3339("2026-11-10T10:00:00Z");
 
-        // CLI DB has 2 turns on 2026-11-17T20:00:00Z (= 2026-11-18T04:00:00+08:00)
-        // and 1 turn on 2026-11-10T10:00:00Z (= 2026-11-10T18:00:00+08:00).
-        let ts_today_utc17 = parse_rfc3339_unix_secs("2026-11-17T20:00:00Z").unwrap();
-        let ts_desk_utc17 = parse_rfc3339_unix_secs("2026-11-17T21:00:00Z").unwrap();
-        let ts_old = parse_rfc3339_unix_secs("2026-11-10T10:00:00Z").unwrap();
+        ConvDbBuilder::open_in(&home.join(".gemini/antigravity-cli"), uuid)
+            .step(1, ts_today)
+            .step(2, ts_today)
+            .step(3, ts_old)
+            .gen(
+                1,
+                GenBlobSpec {
+                    thinking_tok: 150,
+                    dur_secs: 2,
+                    ttft_nanos: 400_000_000,
+                    ..gen_spec(
+                        1,
+                        1526,
+                        "model-alpha",
+                        "Model Alpha (Medium)",
+                        (1000, 9000, 200),
+                    )
+                },
+            )
+            .gen(
+                2,
+                GenBlobSpec {
+                    thinking_tok: 300,
+                    dur_secs: 2,
+                    ttft_nanos: 600_000_000,
+                    ..gen_spec(2, 1525, "model-alpha", "Model Alpha (High)", (2000, 0, 400))
+                },
+            )
+            .gen(
+                3,
+                GenBlobSpec {
+                    thinking_tok: 50,
+                    dur_secs: 1,
+                    ttft_nanos: 250_000_000,
+                    ..gen_spec(3, 1322, "worker-tiered", "", (500, 0, 100))
+                },
+            );
 
-        let db_path = home
-            .join(".gemini/antigravity-cli/conversations")
-            .join(format!("{uuid}.db"));
-        let conn = create_conv_db_tables(&db_path);
-        insert_step(&conn, 1, ts_today_utc17);
-        insert_step(&conn, 2, ts_today_utc17);
-        insert_step(&conn, 3, ts_old);
-        insert_gen(
-            &conn,
-            1,
-            GenBlobSpec {
-                step_indices: vec![1],
-                model_enum: 1526,
-                resp_model: Some("model-alpha"),
-                disp_name: Some("Model Alpha (Medium)"),
-                input_tok: 1000,
-                cache_read_tok: 9000,
-                output_tok: 200,
-                thinking_tok: 150,
-                dur_secs: 2,
-                ttft_nanos: 400_000_000,
-                ..Default::default()
-            },
-        );
-        insert_gen(
-            &conn,
-            2,
-            GenBlobSpec {
-                step_indices: vec![2],
-                model_enum: 1525,
-                resp_model: Some("model-alpha"),
-                disp_name: Some("Model Alpha (High)"),
-                input_tok: 2000,
-                output_tok: 400,
-                thinking_tok: 300,
-                dur_secs: 2,
-                ttft_nanos: 600_000_000,
-                ..Default::default()
-            },
-        );
-        insert_gen(
-            &conn,
-            3,
-            GenBlobSpec {
-                step_indices: vec![3],
-                model_enum: 1322,
-                resp_model: Some("worker-tiered"),
-                input_tok: 500,
-                output_tok: 100,
-                thinking_tok: 50,
-                dur_secs: 1,
-                ttft_nanos: 250_000_000,
-                ..Default::default()
-            },
-        );
-        drop(conn);
-
-        // Desktop SQLite session contributes alongside CLI.
-        let desk_db_path = home
-            .join(".gemini/antigravity/conversations")
-            .join(format!("{desk_uuid}.db"));
-        let desk_conn = create_conv_db_tables(&desk_db_path);
-        insert_step(&desk_conn, 1, ts_desk_utc17);
-        insert_gen(
-            &desk_conn,
-            1,
-            GenBlobSpec {
-                step_indices: vec![1],
-                model_enum: 1400,
-                resp_model: Some("desktop-model"),
-                input_tok: 400,
-                cache_read_tok: 600,
-                output_tok: 100,
-                dur_secs: 1,
-                ttft_nanos: 300_000_000,
-                ..Default::default()
-            },
-        );
-        drop(desk_conn);
+        ConvDbBuilder::open_in(&home.join(".gemini/antigravity"), desk_uuid)
+            .step(1, ts_desk)
+            .gen(
+                1,
+                GenBlobSpec {
+                    dur_secs: 1,
+                    ttft_nanos: 300_000_000,
+                    ..gen_spec(1, 1400, "desktop-model", "", (400, 600, 100))
+                },
+            );
 
         let tz_plus8 = TimeZoneSpec::fixed_offset(8 * 3_600);
-        let now_secs = parse_rfc3339_unix_secs("2026-11-17T22:00:00Z").unwrap() as u64;
-        let report = collect_stats_with_tz(home, None, now_secs, &tz_plus8);
+        let report = collect_stats_with_tz(
+            home,
+            None,
+            rfc3339("2026-11-17T22:00:00Z") as u64,
+            &tz_plus8,
+        );
 
-        assert_eq!(report.today_local, "2026-11-18");
-        assert_eq!(report.timezone, "UTC+08:00");
-        assert_eq!(report.today_utc, "2026-11-17");
-        assert_eq!(report.first_active_date.as_deref(), Some("2026-11-10"));
-        assert_eq!(report.sqlite.db_files, 2);
+        assert_eq!(
+            (
+                report.today_local.as_str(),
+                report.timezone.as_str(),
+                report.today_utc.as_str()
+            ),
+            ("2026-11-18", "UTC+08:00", "2026-11-17")
+        );
+        assert_eq!(
+            (report.first_active_date.as_deref(), report.sqlite.db_files),
+            (Some("2026-11-10"), 2)
+        );
 
-        // Today in UTC+08:00 has 2 CLI SQLite turns + 1 desktop SQLite turn = 3 turns.
-        assert_eq!(report.windows.today.requests, 3);
-        assert_eq!(report.windows.today.input_tokens, 3400);
-        assert_eq!(report.windows.today.cache_read_tokens, 9600);
-        assert_eq!(report.windows.today.output_tokens, 700);
-        assert_eq!(report.windows.today.thinking_tokens, 450);
-        assert_eq!(report.windows.all_time.requests, 4);
-        assert_eq!(report.windows.all_time.priced_requests, 0);
+        let td = &report.windows.today;
+        assert_eq!(
+            (
+                td.requests,
+                td.input_tokens,
+                td.cache_read_tokens,
+                td.output_tokens,
+                td.thinking_tokens
+            ),
+            (3, 3400, 9600, 700, 450)
+        );
+        assert_eq!(
+            (
+                report.windows.all_time.requests,
+                report.windows.all_time.priced_requests
+            ),
+            (4, 0)
+        );
 
-        // Models: Model Alpha collapsed Medium+High -> 2 turns, speeds [100, 200] -> 150.0, ttfts [0.4, 0.6] -> 0.5
         assert_eq!(report.models.len(), 3);
-        assert_eq!(report.models[0].model, "Model Alpha");
-        assert_eq!(report.models[0].requests, 2);
-        assert_eq!(report.models[0].thinking_tokens, 450);
+        assert_eq!(
+            (
+                report.models[0].model.as_str(),
+                report.models[0].requests,
+                report.models[0].thinking_tokens
+            ),
+            ("Model Alpha", 2, 450)
+        );
         assert!((report.models[0].median_tok_per_sec.unwrap() - 150.0).abs() < 1e-6);
         assert!((report.models[0].median_ttft_secs.unwrap() - 0.5).abs() < 1e-6);
-        assert_eq!(report.models[1].model, "desktop-model");
-        assert_eq!(report.models[2].model, "worker-tiered");
+        assert_eq!(
+            (
+                report.models[1].model.as_str(),
+                report.models[2].model.as_str()
+            ),
+            ("desktop-model", "worker-tiered")
+        );
 
-        // No cost column when no turns are priced
-        let mut rendered = Vec::new();
-        render_stats_report_with_metric(
-            &report,
-            StatsMetric::Total,
-            None,
-            true,
-            true,
-            &mut rendered,
-        )
-        .unwrap();
-        let text = String::from_utf8(rendered).unwrap();
+        let text = render_ascii(&report);
         assert!(text.contains("Local 2026-11-18 (UTC+08:00)"));
-        assert!(!text.contains("Est. Cost"));
-        assert!(!text.contains("unpriced"));
-        assert!(text.contains("Thinking"));
-        assert!(text.contains("Cache Hit"));
+        assert!(!text.contains("Est. Cost") && !text.contains("unpriced"));
+        assert!(text.contains("Thinking") && text.contains("Cache Hit"));
     }
 
     #[test]
@@ -591,72 +520,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let uuid = "33333333-3333-4333-8333-333333333333";
-        let ts = parse_rfc3339_unix_secs("2026-11-18T10:00:00Z").unwrap();
+        let ts = rfc3339("2026-11-18T10:00:00Z");
 
-        let db_path = home
-            .join(".gemini/antigravity-cli/conversations")
-            .join(format!("{uuid}.db"));
-        let conn = create_conv_db_tables(&db_path);
-        insert_step(&conn, 1, ts);
-        insert_step(&conn, 2, ts);
-        insert_gen(
-            &conn,
-            1,
-            GenBlobSpec {
-                step_indices: vec![1],
-                model_enum: 100,
-                resp_model: Some("custom-pro"),
-                disp_name: Some("Custom Pro (High)"),
-                input_tok: 1_000_000,
-                output_tok: 1_000_000,
-                dur_secs: 10,
-                ttft_nanos: 500_000_000,
-                ..Default::default()
-            },
-        );
-        insert_gen(
-            &conn,
-            2,
-            GenBlobSpec {
-                step_indices: vec![2],
-                model_enum: 101,
-                resp_model: Some("native-billed"),
-                disp_name: Some("Native Billed"),
-                model_cost: Some(0.25),
-                input_tok: 1_000,
-                output_tok: 100,
-                dur_secs: 1,
-                ttft_nanos: 200_000_000,
-                ..Default::default()
-            },
-        );
-        drop(conn);
+        ConvDbBuilder::open_in(&home.join(".gemini/antigravity-cli"), uuid)
+            .step(1, ts)
+            .step(2, ts)
+            .gen(
+                1,
+                GenBlobSpec {
+                    dur_secs: 10,
+                    ttft_nanos: 500_000_000,
+                    ..gen_spec(
+                        1,
+                        100,
+                        "custom-pro",
+                        "Custom Pro (High)",
+                        (1_000_000, 0, 1_000_000),
+                    )
+                },
+            )
+            .gen(
+                2,
+                GenBlobSpec {
+                    model_cost: Some(0.25),
+                    dur_secs: 1,
+                    ttft_nanos: 200_000_000,
+                    ..gen_spec(2, 101, "native-billed", "Native Billed", (1_000, 0, 100))
+                },
+            );
 
-        let pricing_path = home.join(".cache/agy-statusline/models_dev_pricing.json");
-        fs::create_dir_all(pricing_path.parent().unwrap()).unwrap();
-        fs::write(
-            &pricing_path,
+        seed_pricing_json(
+            &home.join(".cache/agy-statusline"),
             r#"{"fetched_at":0,"models":{"custom-pro":{"input_per_mtok":2.0,"cache_read_per_mtok":0.2,"output_per_mtok":8.0}}}"#,
-        )
-        .unwrap();
+        );
 
         let report = collect_stats_with_tz(home, None, ts as u64, &TimeZoneSpec::utc());
         assert_eq!(report.windows.all_time.priced_requests, 2);
         assert!((report.windows.all_time.priced_usd - 10.25).abs() < 1e-6);
 
-        let mut rendered = Vec::new();
-        render_stats_report_with_metric(
-            &report,
-            StatsMetric::Total,
-            None,
-            true,
-            true,
-            &mut rendered,
-        )
-        .unwrap();
-        let text = String::from_utf8(rendered).unwrap();
-        assert!(text.contains("Est. Cost"));
-        assert!(text.contains("~$10.25"));
+        let text = render_ascii(&report);
+        assert!(text.contains("Est. Cost") && text.contains("~$10.25"));
     }
 
     #[test]
@@ -664,53 +567,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let uuid = "44444444-4444-4444-8444-444444444444";
-        let now_secs = parse_rfc3339_unix_secs("2026-11-18T12:00:00Z").unwrap() as u64;
-        let old_secs = parse_rfc3339_unix_secs("2026-11-03T12:00:00Z").unwrap();
+        let now_secs = rfc3339("2026-11-18T12:00:00Z") as u64;
+        let old_secs = rfc3339("2026-11-03T12:00:00Z");
 
-        let db_path = home
-            .join(".gemini/antigravity-cli/conversations")
-            .join(format!("{uuid}.db"));
-        let conn = create_conv_db_tables(&db_path);
-        insert_step(&conn, 1, old_secs);
-        insert_gen(
-            &conn,
-            1,
-            GenBlobSpec {
-                step_indices: vec![1],
-                model_enum: 1526,
-                resp_model: Some("model-alpha"),
-                disp_name: Some("Model Alpha"),
-                input_tok: 2_500,
-                output_tok: 500,
-                dur_secs: 2,
-                ttft_nanos: 300_000_000,
-                ..Default::default()
-            },
-        );
-        drop(conn);
+        ConvDbBuilder::open_in(&home.join(".gemini/antigravity-cli"), uuid)
+            .step(1, old_secs)
+            .gen(
+                1,
+                GenBlobSpec {
+                    dur_secs: 2,
+                    ttft_nanos: 300_000_000,
+                    ..gen_spec(1, 1526, "model-alpha", "Model Alpha", (2_500, 0, 500))
+                },
+            );
 
         let report = collect_stats_with_tz(home, Some(7), now_secs, &TimeZoneSpec::utc());
-        assert_eq!(report.filter_days, Some(7));
-        assert_eq!(report.daily, []);
-        assert_eq!(report.models, []);
+        assert_eq!(
+            (
+                report.filter_days,
+                report.daily.as_slice(),
+                report.models.as_slice()
+            ),
+            (Some(7), &[][..], &[][..])
+        );
         assert_eq!(report.weekly.len(), 20);
-        assert_eq!(report.weekly[17].week_start, "2026-11-02");
-        assert_eq!(report.weekly[17].week_end, "2026-11-08");
-        assert_eq!(report.weekly[17].daily_tokens[1], Some(3_000));
-        assert_eq!(report.weekly[17].total_tokens, 3_000);
+        let w = &report.weekly[17];
+        assert_eq!(
+            (
+                w.week_start.as_str(),
+                w.week_end.as_str(),
+                w.daily_tokens[1],
+                w.total_tokens
+            ),
+            ("2026-11-02", "2026-11-08", Some(3_000), 3_000)
+        );
 
-        let mut out = Vec::new();
-        render_stats_report_with_metric(&report, StatsMetric::Total, None, true, true, &mut out)
-            .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(!text.contains("no activity"), "unexpected text:\n{text}");
+        let text = render_ascii(&report);
+        assert!(!text.contains("no activity"), "{text}");
         assert!(
             text.contains("Activity (20w): peak 3K on 2026-11-03 (Tue) | Less .. == -- ## ** More"),
-            "missing 15d-old activity peak in:\n{text}"
+            "{text}"
         );
         assert!(
             text.contains("  Tue  .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. ** .. .."),
-            "missing Tue tile row in:\n{text}"
+            "{text}"
         );
     }
 }

@@ -2,10 +2,9 @@
 //! hot-path [`ScanBudget`] executor.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::hash::{BuildHasherDefault, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use prost::Message as _;
@@ -13,18 +12,15 @@ use prost::Message as _;
 use super::summaries::resolve_descendant_conversation_ids;
 use super::{
     db_file_fingerprint, deduplicate_parent_priority_turns, extract_sqlite_db_turns,
-    has_billable_tokens, merge_turn_core, valid_native_cost, DbFileFingerprint, PbDbFingerprint,
-    RawTurn, StringInterner, TurnIdentities, TurnMergeSource, TurnMergeTarget, TurnPricer,
-    TurnPricingView,
+    merge_raw_turn, DbFileFingerprint, PbDbFingerprint, PbRawTurn, RawTurn, StringInterner,
+    TurnPricer,
 };
 use crate::agy::db::{
     is_valid_uuid, query_conversation_snapshot_for_id, read_db_with_seqlock,
     resolve_conversation_db_path, resolve_conversation_db_status, ActiveOrchestratorTurn,
     ConversationDbResolution, ConversationMetrics,
 };
-use crate::stats::pricing::{
-    round_usd_6, ModelPricingRate, PricingCatalog, PricingFileFingerprint,
-};
+use crate::stats::pricing::{round_usd_6, PricingCatalog, PricingFileFingerprint};
 use crate::sys::fs::{
     atomic_write_cache, collect_regular_files_with_mtime, evict_oldest_files, is_safe_cache_target,
     modified_timestamp, read_bounded_regular_file,
@@ -101,166 +97,37 @@ pub(crate) fn read_parent_conversation_snapshot_and_turns(
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq, prost::Message)]
 pub(crate) struct ConversationCost {
+    #[prost(double, optional, tag = "1")]
     pub(crate) total_usd: Option<f64>,
+    #[prost(double, optional, tag = "2")]
     pub(crate) subagent_usd: Option<f64>,
+    #[prost(uint64, tag = "3")]
     pub(crate) unpriced_turns: u64,
 }
 
-const CONV_COST_SHARD_SCHEMA_VERSION: u32 = 5;
+const CONV_COST_SHARD_SCHEMA_VERSION: u32 = 6;
 const CONV_COST_MAX_SHARDS: usize = 32;
 const MAX_CONV_COST_SHARD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_COST_PRUNE_SCAN: usize = 128;
 const TOPOLOGY_RECHECK_INTERVAL_SECS: u64 = 5;
-const MAX_UNCOMPACTED_STRINGS: usize = 64;
-
-fn fnv1a_64_nonzero(s: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash.max(1)
-}
-
-#[derive(Default)]
-struct PreHashedIdHasher(u64);
-
-impl Hasher for PreHashedIdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    fn write_u64(&mut self, i: u64) {
-        self.0 = self.0.rotate_left(7) ^ i;
-    }
-}
-
-fn hash_opt_id(id: Option<&str>) -> u64 {
-    id.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or(0, fnv1a_64_nonzero)
-}
-
-type ModelTuple = (Option<u32>, Option<u32>, u64);
-
-/// Compact `prost::Message` of cost-relevant turn fields (zero per-turn heap allocations).
-/// Model strings are interned in [`ConvCostShard::strings`]; per-turn UUID identities are hashed
-/// to non-zero 64-bit FNV-1a tags (`0` = absent).
-#[derive(Clone, Copy, PartialEq, prost::Message)]
-struct CostTurn {
-    #[prost(uint64, tag = "1")]
-    model_enum: u64,
-    #[prost(uint32, optional, tag = "2")]
-    resp_idx: Option<u32>,
-    #[prost(uint32, optional, tag = "3")]
-    disp_idx: Option<u32>,
-    #[prost(uint64, tag = "4")]
-    input_tokens: u64,
-    #[prost(uint64, tag = "5")]
-    cache_read_tokens: u64,
-    #[prost(uint64, tag = "6")]
-    cache_write_tokens: u64,
-    #[prost(uint64, tag = "7")]
-    output_tokens: u64,
-    #[prost(double, optional, tag = "8")]
-    native_cost_usd: Option<f64>,
-    #[prost(fixed64, tag = "9")]
-    response_id: u64,
-    #[prost(fixed64, tag = "10")]
-    message_id: u64,
-    #[prost(fixed64, tag = "11")]
-    request_id: u64,
-}
-
-#[derive(prost::Message)]
-struct PbDbTurns {
-    #[prost(message, repeated, tag = "1")]
-    turns: Vec<CostTurn>,
-}
-
-#[derive(Clone, Copy, prost::Message)]
-struct PbPricingFingerprint {
-    #[prost(bool, tag = "1")]
-    exists: bool,
-    #[prost(int64, tag = "2")]
-    mtime_secs: i64,
-    #[prost(uint32, tag = "3")]
-    mtime_nanos: u32,
-    #[prost(uint64, tag = "4")]
-    size_bytes: u64,
-}
-
-impl From<PricingFileFingerprint> for PbPricingFingerprint {
-    fn from(fp: PricingFileFingerprint) -> Self {
-        Self {
-            exists: fp.exists,
-            mtime_secs: fp.mtime_secs,
-            mtime_nanos: fp.mtime_nanos,
-            size_bytes: fp.size_bytes,
-        }
-    }
-}
-
-impl From<PbPricingFingerprint> for PricingFileFingerprint {
-    fn from(pb: PbPricingFingerprint) -> Self {
-        Self {
-            exists: pb.exists,
-            mtime_secs: pb.mtime_secs,
-            mtime_nanos: pb.mtime_nanos,
-            size_bytes: pb.size_bytes,
-        }
-    }
-}
-
-#[derive(Clone, Copy, prost::Message)]
-struct PbConversationCost {
-    #[prost(double, optional, tag = "1")]
-    total_usd: Option<f64>,
-    #[prost(double, optional, tag = "2")]
-    subagent_usd: Option<f64>,
-    #[prost(uint64, tag = "3")]
-    unpriced_turns: u64,
-}
-
-impl From<ConversationCost> for PbConversationCost {
-    fn from(c: ConversationCost) -> Self {
-        Self {
-            total_usd: c.total_usd,
-            subagent_usd: c.subagent_usd,
-            unpriced_turns: c.unpriced_turns,
-        }
-    }
-}
-
-impl From<PbConversationCost> for ConversationCost {
-    fn from(c: PbConversationCost) -> Self {
-        Self {
-            total_usd: c.total_usd,
-            subagent_usd: c.subagent_usd,
-            unpriced_turns: c.unpriced_turns,
-        }
-    }
-}
-
-#[derive(Clone, Copy, prost::Message)]
-struct PbTimestamp {
-    #[prost(int64, tag = "1")]
-    secs: i64,
-    #[prost(uint32, tag = "2")]
-    nanos: u32,
-}
 
 const PB_DB_STATE_PENDING: u32 = 0;
 const PB_DB_STATE_ABSENT: u32 = 1;
 const PB_DB_STATE_VERIFIED: u32 = 2;
 
+/// Self-contained per-DB turn payload with local string table so unchanged DB slots can be
+/// carried verbatim across incremental shard updates without re-interning or compaction.
 #[derive(prost::Message)]
+struct PbDbTurns {
+    #[prost(string, repeated, tag = "1")]
+    strings: Vec<String>,
+    #[prost(message, repeated, tag = "2")]
+    turns: Vec<PbRawTurn>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 struct PbDbEntry {
     #[prost(string, tag = "1")]
     id: String,
@@ -271,6 +138,22 @@ struct PbDbEntry {
     /// Pre-encoded [`PbDbTurns`] bytes; carried verbatim across incremental shard updates.
     #[prost(bytes = "vec", tag = "4")]
     turns_pb: Vec<u8>,
+}
+
+impl PbDbEntry {
+    fn has_valid_turns_pb(&self) -> bool {
+        if self.state != PB_DB_STATE_VERIFIED || self.turns_pb.is_empty() {
+            return true;
+        }
+        PbDbTurns::decode(self.turns_pb.as_slice()).is_ok_and(|pb| {
+            let len = pb.strings.len();
+            pb.turns.iter().all(|t| {
+                u8::try_from(t.ts_quality).is_ok()
+                    && t.resp_idx.is_none_or(|i| (i as usize) < len)
+                    && t.disp_idx.is_none_or(|i| (i as usize) < len)
+            })
+        })
+    }
 }
 
 /// Header-only projection of [`PbDbEntry`] omitting tag `4` (`turns_pb`) so warm cache hits
@@ -285,42 +168,21 @@ struct PbDbEntryHeader {
     fp: Option<PbDbFingerprint>,
 }
 
-/// Shared `lstat` fingerprint summary for both [`PbDbEntryHeader`] and [`DbSlotState`].
-#[derive(Clone, Copy)]
-enum DbStatSummary {
-    Pending,
-    Absent,
-    Verified(DbFileFingerprint),
-}
-
-impl DbStatSummary {
-    fn matches_stat(self, current: Option<DbFileFingerprint>) -> bool {
-        match (self, current) {
-            (Self::Absent, None) => true,
-            (Self::Verified(fp), Some(cur)) => fp.matches_stat(&cur),
+impl PbDbEntryHeader {
+    fn matches_stat(&self, current: Option<DbFileFingerprint>) -> bool {
+        match (self.state, self.fp, current) {
+            (PB_DB_STATE_ABSENT, _, None) => true,
+            (PB_DB_STATE_VERIFIED, Some(fp), Some(cur)) => {
+                DbFileFingerprint::from(fp).matches_stat(&cur)
+            }
             _ => false,
         }
     }
 }
 
-impl PbDbEntryHeader {
-    fn stat_summary(&self) -> DbStatSummary {
-        match self.state {
-            PB_DB_STATE_ABSENT => DbStatSummary::Absent,
-            PB_DB_STATE_VERIFIED => self.fp.map_or(DbStatSummary::Pending, |fp| {
-                DbStatSummary::Verified(fp.into())
-            }),
-            _ => DbStatSummary::Pending,
-        }
-    }
-
-    fn matches_stat(&self, current: Option<DbFileFingerprint>) -> bool {
-        self.stat_summary().matches_stat(current)
-    }
-}
-
-#[derive(prost::Message)]
-struct PbConvCostShard {
+/// Shared metadata header embedded identically in [`ConvCostShard`] and [`PbConvCostShardHeader`].
+#[derive(Clone, PartialEq, prost::Message)]
+struct ShardHeader {
     #[prost(uint32, tag = "1")]
     schema_version: u32,
     #[prost(string, tag = "2")]
@@ -329,178 +191,111 @@ struct PbConvCostShard {
     conversation_id: String,
     #[prost(bool, tag = "4")]
     complete: bool,
-    #[prost(message, optional, tag = "5")]
-    conv_dir_mtime: Option<PbTimestamp>,
-    #[prost(message, optional, tag = "6")]
+    #[prost(int64, optional, tag = "5")]
+    conv_dir_mtime_secs: Option<i64>,
+    #[prost(uint32, tag = "6")]
+    conv_dir_mtime_nanos: u32,
+    #[prost(message, optional, tag = "7")]
     summaries_fp: Option<PbDbFingerprint>,
-    #[prost(uint64, tag = "7")]
+    #[prost(uint64, tag = "8")]
     topology_checked_at: u64,
-    #[prost(message, optional, tag = "8")]
-    pricing_fp: Option<PbPricingFingerprint>,
     #[prost(message, optional, tag = "9")]
-    cost: Option<PbConversationCost>,
-    #[prost(string, repeated, tag = "10")]
-    strings: Vec<String>,
-    /// Compact JSON of the ~2-5 resolved `(ModelTuple, Option<ModelPricingRate>)` entries.
-    #[prost(bytes = "vec", tag = "11")]
-    tuple_rates_json: Vec<u8>,
-    #[prost(message, optional, tag = "12")]
+    pricing_fp: Option<PricingFileFingerprint>,
+    #[prost(message, optional, tag = "10")]
+    cost: Option<ConversationCost>,
+}
+
+impl ShardHeader {
+    fn conv_dir_mtime(&self) -> Option<(i64, u32)> {
+        self.conv_dir_mtime_secs
+            .map(|secs| (secs, self.conv_dir_mtime_nanos))
+    }
+
+    fn is_valid_identity<'a>(
+        &self,
+        cli_dir: &Path,
+        conv_id_lower: &str,
+        mut descendant_ids: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        self.schema_version == CONV_COST_SHARD_SCHEMA_VERSION
+            && self.cli_dir == cli_dir.to_string_lossy()
+            && self.conversation_id == conv_id_lower
+            && descendant_ids.all(|id| {
+                is_valid_uuid(id)
+                    && !id.bytes().any(|b| b.is_ascii_uppercase())
+                    && id != conv_id_lower
+            })
+    }
+
+    /// Returns `true` when cached descendant topology can be reused without opening
+    /// `conversation_summaries.db`.
+    ///
+    /// Only short-circuits on `descendant_count >= payload_total_subagents` when
+    /// `payload_total_subagents > 0`, so `/swarm` and `run_workflow` sessions (where stdin
+    /// `payload.subagents` is empty) still re-probe `conversation_summaries.db` once the
+    /// throttle interval elapses after a summaries mutation.
+    fn should_skip_topology_recheck(
+        &self,
+        conv_dir_mtime: Option<(i64, u32)>,
+        summaries_fp: Option<DbFileFingerprint>,
+        now_unix_secs: u64,
+        payload_total_subagents: usize,
+        descendant_count: usize,
+    ) -> bool {
+        let cached_sum = self.summaries_fp.map(DbFileFingerprint::from);
+        if cached_sum.is_some() != summaries_fp.is_some() || conv_dir_mtime != self.conv_dir_mtime()
+        {
+            return false;
+        }
+        let summaries_match = match (cached_sum, summaries_fp) {
+            (None, None) => true,
+            (Some(c), Some(cur)) => c.matches_stat(&cur),
+            _ => false,
+        };
+        summaries_match
+            || now_unix_secs.saturating_sub(self.topology_checked_at)
+                < TOPOLOGY_RECHECK_INTERVAL_SECS
+            || (payload_total_subagents > 0 && descendant_count >= payload_total_subagents)
+    }
+}
+
+/// Sharded per-conversation incremental cost cache persisted in `cost_<uuid>.pb`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ConvCostShard {
+    #[prost(message, optional, tag = "1")]
+    header: Option<ShardHeader>,
+    #[prost(message, optional, tag = "2")]
     parent: Option<PbDbEntry>,
-    #[prost(message, repeated, tag = "13")]
+    #[prost(message, repeated, tag = "3")]
     descendants: Vec<PbDbEntry>,
 }
 
-/// Lightweight header projection of [`PbConvCostShard`] for warm `lstat`-only cache hits,
-/// skipping `strings`, `tuple_rates_json`, and all `turns_pb` turn payloads.
+/// Lightweight header projection of [`ConvCostShard`] for warm `lstat`-only cache hits,
+/// skipping all `turns_pb` turn payloads.
 #[derive(prost::Message)]
 struct PbConvCostShardHeader {
-    #[prost(uint32, tag = "1")]
-    schema_version: u32,
-    #[prost(string, tag = "2")]
-    cli_dir: String,
-    #[prost(string, tag = "3")]
-    conversation_id: String,
-    #[prost(bool, tag = "4")]
-    complete: bool,
-    #[prost(message, optional, tag = "5")]
-    conv_dir_mtime: Option<PbTimestamp>,
-    #[prost(message, optional, tag = "6")]
-    summaries_fp: Option<PbDbFingerprint>,
-    #[prost(uint64, tag = "7")]
-    topology_checked_at: u64,
-    #[prost(message, optional, tag = "8")]
-    pricing_fp: Option<PbPricingFingerprint>,
-    #[prost(message, optional, tag = "9")]
-    cost: Option<PbConversationCost>,
-    #[prost(message, optional, tag = "12")]
+    #[prost(message, optional, tag = "1")]
+    header: Option<ShardHeader>,
+    #[prost(message, optional, tag = "2")]
     parent: Option<PbDbEntryHeader>,
-    #[prost(message, repeated, tag = "13")]
+    #[prost(message, repeated, tag = "3")]
     descendants: Vec<PbDbEntryHeader>,
 }
 
-impl PbConvCostShardHeader {
-    fn topology_snapshot(&self) -> TopologySnapshot {
-        TopologySnapshot {
-            conv_dir_mtime: self.conv_dir_mtime.map(|t| (t.secs, t.nanos)),
-            summaries_fp: self.summaries_fp.map(DbFileFingerprint::from),
-            topology_checked_at: self.topology_checked_at,
-            descendant_count: self.descendants.len(),
-        }
-    }
-}
-
-impl TurnIdentities for CostTurn {
-    type Key<'a> = u64;
-    type Hasher = BuildHasherDefault<PreHashedIdHasher>;
-
-    fn identity_keys(&self) -> [Option<u64>; 3] {
-        let tag_key = |tag: u64, hash: u64| {
-            (hash != 0).then(|| hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tag)
-        };
-        [
-            tag_key(11, self.response_id),
-            tag_key(12, self.message_id),
-            tag_key(7, self.request_id),
-        ]
-    }
-}
-
-impl CostTurn {
-    fn from_raw(turn: &RawTurn, interner: &mut StringInterner) -> Self {
-        Self {
-            model_enum: turn.model_enum,
-            resp_idx: interner.intern_opt(turn.response_model.as_deref()),
-            disp_idx: interner.intern_opt(turn.model_display_name.as_deref()),
-            input_tokens: turn.input_tokens,
-            cache_read_tokens: turn.cache_read_tokens,
-            cache_write_tokens: turn.cache_write_tokens,
-            output_tokens: turn.output_tokens,
-            native_cost_usd: turn.native_cost_usd,
-            response_id: hash_opt_id(turn.response_id.as_deref()),
-            message_id: hash_opt_id(turn.message_id.as_deref()),
-            request_id: hash_opt_id(turn.request_id.as_deref()),
-        }
-    }
-
-    fn re_intern(self, src: &[String], dst: &mut StringInterner) -> Self {
-        let map_id = |id: Option<u32>, dst: &mut StringInterner| {
-            id.and_then(|idx| src.get(idx as usize))
-                .map(|s| dst.intern(s))
-        };
-        Self {
-            resp_idx: map_id(self.resp_idx, dst),
-            disp_idx: map_id(self.disp_idx, dst),
-            ..self
-        }
-    }
-
-    fn has_billable_usage(&self) -> bool {
-        has_billable_tokens(
-            self.input_tokens,
-            self.cache_read_tokens,
-            self.cache_write_tokens,
-            self.output_tokens,
-            self.native_cost_usd,
-        )
-    }
-
-    fn model_tuple(&self) -> ModelTuple {
-        (self.resp_idx, self.disp_idx, self.model_enum)
-    }
-}
-
-fn encode_db_turns(turns: Vec<CostTurn>) -> Vec<u8> {
+fn encode_db_turns(turns: &[RawTurn]) -> Vec<u8> {
     if turns.is_empty() {
         return Vec::new();
     }
-    PbDbTurns { turns }.encode_to_vec()
-}
-
-fn decode_db_turns_into(turns_pb: &[u8], is_sub: bool, out: &mut Vec<(bool, CostTurn)>) -> bool {
-    if turns_pb.is_empty() {
-        return true;
+    let mut interner = StringInterner::default();
+    let pb_turns = turns
+        .iter()
+        .map(|t| PbRawTurn::from_domain(t, &mut interner))
+        .collect();
+    PbDbTurns {
+        strings: interner.strings,
+        turns: pb_turns,
     }
-    let Ok(decoded) = PbDbTurns::decode(turns_pb) else {
-        return false;
-    };
-    out.reserve(decoded.turns.len());
-    for turn in decoded.turns {
-        out.push((is_sub, turn));
-    }
-    true
-}
-
-fn merge_cost_turn(dst: &mut CostTurn, other: CostTurn, strings: &[String]) {
-    merge_turn_core(
-        &mut TurnMergeTarget {
-            input_tokens: &mut dst.input_tokens,
-            cache_read_tokens: &mut dst.cache_read_tokens,
-            cache_write_tokens: &mut dst.cache_write_tokens,
-            output_tokens: &mut dst.output_tokens,
-            model_enum: &mut dst.model_enum,
-            response_model: &mut dst.resp_idx,
-            model_display_name: &mut dst.disp_idx,
-            native_cost_usd: &mut dst.native_cost_usd,
-            response_id: &mut dst.response_id,
-            message_id: &mut dst.message_id,
-            request_id: &mut dst.request_id,
-        },
-        TurnMergeSource {
-            input_tokens: other.input_tokens,
-            cache_read_tokens: other.cache_read_tokens,
-            cache_write_tokens: other.cache_write_tokens,
-            output_tokens: other.output_tokens,
-            model_enum: other.model_enum,
-            response_model: other.resp_idx,
-            model_display_name: other.disp_idx,
-            native_cost_usd: other.native_cost_usd,
-            response_id: other.response_id,
-            message_id: other.message_id,
-            request_id: other.request_id,
-        },
-        strings,
-        |id| *id == 0,
-    );
+    .encode_to_vec()
 }
 
 /// Lifecycle state for a parent or descendant SQLite DB slot inside a cost scan and shard.
@@ -512,25 +307,30 @@ fn merge_cost_turn(dst: &mut CostTurn, other: CostTurn, strings: &[String]) {
 enum DbSlotState {
     Pending,
     Absent,
-    Unverified(Vec<CostTurn>),
+    Unverified(Vec<RawTurn>),
     Verified {
         fp: DbFileFingerprint,
-        /// Pre-encoded [`PbDbTurns`] bytes carried verbatim across incremental updates.
         turns_pb: Vec<u8>,
     },
 }
 
 impl DbSlotState {
-    fn stat_summary(&self) -> DbStatSummary {
-        match self {
-            Self::Absent => DbStatSummary::Absent,
-            Self::Verified { fp, .. } => DbStatSummary::Verified(*fp),
-            Self::Pending | Self::Unverified(_) => DbStatSummary::Pending,
+    fn from_scan(turns: Vec<RawTurn>, verified_fp: Option<DbFileFingerprint>) -> Self {
+        match verified_fp {
+            Some(fp) => Self::Verified {
+                fp,
+                turns_pb: encode_db_turns(&turns),
+            },
+            None => Self::Unverified(turns),
         }
     }
 
     fn matches_stat(&self, current: Option<DbFileFingerprint>) -> bool {
-        self.stat_summary().matches_stat(current)
+        match (self, current) {
+            (Self::Absent, None) => true,
+            (Self::Verified { fp, .. }, Some(cur)) => fp.matches_stat(&cur),
+            _ => false,
+        }
     }
 
     fn is_available(&self) -> bool {
@@ -541,137 +341,58 @@ impl DbSlotState {
         matches!(self, Self::Absent | Self::Verified { .. })
     }
 
-    fn is_valid_turns_pb(&self) -> bool {
-        match self {
-            Self::Verified { turns_pb, .. } => PbDbTurns::decode(turns_pb.as_slice()).is_ok(),
-            Self::Pending | Self::Absent | Self::Unverified(_) => true,
-        }
-    }
-
     fn to_pb(&self, id: String) -> PbDbEntry {
-        match self {
-            Self::Pending | Self::Unverified(_) => PbDbEntry {
-                id,
-                state: PB_DB_STATE_PENDING,
-                fp: None,
-                turns_pb: Vec::new(),
-            },
-            Self::Absent => PbDbEntry {
-                id,
-                state: PB_DB_STATE_ABSENT,
-                fp: None,
-                turns_pb: Vec::new(),
-            },
-            Self::Verified { fp, turns_pb } => PbDbEntry {
-                id,
-                state: PB_DB_STATE_VERIFIED,
-                fp: Some((*fp).into()),
-                turns_pb: turns_pb.clone(),
-            },
+        let (state, fp, turns_pb) = match self {
+            Self::Pending | Self::Unverified(_) => (PB_DB_STATE_PENDING, None, Vec::new()),
+            Self::Absent => (PB_DB_STATE_ABSENT, None, Vec::new()),
+            Self::Verified { fp, turns_pb } => {
+                (PB_DB_STATE_VERIFIED, Some((*fp).into()), turns_pb.clone())
+            }
+        };
+        PbDbEntry {
+            id,
+            state,
+            fp,
+            turns_pb,
         }
     }
 
     fn from_pb(entry: PbDbEntry) -> Self {
-        match entry.state {
-            PB_DB_STATE_ABSENT => Self::Absent,
-            PB_DB_STATE_VERIFIED => match entry.fp {
-                Some(fp) => Self::Verified {
-                    fp: fp.into(),
-                    turns_pb: entry.turns_pb,
-                },
-                None => Self::Pending,
+        match (entry.state, entry.fp) {
+            (PB_DB_STATE_ABSENT, _) => Self::Absent,
+            (PB_DB_STATE_VERIFIED, Some(fp)) => Self::Verified {
+                fp: fp.into(),
+                turns_pb: entry.turns_pb,
             },
             _ => Self::Pending,
         }
     }
-}
 
-/// Sharded per-conversation incremental cost cache persisted in `cost_<uuid>.pb`.
-#[derive(Debug, Clone)]
-pub(crate) struct ConvCostShard {
-    schema_version: u32,
-    cli_dir: String,
-    conversation_id: String,
-    complete: bool,
-    conv_dir_mtime: Option<(i64, u32)>,
-    summaries_fp: Option<DbFileFingerprint>,
-    topology_checked_at: u64,
-    pricing_fp: PricingFileFingerprint,
-    cost: Option<ConversationCost>,
-    strings: Vec<String>,
-    /// Post-deduplication sorted `(ModelTuple, Option<ModelPricingRate>)` resolved under `pricing_fp`.
-    /// Reused iff `pricing_fp` and the exact post-dedup tuple set match.
-    tuple_rates: Vec<(ModelTuple, Option<ModelPricingRate>)>,
-    parent: DbSlotState,
-    /// Discovered descendant IDs mapped to their current [`DbSlotState`].
-    descendants: BTreeMap<String, DbSlotState>,
-}
-
-impl ConvCostShard {
-    fn encode_pb(&self) -> Vec<u8> {
-        let tuple_rates_json = if self.tuple_rates.is_empty() {
-            Vec::new()
-        } else {
-            serde_json::to_vec(&self.tuple_rates).unwrap_or_default()
-        };
-        let parent = self
-            .parent
-            .is_persisted_complete()
-            .then(|| self.parent.to_pb(String::new()));
-        let descendants = self
-            .descendants
-            .iter()
-            .map(|(id, slot)| slot.to_pb(id.clone()))
-            .collect();
-        PbConvCostShard {
-            schema_version: self.schema_version,
-            cli_dir: self.cli_dir.clone(),
-            conversation_id: self.conversation_id.clone(),
-            complete: self.complete,
-            conv_dir_mtime: self
-                .conv_dir_mtime
-                .map(|(secs, nanos)| PbTimestamp { secs, nanos }),
-            summaries_fp: self.summaries_fp.map(Into::into),
-            topology_checked_at: self.topology_checked_at,
-            pricing_fp: Some(self.pricing_fp.into()),
-            cost: self.cost.map(Into::into),
-            strings: self.strings.clone(),
-            tuple_rates_json,
-            parent,
-            descendants,
+    fn push_turns(&self, is_sub: bool, out: &mut Vec<(bool, RawTurn)>) -> bool {
+        match self {
+            Self::Absent => true,
+            Self::Pending => false,
+            Self::Unverified(turns) => {
+                out.extend(turns.iter().cloned().map(|t| (is_sub, t)));
+                true
+            }
+            Self::Verified { turns_pb, .. } => {
+                if turns_pb.is_empty() {
+                    return true;
+                }
+                let Ok(decoded) = PbDbTurns::decode(turns_pb.as_slice()) else {
+                    return false;
+                };
+                out.reserve(decoded.turns.len());
+                for raw in decoded.turns {
+                    let Some(turn) = raw.into_domain(&decoded.strings) else {
+                        return false;
+                    };
+                    out.push((is_sub, turn));
+                }
+                true
+            }
         }
-        .encode_to_vec()
-    }
-
-    fn decode_pb(bytes: &[u8]) -> Option<Self> {
-        let pb = PbConvCostShard::decode(bytes).ok()?;
-        let tuple_rates = if pb.tuple_rates_json.is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_slice(&pb.tuple_rates_json).ok()?
-        };
-        let parent = pb.parent.map_or(DbSlotState::Pending, DbSlotState::from_pb);
-        let mut descendants = BTreeMap::new();
-        for entry in pb.descendants {
-            let id = entry.id.clone();
-            let state = DbSlotState::from_pb(entry);
-            descendants.insert(id, state);
-        }
-        Some(Self {
-            schema_version: pb.schema_version,
-            cli_dir: pb.cli_dir,
-            conversation_id: pb.conversation_id,
-            complete: pb.complete,
-            conv_dir_mtime: pb.conv_dir_mtime.map(|t| (t.secs, t.nanos)),
-            summaries_fp: pb.summaries_fp.map(DbFileFingerprint::from),
-            topology_checked_at: pb.topology_checked_at,
-            pricing_fp: pb.pricing_fp.map_or_default(PricingFileFingerprint::from),
-            cost: pb.cost.map(Into::into),
-            strings: pb.strings,
-            tuple_rates,
-            parent,
-            descendants,
-        })
     }
 }
 
@@ -713,81 +434,34 @@ fn shard_filename(conv_id_lower: &str) -> String {
     format!("cost_{conv_id_lower}.pb")
 }
 
-fn is_cost_shard_filename(name: &str) -> bool {
-    name.strip_prefix("cost_")
-        .and_then(|rest| rest.strip_suffix(".pb"))
-        .is_some_and(is_valid_uuid)
-}
-
-fn cli_dir_key(cli_dir: &Path) -> String {
-    cli_dir.to_string_lossy().into_owned()
-}
-
-fn db_fingerprint_in_conv_dir(conv_dir: &Path, conv_id_lower: &str) -> Option<DbFileFingerprint> {
-    db_file_fingerprint(&conv_dir.join(format!("{conv_id_lower}.db")))
-}
-
-fn summaries_db_fingerprint(cli_dir: &Path) -> Option<DbFileFingerprint> {
-    db_file_fingerprint(&cli_dir.join("conversation_summaries.db"))
-}
-
-fn fp_opt_matches_stat(
-    cached: Option<DbFileFingerprint>,
-    current: Option<DbFileFingerprint>,
-) -> bool {
-    match (cached, current) {
-        (None, None) => true,
-        (Some(c), Some(cur)) => c.matches_stat(&cur),
-        _ => false,
-    }
-}
-
-fn is_valid_cost(cost: Option<ConversationCost>) -> bool {
-    match cost {
-        None => true,
-        Some(c) => {
-            c.total_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
-                && c.subagent_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TopologySnapshot {
+struct ParentProbe {
+    conv_dir: PathBuf,
+    conv_dir_is_real: bool,
     conv_dir_mtime: Option<(i64, u32)>,
-    summaries_fp: Option<DbFileFingerprint>,
-    topology_checked_at: u64,
-    descendant_count: usize,
+    db_path: Option<PathBuf>,
+    fp: Option<DbFileFingerprint>,
 }
 
-/// Returns `true` when cached descendant topology can be reused without opening
-/// `conversation_summaries.db`.
-///
-/// Only short-circuits on `cached.descendant_count >= payload_total_subagents` when
-/// `payload_total_subagents > 0`, so `/swarm` and `run_workflow` sessions (where stdin
-/// `payload.subagents` is empty) still re-probe `conversation_summaries.db` once the
-/// throttle interval elapses after a summaries mutation.
-fn should_skip_topology_recheck(
-    cached: TopologySnapshot,
-    conv_dir_mtime: Option<(i64, u32)>,
-    summaries_fp: Option<DbFileFingerprint>,
-    now_unix_secs: u64,
-    payload_total_subagents: usize,
-) -> bool {
-    // Never skip when `conversation_summaries.db` appeared or disappeared.
-    if cached.summaries_fp.is_some() != summaries_fp.is_some() {
-        return false;
-    }
-    if conv_dir_mtime != cached.conv_dir_mtime {
-        return false;
-    }
-    fp_opt_matches_stat(cached.summaries_fp, summaries_fp)
-        || now_unix_secs.saturating_sub(cached.topology_checked_at) < TOPOLOGY_RECHECK_INTERVAL_SECS
-        || (payload_total_subagents > 0 && cached.descendant_count >= payload_total_subagents)
-}
-
-fn is_canonical_descendant_uuid(id: &str, conv_id_lower: &str) -> bool {
-    is_valid_uuid(id) && !id.bytes().any(|b| b.is_ascii_uppercase()) && id != conv_id_lower
+/// Probes `conversations/` directory mtime and symlink-safe parent DB status/fingerprint once.
+/// Returns `None` when the parent DB or its sidecars are unsafe (symlinked).
+fn probe_parent_context(cli_dir: &Path, conversation_id: &str) -> Option<ParentProbe> {
+    let conv_dir = cli_dir.join("conversations");
+    let conv_dir_meta = fs::symlink_metadata(&conv_dir)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
+    let db_path = match resolve_conversation_db_status(cli_dir, conversation_id) {
+        ConversationDbResolution::Valid(path) => Some(path),
+        ConversationDbResolution::Missing => None,
+        ConversationDbResolution::Unsafe => return None,
+    };
+    let fp = db_path.as_deref().and_then(db_file_fingerprint);
+    Some(ParentProbe {
+        conv_dir,
+        conv_dir_is_real: conv_dir_meta.is_some(),
+        conv_dir_mtime: conv_dir_meta.as_ref().map(modified_timestamp),
+        db_path,
+        fp,
+    })
 }
 
 fn decode_validated_shard(
@@ -795,105 +469,48 @@ fn decode_validated_shard(
     cli_dir: &Path,
     conv_id_lower: &str,
 ) -> Option<ConvCostShard> {
-    let parsed = ConvCostShard::decode_pb(bytes)?;
-    if parsed.schema_version != CONV_COST_SHARD_SCHEMA_VERSION
-        || parsed.cli_dir != cli_dir_key(cli_dir)
-        || parsed.conversation_id != conv_id_lower
-        || !parsed
-            .descendants
-            .keys()
-            .all(|id| is_canonical_descendant_uuid(id, conv_id_lower))
-        || !parsed.parent.is_valid_turns_pb()
-        || !parsed
-            .descendants
-            .values()
-            .all(DbSlotState::is_valid_turns_pb)
-    {
-        return None;
-    }
-    Some(parsed)
-}
-
-fn read_cost_shard(cache_dir: &Path, cli_dir: &Path, conv_id_lower: &str) -> Option<ConvCostShard> {
-    let path = cache_dir.join(shard_filename(conv_id_lower));
-    let (bytes, _) = read_bounded_regular_file(&path, MAX_CONV_COST_SHARD_BYTES).ok()?;
-    decode_validated_shard(&bytes, cli_dir, conv_id_lower)
-}
-
-fn prune_excess_cost_shards(cache_dir: &Path, current_file: &str, max_shards: usize) {
-    let others = collect_regular_files_with_mtime(cache_dir, MAX_COST_PRUNE_SCAN, |name| {
-        name != current_file && is_cost_shard_filename(name)
-    });
-    evict_oldest_files(others, max_shards.saturating_sub(1));
-}
-
-fn re_intern_slot(
-    slot: &mut DbSlotState,
-    old_strings: &[String],
-    next_interner: &mut StringInterner,
-) {
-    match slot {
-        DbSlotState::Verified { turns_pb, .. } => {
-            if let Ok(mut pb) = PbDbTurns::decode(turns_pb.as_slice()) {
-                for turn in &mut pb.turns {
-                    *turn = turn.re_intern(old_strings, next_interner);
-                }
-                *turns_pb = encode_db_turns(pb.turns);
-            }
-        }
-        DbSlotState::Unverified(turns) => {
-            for turn in turns {
-                *turn = turn.re_intern(old_strings, next_interner);
-            }
-        }
-        DbSlotState::Pending | DbSlotState::Absent => {}
-    }
-}
-
-fn compact_shard_strings_if_needed(shard: &mut ConvCostShard) {
-    if shard.strings.len() <= MAX_UNCOMPACTED_STRINGS {
-        return;
-    }
-    let old_strings = std::mem::take(&mut shard.strings);
-    let mut next_interner = StringInterner::default();
-    re_intern_slot(&mut shard.parent, &old_strings, &mut next_interner);
-    for slot in shard.descendants.values_mut() {
-        re_intern_slot(slot, &old_strings, &mut next_interner);
-    }
-    if !shard.tuple_rates.is_empty() {
-        let mut remapped: BTreeMap<ModelTuple, Option<ModelPricingRate>> = BTreeMap::new();
-        for ((r, d, m), rate) in std::mem::take(&mut shard.tuple_rates) {
-            let nr = r
-                .and_then(|idx| old_strings.get(idx as usize))
-                .map(|s| next_interner.intern(s));
-            let nd = d
-                .and_then(|idx| old_strings.get(idx as usize))
-                .map(|s| next_interner.intern(s));
-            remapped.insert((nr, nd, m), rate);
-        }
-        shard.tuple_rates = remapped.into_iter().collect();
-    }
-    shard.strings = next_interner.strings;
+    let parsed = ConvCostShard::decode(bytes).ok()?;
+    let header = parsed.header.as_ref()?;
+    let valid_identity = header.is_valid_identity(
+        cli_dir,
+        conv_id_lower,
+        parsed.descendants.iter().map(|d| d.id.as_str()),
+    );
+    let valid_turns = parsed
+        .parent
+        .as_ref()
+        .is_none_or(PbDbEntry::has_valid_turns_pb)
+        && parsed.descendants.iter().all(PbDbEntry::has_valid_turns_pb);
+    (valid_identity && valid_turns).then_some(parsed)
 }
 
 fn write_cost_shard_with_limit(
     cache_dir: &Path,
-    shard: &mut ConvCostShard,
+    shard: &ConvCostShard,
     prune_on_write: bool,
     max_shards: usize,
 ) {
-    let file_name = shard_filename(&shard.conversation_id);
+    let Some(header) = shard.header.as_ref() else {
+        return;
+    };
+    let file_name = shard_filename(&header.conversation_id);
     let cache_path = cache_dir.join(&file_name);
     if !is_safe_cache_target(&cache_path) {
         return;
     }
-    compact_shard_strings_if_needed(shard);
-    let bytes = shard.encode_pb();
+    let bytes = shard.encode_to_vec();
     if bytes.len() as u64 > MAX_CONV_COST_SHARD_BYTES {
         return;
     }
     if atomic_write_cache(&cache_path, &bytes).is_ok() && prune_on_write {
-        prune_excess_cost_shards(cache_dir, &file_name, max_shards);
+        let others = collect_regular_files_with_mtime(cache_dir, MAX_COST_PRUNE_SCAN, |name| {
+            name != file_name
+                && name
+                    .strip_prefix("cost_")
+                    .and_then(|rest| rest.strip_suffix(".pb"))
+                    .is_some_and(is_valid_uuid)
+        });
+        evict_oldest_files(others, max_shards.saturating_sub(1));
     }
 }
 
@@ -916,20 +533,24 @@ pub(crate) fn lookup_cached_conversation_cost(
     let Ok((raw_bytes, _)) = read_bounded_regular_file(&path, MAX_CONV_COST_SHARD_BYTES) else {
         return CostCacheLookup::Miss(None);
     };
-    let Ok(header) = PbConvCostShardHeader::decode(raw_bytes.as_slice()) else {
+    let Ok(pb) = PbConvCostShardHeader::decode(raw_bytes.as_slice()) else {
         return CostCacheLookup::Miss(None);
     };
-    if header.schema_version != CONV_COST_SHARD_SCHEMA_VERSION
-        || header.cli_dir != cli_dir_key(cli_dir)
-        || header.conversation_id != conv_id_lower
-        || !header
-            .descendants
-            .iter()
-            .all(|entry| is_canonical_descendant_uuid(&entry.id, &conv_id_lower))
-    {
+    let Some(header) = pb.header.as_ref() else {
+        return CostCacheLookup::Miss(None);
+    };
+    if !header.is_valid_identity(
+        cli_dir,
+        &conv_id_lower,
+        pb.descendants.iter().map(|entry| entry.id.as_str()),
+    ) {
         return CostCacheLookup::Miss(None);
     }
 
+    let Some(probe) = probe_parent_context(cli_dir, conversation_id) else {
+        return CostCacheLookup::Miss(None);
+    };
+    let parent_matches = pb.parent.as_ref().is_some_and(|p| p.matches_stat(probe.fp));
     let unverified_miss = |raw_bytes: Vec<u8>, parent_verified_fresh: bool| {
         CostCacheLookup::Miss(Some(CostCacheMiss {
             raw_bytes,
@@ -938,50 +559,35 @@ pub(crate) fn lookup_cached_conversation_cost(
         }))
     };
 
-    let cached_pricing_fp = header
-        .pricing_fp
-        .map_or_default(PricingFileFingerprint::from);
-    let cached_cost = header.cost.map(ConversationCost::from);
-
-    let conv_dir = cli_dir.join("conversations");
-    let conv_dir_meta = fs::symlink_metadata(&conv_dir)
-        .ok()
-        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
-    let conv_dir_mtime = conv_dir_meta.as_ref().map(modified_timestamp);
-
-    let parent_fp = match resolve_conversation_db_status(cli_dir, conversation_id) {
-        ConversationDbResolution::Valid(path) => db_file_fingerprint(&path),
-        ConversationDbResolution::Missing => None,
-        ConversationDbResolution::Unsafe => return CostCacheLookup::Miss(None),
-    };
-    let parent_matches = header
-        .parent
-        .as_ref()
-        .is_some_and(|p| p.matches_stat(parent_fp));
-    if !header.complete || cached_pricing_fp != pricing_fp || !is_valid_cost(cached_cost) {
+    let valid_cost = header.cost.is_none_or(|c| {
+        c.total_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
+            && c.subagent_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
+    });
+    if !header.complete || header.pricing_fp.unwrap_or_default() != pricing_fp || !valid_cost {
         return unverified_miss(raw_bytes, parent_matches);
     }
     if !parent_matches {
         return unverified_miss(raw_bytes, false);
     }
 
-    let summaries_fp = summaries_db_fingerprint(cli_dir);
-    if !should_skip_topology_recheck(
-        header.topology_snapshot(),
-        conv_dir_mtime,
+    let summaries_fp = db_file_fingerprint(&cli_dir.join("conversation_summaries.db"));
+    if !header.should_skip_topology_recheck(
+        probe.conv_dir_mtime,
         summaries_fp,
         now_unix_secs,
         payload_total_subagents,
+        pb.descendants.len(),
     ) {
         return unverified_miss(raw_bytes, true);
     }
 
     // Zero allocations on warm cache hit; only record actually dirty descendants on miss.
     let mut dirty_descendants: Vec<(String, Option<DbFileFingerprint>)> = Vec::new();
-    for entry in &header.descendants {
-        let cur_fp = conv_dir_meta
-            .as_ref()
-            .and_then(|_| db_fingerprint_in_conv_dir(&conv_dir, &entry.id));
+    for entry in &pb.descendants {
+        let cur_fp = probe
+            .conv_dir_is_real
+            .then(|| db_file_fingerprint(&probe.conv_dir.join(format!("{}.db", entry.id))))
+            .flatten();
         if !entry.matches_stat(cur_fp) {
             dirty_descendants.push((entry.id.clone(), cur_fp));
         }
@@ -994,137 +600,32 @@ pub(crate) fn lookup_cached_conversation_cost(
         }));
     }
 
-    CostCacheLookup::Hit(cached_cost)
+    CostCacheLookup::Hit(header.cost)
 }
 
-fn push_slot_turns(slot: &DbSlotState, is_sub: bool, out: &mut Vec<(bool, CostTurn)>) -> bool {
-    match slot {
-        DbSlotState::Absent => true,
-        DbSlotState::Unverified(turns) => {
-            out.reserve(turns.len());
-            for &turn in turns {
-                out.push((is_sub, turn));
-            }
-            true
-        }
-        DbSlotState::Verified { turns_pb, .. } => decode_db_turns_into(turns_pb, is_sub, out),
-        DbSlotState::Pending => false,
-    }
-}
-
-fn collect_all_tagged_turns(
-    parent: &DbSlotState,
-    descendants: &BTreeMap<String, DbSlotState>,
-) -> Option<Vec<(bool, CostTurn)>> {
-    let mut tagged = Vec::new();
-    if !push_slot_turns(parent, false, &mut tagged) {
-        return None;
-    }
-    for slot in descendants.values() {
-        if !push_slot_turns(slot, true, &mut tagged) {
-            return None;
-        }
-    }
-    Some(tagged)
-}
-
-fn deduplicate_tagged_turns(
-    tagged: Vec<(bool, CostTurn)>,
-    strings: &[String],
-) -> Vec<(bool, CostTurn)> {
-    deduplicate_parent_priority_turns(
-        tagged,
-        |(_, turn)| turn,
-        |(is_sub, _)| *is_sub,
-        |dst, (_, other)| merge_cost_turn(&mut dst.1, other, strings),
-    )
-}
-
-fn resolve_tuple_rates(
-    post_dedup_tuples: &[ModelTuple],
-    strings: &[String],
+fn price_conversation_turns(
+    deduped: &[(bool, RawTurn)],
     pricing: &PricingCatalog,
-) -> Vec<(ModelTuple, Option<ModelPricingRate>)> {
-    let get_str =
-        |id: Option<u32>| id.and_then(|idx| strings.get(idx as usize).map(String::as_str));
-    let pricer = TurnPricer::build_from_views(
-        pricing,
-        post_dedup_tuples
-            .iter()
-            .map(|&(resp_idx, disp_idx, model_enum)| TurnPricingView {
-                model_enum,
-                response_model: get_str(resp_idx),
-                model_display_name: get_str(disp_idx),
-                input_tokens: 0,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                output_tokens: 0,
-                native_cost_usd: None,
-            }),
-    );
-    post_dedup_tuples
-        .iter()
-        .map(|&tuple| {
-            let rate = pricer.resolve_rate_for_tuple(get_str(tuple.0), get_str(tuple.1), tuple.2);
-            (tuple, rate)
-        })
-        .collect()
-}
-
-fn price_deduped_turns(
-    deduped: &[(bool, CostTurn)],
-    tuple_rates: &[(ModelTuple, Option<ModelPricingRate>)],
 ) -> Option<ConversationCost> {
-    if deduped.is_empty() {
-        return None;
-    }
-    let mut parent_usd = 0.0_f64;
-    let mut parent_priced = 0_u64;
-    let mut parent_unpriced = 0_u64;
-    let mut sub_usd = 0.0_f64;
-    let mut sub_priced = 0_u64;
-    let mut sub_unpriced = 0_u64;
-    let mut last_tuple: Option<(ModelTuple, Option<&ModelPricingRate>)> = None;
+    let pricer = TurnPricer::build(pricing, deduped.iter().map(|(_, t)| t));
+    let (mut parent_usd, mut parent_priced, mut parent_unpriced) = (0.0_f64, 0_u64, 0_u64);
+    let (mut sub_usd, mut sub_priced, mut sub_unpriced) = (0.0_f64, 0_u64, 0_u64);
 
-    for &(is_sub, turn) in deduped {
+    for (is_sub, turn) in deduped {
         if !turn.has_billable_usage() {
             continue;
         }
-        let cost_usd = if let Some(native) = valid_native_cost(turn.native_cost_usd) {
-            Some(round_usd_6(native))
+        let (usd_acc, priced_acc, unpriced_acc) = if *is_sub {
+            (&mut sub_usd, &mut sub_priced, &mut sub_unpriced)
         } else {
-            let tuple = turn.model_tuple();
-            let rate = match last_tuple {
-                Some((cached_tuple, cached_rate)) if cached_tuple == tuple => cached_rate,
-                _ => {
-                    let found = tuple_rates
-                        .binary_search_by_key(&tuple, |(k, _)| *k)
-                        .ok()
-                        .and_then(|pos| tuple_rates[pos].1.as_ref());
-                    last_tuple = Some((tuple, found));
-                    found
-                }
-            };
-            rate.and_then(|r| {
-                r.estimate_cost_usd(
-                    turn.input_tokens,
-                    turn.cache_read_tokens,
-                    turn.cache_write_tokens,
-                    turn.output_tokens,
-                )
-            })
+            (&mut parent_usd, &mut parent_priced, &mut parent_unpriced)
         };
-        match (is_sub, cost_usd) {
-            (false, Some(usd)) => {
-                parent_usd += usd;
-                parent_priced += 1;
+        match pricer.price_turn(turn).cost_usd {
+            Some(usd) => {
+                *usd_acc += usd;
+                *priced_acc += 1;
             }
-            (false, None) => parent_unpriced += 1,
-            (true, Some(usd)) => {
-                sub_usd += usd;
-                sub_priced += 1;
-            }
-            (true, None) => sub_unpriced += 1,
+            None => *unpriced_acc += 1,
         }
     }
 
@@ -1136,25 +637,6 @@ fn price_deduped_turns(
         subagent_usd: (sub_priced > 0 && sub_usd.is_finite()).then(|| round_usd_6(sub_usd)),
         unpriced_turns: total_unpriced,
     })
-}
-
-fn collect_distinct_model_tuples(deduped: &[(bool, CostTurn)]) -> Vec<ModelTuple> {
-    let mut set = BTreeSet::new();
-    for (_, t) in deduped {
-        set.insert(t.model_tuple());
-    }
-    set.into_iter().collect()
-}
-
-fn tuple_rates_match_exact(
-    cached: &[(ModelTuple, Option<ModelPricingRate>)],
-    post_dedup_tuples: &[ModelTuple],
-) -> bool {
-    cached.len() == post_dedup_tuples.len()
-        && cached
-            .iter()
-            .zip(post_dedup_tuples)
-            .all(|((cached_tuple, _), cur_tuple)| cached_tuple == cur_tuple)
 }
 
 #[expect(
@@ -1186,111 +668,84 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
         None => (None, DescendantCheck::Unchecked),
     };
     let loaded_shard = existing_shard.or_else(|| {
-        cache_target.and_then(|(dir, _)| read_cost_shard(dir, cli_dir, &conv_id_lower))
+        cache_target.and_then(|(dir, _)| {
+            let (bytes, _) = read_bounded_regular_file(
+                &dir.join(shard_filename(&conv_id_lower)),
+                MAX_CONV_COST_SHARD_BYTES,
+            )
+            .ok()?;
+            decode_validated_shard(&bytes, cli_dir, &conv_id_lower)
+        })
     });
     let is_new_shard = loaded_shard.is_none();
 
-    let (mut interner, mut parent_slot, mut descendants, prev_meta, prev_pricing_state) =
-        match loaded_shard {
-            Some(shard) => (
-                StringInterner::from_existing(shard.strings),
-                shard.parent,
-                shard.descendants,
-                Some((
-                    shard.conv_dir_mtime,
-                    shard.summaries_fp,
-                    shard.topology_checked_at,
-                )),
-                Some((shard.pricing_fp, shard.tuple_rates)),
-            ),
-            None => (
-                StringInterner::default(),
-                DbSlotState::Pending,
-                BTreeMap::new(),
-                None,
-                None,
-            ),
-        };
+    let (mut parent_slot, mut descendants, prev_header) = match loaded_shard {
+        Some(shard) => (
+            shard
+                .parent
+                .map_or(DbSlotState::Pending, DbSlotState::from_pb),
+            shard
+                .descendants
+                .into_iter()
+                .map(|entry| (entry.id.clone(), DbSlotState::from_pb(entry)))
+                .collect(),
+            shard.header,
+        ),
+        None => (DbSlotState::Pending, BTreeMap::new(), None),
+    };
 
     let mut dbs_scanned = 0usize;
     let mut budget_exhausted = false;
 
-    // Step 1: Validate or scan parent DB via symlink-safe `resolve_conversation_db_status`.
-    let conv_dir = cli_dir.join("conversations");
-    let conv_dir_meta = fs::symlink_metadata(&conv_dir)
-        .ok()
-        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
-    let conv_dir_mtime = conv_dir_meta.as_ref().map(modified_timestamp);
-    let parent_db_path = match resolve_conversation_db_status(cli_dir, conversation_id) {
-        ConversationDbResolution::Valid(path) => Some(path),
-        ConversationDbResolution::Missing => None,
-        ConversationDbResolution::Unsafe => return (None, stats),
+    // Step 1: Validate or scan parent DB via symlink-safe `probe_parent_context`.
+    let Some(probe) = probe_parent_context(cli_dir, conversation_id) else {
+        return (None, stats);
     };
-    let parent_stat_fp = parent_db_path.as_deref().and_then(db_file_fingerprint);
 
-    if !parent_slot.matches_stat(parent_stat_fp) {
-        match parent_db_path.as_deref() {
-            None => {
-                parent_slot = DbSlotState::Absent;
+    if !parent_slot.matches_stat(probe.fp) {
+        match probe.db_path.as_deref() {
+            None => parent_slot = DbSlotState::Absent,
+            Some(db_path) if budget.allows(dbs_scanned) => {
+                stats.parent_opened = true;
+                dbs_scanned += 1;
+                let scanned = match pre_scanned_parent {
+                    Some(pre) => Some((pre.turns, pre.verified_fp)),
+                    None => read_db_with_seqlock(db_path, |conn| {
+                        extract_sqlite_db_turns(conn, None, Some(conversation_id))
+                    }),
+                };
+                let Some((turns, verified_fp)) = scanned else {
+                    return (None, stats);
+                };
+                parent_slot = DbSlotState::from_scan(turns, verified_fp);
             }
-            Some(db_path) => {
-                if budget.allows(dbs_scanned) {
-                    stats.parent_opened = true;
-                    dbs_scanned += 1;
-                    let scanned = match pre_scanned_parent {
-                        Some(pre) => Some((pre.turns, pre.verified_fp)),
-                        None => read_db_with_seqlock(db_path, |conn| {
-                            extract_sqlite_db_turns(conn, None, Some(conversation_id))
-                        }),
-                    };
-                    match scanned {
-                        Some((raw_turns, Some(verified_fp))) => {
-                            let turns: Vec<CostTurn> = raw_turns
-                                .iter()
-                                .map(|t| CostTurn::from_raw(t, &mut interner))
-                                .collect();
-                            parent_slot = DbSlotState::Verified {
-                                fp: verified_fp,
-                                turns_pb: encode_db_turns(turns),
-                            };
-                        }
-                        Some((raw_turns, None)) => {
-                            let turns: Vec<CostTurn> = raw_turns
-                                .iter()
-                                .map(|t| CostTurn::from_raw(t, &mut interner))
-                                .collect();
-                            parent_slot = DbSlotState::Unverified(turns);
-                        }
-                        None => return (None, stats),
-                    }
-                } else {
-                    parent_slot = DbSlotState::Pending;
-                    budget_exhausted = true;
-                }
+            Some(_) => {
+                parent_slot = DbSlotState::Pending;
+                budget_exhausted = true;
             }
         }
     }
 
     // Step 2: Topology discovery (decoupled from unrelated conversation_summaries.db FTS5 churn).
-    let summaries_stat_fp = summaries_db_fingerprint(cli_dir);
-    let reusable_topology = prev_meta.filter(|&(prev_dir_mtime, prev_sum_fp, prev_checked)| {
-        should_skip_topology_recheck(
-            TopologySnapshot {
-                conv_dir_mtime: prev_dir_mtime,
-                summaries_fp: prev_sum_fp,
-                topology_checked_at: prev_checked,
-                descendant_count: descendants.len(),
-            },
-            conv_dir_mtime,
+    let summaries_stat_fp = db_file_fingerprint(&cli_dir.join("conversation_summaries.db"));
+    let reusable_topology = prev_header.as_ref().filter(|h| {
+        h.should_skip_topology_recheck(
+            probe.conv_dir_mtime,
             summaries_stat_fp,
             now_unix_secs,
             payload_total_subagents,
+            descendants.len(),
         )
     });
 
     let (topology_verified, eff_conv_dir_mtime, eff_summaries_fp, eff_topology_checked_at) =
-        if let Some((prev_dir_mtime, prev_sum_fp, prev_checked)) = reusable_topology {
-            (true, prev_dir_mtime, prev_sum_fp, prev_checked)
+        if let Some(h) = reusable_topology {
+            (
+                true,
+                h.conv_dir_mtime(),
+                h.summaries_fp.map(DbFileFingerprint::from),
+                h.topology_checked_at,
+            )
         } else {
             stats.summaries_opened = true;
             match resolve_descendant_conversation_ids(cli_dir, conversation_id) {
@@ -1301,12 +756,15 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                     for id in discovered {
                         descendants.entry(id).or_insert(DbSlotState::Pending);
                     }
-                    (true, conv_dir_mtime, summaries_stat_fp, now_unix_secs)
+                    (true, probe.conv_dir_mtime, summaries_stat_fp, now_unix_secs)
                 }
-                None => match prev_meta {
-                    Some((prev_dir_mtime, prev_sum_fp, prev_checked)) => {
-                        (false, prev_dir_mtime, prev_sum_fp, prev_checked)
-                    }
+                None => match prev_header.as_ref() {
+                    Some(h) => (
+                        false,
+                        h.conv_dir_mtime(),
+                        h.summaries_fp.map(DbFileFingerprint::from),
+                        h.topology_checked_at,
+                    ),
                     None => (false, None, None, 0),
                 },
             }
@@ -1320,10 +778,12 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                 _ => descendants
                     .iter()
                     .filter_map(|(desc_id, slot)| {
-                        let candidate_path = conv_dir.join(format!("{desc_id}.db"));
-                        let cur_stat_fp = conv_dir_meta
-                            .as_ref()
-                            .and_then(|_| db_file_fingerprint(&candidate_path));
+                        let cur_stat_fp = probe
+                            .conv_dir_is_real
+                            .then(|| {
+                                db_file_fingerprint(&probe.conv_dir.join(format!("{desc_id}.db")))
+                            })
+                            .flatten();
                         (!slot.matches_stat(cur_stat_fp)).then(|| (desc_id.clone(), cur_stat_fp))
                     })
                     .collect(),
@@ -1333,37 +793,19 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                 descendants.insert(desc_id, DbSlotState::Absent);
                 continue;
             }
-            let candidate_path = conv_dir.join(format!("{desc_id}.db"));
-            let db_path = candidate_path.as_path();
             if !budget.allows(dbs_scanned) {
                 budget_exhausted = true;
                 break;
             }
             stats.descendants_opened += 1;
             dbs_scanned += 1;
-            let scanned = read_db_with_seqlock(db_path, |conn| {
+            let db_path = probe.conv_dir.join(format!("{desc_id}.db"));
+            let scanned = read_db_with_seqlock(&db_path, |conn| {
                 extract_sqlite_db_turns(conn, None, Some(&desc_id))
             });
-            let next_state = match scanned {
-                Some((raw_turns, Some(verified_fp))) => {
-                    let turns: Vec<CostTurn> = raw_turns
-                        .iter()
-                        .map(|t| CostTurn::from_raw(t, &mut interner))
-                        .collect();
-                    DbSlotState::Verified {
-                        fp: verified_fp,
-                        turns_pb: encode_db_turns(turns),
-                    }
-                }
-                Some((raw_turns, None)) => {
-                    let turns: Vec<CostTurn> = raw_turns
-                        .iter()
-                        .map(|t| CostTurn::from_raw(t, &mut interner))
-                        .collect();
-                    DbSlotState::Unverified(turns)
-                }
-                None => DbSlotState::Pending,
-            };
+            let next_state = scanned.map_or(DbSlotState::Pending, |(turns, fp)| {
+                DbSlotState::from_scan(turns, fp)
+            });
             descendants.insert(desc_id, next_state);
         }
     }
@@ -1377,75 +819,54 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
         && descendants.values().all(DbSlotState::is_persisted_complete);
     stats.complete = complete;
 
-    if !can_compute_now {
-        if let Some((cache_dir, pricing_fp)) = cache_target {
-            let tuple_rates = match prev_pricing_state {
-                Some((prev_fp, rates)) if prev_fp == pricing_fp => rates,
-                _ => Vec::new(),
-            };
-            let mut partial = ConvCostShard {
-                schema_version: CONV_COST_SHARD_SCHEMA_VERSION,
-                cli_dir: cli_dir_key(cli_dir),
-                conversation_id: conv_id_lower,
-                complete: false,
-                conv_dir_mtime: eff_conv_dir_mtime,
-                summaries_fp: eff_summaries_fp,
-                topology_checked_at: eff_topology_checked_at,
-                pricing_fp,
-                cost: None,
-                strings: interner.strings,
-                tuple_rates,
-                parent: parent_slot,
-                descendants,
-            };
-            write_cost_shard_with_limit(
-                cache_dir,
-                &mut partial,
-                is_new_shard,
-                CONV_COST_MAX_SHARDS,
-            );
+    let cost = if can_compute_now {
+        let mut tagged = Vec::new();
+        if !parent_slot.push_turns(false, &mut tagged)
+            || !descendants
+                .values()
+                .all(|slot| slot.push_turns(true, &mut tagged))
+        {
+            return (None, stats);
         }
-        return (None, stats);
-    }
-
-    let Some(tagged) = collect_all_tagged_turns(&parent_slot, &descendants) else {
-        return (None, stats);
-    };
-    let deduped = deduplicate_tagged_turns(tagged, &interner.strings);
-    let post_dedup_tuples = collect_distinct_model_tuples(&deduped);
-
-    let tuple_rates = if let Some((_, prev_rates)) =
-        prev_pricing_state.filter(|(prev_fp, prev_rates)| {
-            cache_target.is_some_and(|(_, cur_fp)| {
-                *prev_fp == cur_fp
-                    && !prev_rates.is_empty()
-                    && tuple_rates_match_exact(prev_rates, &post_dedup_tuples)
-            })
-        }) {
-        prev_rates
+        if tagged.is_empty() {
+            None
+        } else {
+            let deduped = deduplicate_parent_priority_turns(
+                tagged,
+                |(_, turn)| turn,
+                |(is_sub, _)| *is_sub,
+                |dst, (_, other)| merge_raw_turn(&mut dst.1, other),
+            );
+            let pricing = resolve_pricing();
+            price_conversation_turns(&deduped, pricing.as_ref())
+        }
     } else {
-        let pricing = resolve_pricing();
-        resolve_tuple_rates(&post_dedup_tuples, &interner.strings, pricing.as_ref())
+        None
     };
-    let cost = price_deduped_turns(&deduped, &tuple_rates);
 
     if let Some((cache_dir, pricing_fp)) = cache_target {
-        let mut shard = ConvCostShard {
-            schema_version: CONV_COST_SHARD_SCHEMA_VERSION,
-            cli_dir: cli_dir_key(cli_dir),
-            conversation_id: conv_id_lower,
-            complete,
-            conv_dir_mtime: eff_conv_dir_mtime,
-            summaries_fp: eff_summaries_fp,
-            topology_checked_at: eff_topology_checked_at,
-            pricing_fp,
-            cost: complete.then_some(cost).flatten(),
-            strings: interner.strings,
-            tuple_rates: if complete { tuple_rates } else { Vec::new() },
-            parent: parent_slot,
-            descendants,
+        let shard = ConvCostShard {
+            header: Some(ShardHeader {
+                schema_version: CONV_COST_SHARD_SCHEMA_VERSION,
+                cli_dir: cli_dir.to_string_lossy().into_owned(),
+                conversation_id: conv_id_lower,
+                complete,
+                conv_dir_mtime_secs: eff_conv_dir_mtime.map(|(secs, _)| secs),
+                conv_dir_mtime_nanos: eff_conv_dir_mtime.map_or(0, |(_, nanos)| nanos),
+                summaries_fp: eff_summaries_fp.map(Into::into),
+                topology_checked_at: eff_topology_checked_at,
+                pricing_fp: Some(pricing_fp),
+                cost: complete.then_some(cost).flatten(),
+            }),
+            parent: parent_slot
+                .is_persisted_complete()
+                .then(|| parent_slot.to_pb(String::new())),
+            descendants: descendants
+                .iter()
+                .map(|(id, slot)| slot.to_pb(id.clone()))
+                .collect(),
         };
-        write_cost_shard_with_limit(cache_dir, &mut shard, is_new_shard, CONV_COST_MAX_SHARDS);
+        write_cost_shard_with_limit(cache_dir, &shard, is_new_shard, CONV_COST_MAX_SHARDS);
     }
 
     (cost, stats)

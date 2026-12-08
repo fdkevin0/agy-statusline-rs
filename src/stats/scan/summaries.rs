@@ -163,6 +163,7 @@ pub(super) struct IndexedSummaryRow {
     pub(super) nesting_depth: Option<u32>,
     pub(super) step_count: Option<u64>,
     pub(super) status: Option<ConversationStatus>,
+    pub(super) is_active: bool,
     pub(super) last_modified_secs: Option<i64>,
 }
 
@@ -269,10 +270,11 @@ pub(super) fn load_conversation_summaries(root: &Path) -> HashMap<String, Indexe
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(row)) = rows.next() {
-                    let Ok(id) = row.get::<_, String>(0) else {
+                    let Ok(id_raw) = row.get::<_, String>(0) else {
                         continue;
                     };
-                    if !is_valid_uuid(&id) {
+                    let id = id_raw.trim();
+                    if !is_valid_uuid(id) {
                         continue;
                     }
                     let lower_id = id.to_ascii_lowercase();
@@ -284,14 +286,20 @@ pub(super) fn load_conversation_summaries(root: &Path) -> HashMap<String, Indexe
                         .map(|v| v as u64);
                     let (workspace, workspace_paths) =
                         extract_workspace_info(row.get::<_, Option<String>>(3).ok().flatten());
+                    let raw_status = row.get::<_, Option<String>>(8).ok().flatten();
                     let not_fully_idle =
                         row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0) != 0;
                     let killed = row.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0) != 0;
                     let status = normalize_conversation_status(
-                        row.get::<_, Option<String>>(8).ok().flatten().as_deref(),
+                        raw_status.as_deref(),
                         not_fully_idle,
                         killed,
                     );
+                    let is_active = not_fully_idle
+                        || raw_status.as_deref().is_some_and(|s| {
+                            let upper = s.trim().to_ascii_uppercase();
+                            upper.contains("RUNNING") || upper.contains("WAITING")
+                        });
                     let nesting_depth = row
                         .get::<_, Option<i64>>(11)
                         .ok()
@@ -320,6 +328,7 @@ pub(super) fn load_conversation_summaries(root: &Path) -> HashMap<String, Indexe
                             nesting_depth,
                             step_count,
                             status,
+                            is_active,
                             last_modified_secs: parse_summary_timestamp_secs(
                                 row.get::<_, Option<String>>(7).ok().flatten(),
                             ),
@@ -361,78 +370,13 @@ pub(super) struct RootSafetyIndex {
 
 pub(super) fn load_root_safety_index(root: &Path) -> RootSafetyIndex {
     let mut index = RootSafetyIndex::default();
-    let SummariesDbOpen::Opened(conn) = open_summaries_db(root) else {
-        return index;
-    };
-
-    let cols = table_columns(&conn, "conversation_summaries");
-    if cols.contains("conversation_id") {
-        let col_or = |name: &'static str| -> &'static str {
-            if cols.contains(name) {
-                name
-            } else {
-                "NULL"
-            }
-        };
-        let sql = format!(
-            "SELECT conversation_id, {}, {}, {} FROM conversation_summaries",
-            col_or("parent_conversation_id"),
-            col_or("status"),
-            col_or("not_fully_idle"),
-        );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    let Ok(cid_raw) = row.get::<_, String>(0) else {
-                        continue;
-                    };
-                    if let Ok(Some(parent_raw)) = row.get::<_, Option<String>>(1) {
-                        let parent = parent_raw.trim().to_ascii_lowercase();
-                        if is_valid_uuid(&parent) {
-                            index.parent_ids.insert(parent);
-                        }
-                    }
-                    let status_active =
-                        row.get::<_, Option<String>>(2)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|s| {
-                                let upper = s.trim().to_ascii_uppercase();
-                                upper.contains("RUNNING") || upper.contains("WAITING")
-                            });
-                    let not_idle = row
-                        .get::<_, Option<i64>>(3)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|flag| flag != 0);
-                    if status_active || not_idle {
-                        let cid = cid_raw.trim().to_ascii_lowercase();
-                        if is_valid_uuid(&cid) {
-                            index.active_ids.insert(cid);
-                        }
-                    }
-                }
-            }
+    for (id, row) in load_conversation_summaries(root) {
+        if let Some(parent) = row.parent_conversation_id {
+            index.parent_ids.insert(parent);
+        }
+        if row.is_active {
+            index.active_ids.insert(id);
         }
     }
-
-    let parent_cols = table_columns(&conn, "conversation_parents");
-    if parent_cols.contains("parent_id") {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT parent_id FROM conversation_parents WHERE parent_id IS NOT NULL",
-        ) {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    if let Ok(parent_raw) = row.get::<_, String>(0) {
-                        let parent = parent_raw.trim().to_ascii_lowercase();
-                        if is_valid_uuid(&parent) {
-                            index.parent_ids.insert(parent);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     index
 }
