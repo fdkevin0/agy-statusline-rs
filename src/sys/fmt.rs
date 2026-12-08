@@ -1,32 +1,25 @@
 //! Shared low-level formatting, width truncation, duration, and single-line text sanitization.
 
+use std::fmt::Write as _;
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::time::{SECS_PER_DAY, SECS_PER_HOUR};
 
-fn push_tenths_with_suffix(tenths: u64, suffix: char, out: &mut String) {
-    if tenths == 100 {
-        out.reserve(3);
-        out.push_str("10");
-        out.push(suffix);
-        return;
+fn write_with_commas(n: u64, out: &mut String) {
+    if n >= 1_000 {
+        write_with_commas(n / 1_000, out);
+        let _ = write!(out, ",{:03}", n % 1_000);
+    } else {
+        let _ = write!(out, "{n}");
     }
-    let whole = (tenths / 10) as u8;
-    let frac = (tenths % 10) as u8;
-    out.reserve(4);
-    out.push((b'0' + whole) as char);
-    if frac != 0 {
-        out.push('.');
-        out.push((b'0' + frac) as char);
-    }
-    out.push(suffix);
 }
 
 /// Formats a non-negative token count into `out` with comma grouping and `K` (`1,000..999,500`),
 /// `M` (`999,500..999,500,000`), or `B` (`>= 999,500,000`) suffix using symmetric boundary
 /// promotion (`999_500 -> 1M`, `999_500_000 -> 1B`).
 ///
-/// Uses a stack buffer to avoid intermediate heap allocations.
+/// Writes directly into `out` without intermediate heap allocations.
 ///
 /// # Examples
 ///
@@ -58,56 +51,29 @@ fn push_tenths_with_suffix(tenths: u64, suffix: char, out: &mut String) {
 /// assert_eq!(buf, "800");
 /// ```
 pub fn format_tokens(value: u64, out: &mut String) {
-    if (999_500_000..10_000_000_000).contains(&value) {
-        push_tenths_with_suffix((value + 50_000_000) / 100_000_000, 'B', out);
-        return;
-    }
-    if (999_500..10_000_000).contains(&value) {
-        push_tenths_with_suffix((value + 50_000) / 100_000, 'M', out);
-        return;
-    }
-    if (1_000..10_000).contains(&value) {
-        push_tenths_with_suffix((value + 50) / 100, 'K', out);
-        return;
-    }
-
-    let (n, suffix) = if value >= 10_000_000_000 {
-        (value.saturating_add(500_000_000) / 1_000_000_000, Some('B'))
-    } else if value >= 10_000_000 {
-        (value.saturating_add(500_000) / 1_000_000, Some('M'))
-    } else if value >= 10_000 {
-        ((value + 500) / 1_000, Some('K'))
-    } else {
-        (value, None)
-    };
-
-    let mut stack = [0u8; 32];
-    let mut idx = 0usize;
-    let mut rem = n;
-    let mut group = 0usize;
-    loop {
-        if group == 3 {
-            stack[idx] = b',';
-            idx += 1;
-            group = 0;
-        }
-        stack[idx] = b'0' + (rem % 10) as u8;
-        idx += 1;
-        rem /= 10;
-        group += 1;
-        if rem == 0 {
-            break;
+    const SCALES: [(u64, u64, char); 3] = [
+        (999_500_000, 1_000_000_000, 'B'),
+        (999_500, 1_000_000, 'M'),
+        (1_000, 1_000, 'K'),
+    ];
+    for (min, unit, suffix) in SCALES {
+        if value >= min {
+            if value < unit * 10 {
+                let tenths = (value + unit / 20) / (unit / 10);
+                let (whole, frac) = (tenths / 10, tenths % 10);
+                let _ = if frac == 0 {
+                    write!(out, "{whole}{suffix}")
+                } else {
+                    write!(out, "{whole}.{frac}{suffix}")
+                };
+            } else {
+                write_with_commas(value.saturating_add(unit / 2) / unit, out);
+                out.push(suffix);
+            }
+            return;
         }
     }
-
-    out.reserve(idx + usize::from(suffix.is_some()));
-    while idx > 0 {
-        idx -= 1;
-        out.push(stack[idx] as char);
-    }
-    if let Some(ch) = suffix {
-        out.push(ch);
-    }
+    let _ = write!(out, "{value}");
 }
 
 /// Formats a token count into a newly allocated compact string.
@@ -120,27 +86,17 @@ pub(crate) fn format_tokens_string(value: u64) -> String {
 /// Formats a duration in seconds into a compact human-readable string (`45s`, `12m`, `3h10m`, `5d12h`).
 pub(crate) fn format_duration_compact(secs: u64) -> String {
     let day = SECS_PER_DAY as u64;
-    if secs < 60 {
-        return format!("{secs}s");
-    }
-    if secs < SECS_PER_HOUR {
-        return format!("{}m", secs / 60);
-    }
-    if secs < day {
-        let h = secs / SECS_PER_HOUR;
-        let m = (secs % SECS_PER_HOUR) / 60;
-        return if m == 0 {
-            format!("{h}h")
-        } else {
-            format!("{h}h{m}m")
-        };
-    }
-    let d = secs / day;
-    let h = (secs % day) / SECS_PER_HOUR;
-    if h == 0 {
-        format!("{d}d")
-    } else {
-        format!("{d}d{h}h")
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..SECS_PER_HOUR => format!("{}m", secs / 60),
+        _ if secs < day => match (secs / SECS_PER_HOUR, (secs % SECS_PER_HOUR) / 60) {
+            (h, 0) => format!("{h}h"),
+            (h, m) => format!("{h}h{m}m"),
+        },
+        _ => match (secs / day, (secs % day) / SECS_PER_HOUR) {
+            (d, 0) => format!("{d}d"),
+            (d, h) => format!("{d}d{h}h"),
+        },
     }
 }
 
@@ -197,37 +153,21 @@ pub(crate) fn tokenize_alnum_lower(raw: &str) -> Vec<String> {
 
 /// Strips ANSI escapes and control characters, collapsing runs of whitespace into single spaces.
 pub(crate) fn sanitize_inline_text(raw: &str) -> String {
-    // Normalize non-CR/LF whitespace (such as `\t` and NEL) before `strip_ansi_escapes`,
+    // Normalize non-CR/LF whitespace (`\t`, NEL, etc.) before `strip_ansi_escapes`,
     // whose VTE parser drops C0/C1 control characters other than `\n` and `\r`.
     let normalized: String = raw
         .chars()
-        .map(|ch| {
-            if ch.is_whitespace() && !matches!(ch, ' ' | '\n' | '\r') {
+        .map(|c| {
+            if c.is_whitespace() && !matches!(c, ' ' | '\n' | '\r') {
                 ' '
             } else {
-                ch
+                c
             }
         })
         .collect();
-    let stripped = strip_ansi_escapes::strip_str(&normalized);
-    let mut out = String::with_capacity(stripped.len());
-    let mut pending_space = false;
-
-    for ch in stripped.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-        } else if !ch.is_control() {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(ch);
-        }
-    }
-
-    out
+    let mut stripped = strip_ansi_escapes::strip_str(&normalized);
+    stripped.retain(|c| c.is_whitespace() || !c.is_control());
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -240,108 +180,31 @@ mod tests {
         format_tokens(0, &mut s);
         assert_eq!(s, "0");
 
-        s.clear();
-        format_tokens(999, &mut s);
-        assert_eq!(s, "999");
-
-        s.clear();
-        format_tokens(1_000, &mut s);
-        assert_eq!(s, "1K");
-
-        s.clear();
-        format_tokens(1_500, &mut s);
-        assert_eq!(s, "1.5K");
-
-        s.clear();
-        format_tokens(1_950, &mut s);
-        assert_eq!(s, "2K");
-
-        s.clear();
-        format_tokens(9_950, &mut s);
-        assert_eq!(s, "10K");
-
-        s.clear();
-        format_tokens(10_499, &mut s);
-        assert_eq!(s, "10K");
-
-        s.clear();
-        format_tokens(10_500, &mut s);
-        assert_eq!(s, "11K");
-
-        s.clear();
-        format_tokens(512_000, &mut s);
-        assert_eq!(s, "512K");
-
-        s.clear();
-        format_tokens(999_499, &mut s);
-        assert_eq!(s, "999K");
-
-        s.clear();
-        format_tokens(999_500, &mut s);
-        assert_eq!(s, "1M");
-
-        s.clear();
-        format_tokens(999_999, &mut s);
-        assert_eq!(s, "1M");
-
-        s.clear();
-        format_tokens(1_000_000, &mut s);
-        assert_eq!(s, "1M");
-
-        s.clear();
-        format_tokens(1_048_576, &mut s);
-        assert_eq!(s, "1M");
-
-        s.clear();
-        format_tokens(1_234_567, &mut s);
-        assert_eq!(s, "1.2M");
-
-        s.clear();
-        format_tokens(9_950_000, &mut s);
-        assert_eq!(s, "10M");
-
-        s.clear();
-        format_tokens(2_000_000, &mut s);
-        assert_eq!(s, "2M");
-
-        s.clear();
-        format_tokens(12_345_678, &mut s);
-        assert_eq!(s, "12M");
-
-        s.clear();
-        format_tokens(999_499_999, &mut s);
-        assert_eq!(s, "999M");
-
-        s.clear();
-        format_tokens(999_500_000, &mut s);
-        assert_eq!(s, "1B");
-
-        s.clear();
-        format_tokens(999_999_999, &mut s);
-        assert_eq!(s, "1B");
-
-        s.clear();
-        format_tokens(1_000_000_000, &mut s);
-        assert_eq!(s, "1B");
-
-        s.clear();
-        format_tokens(1_338_000_000, &mut s);
-        assert_eq!(s, "1.3B");
-
-        s.clear();
-        format_tokens(2_550_000_000, &mut s);
-        assert_eq!(s, "2.6B");
-
-        s.clear();
-        format_tokens(9_950_000_000, &mut s);
-        assert_eq!(s, "10B");
-
-        s.clear();
-        format_tokens(10_000_000_000, &mut s);
-        assert_eq!(s, "10B");
-
-        s.clear();
-        format_tokens(1_234_500_000_000, &mut s);
-        assert_eq!(s, "1,235B");
+        assert_eq!(format_tokens_string(999), "999");
+        assert_eq!(format_tokens_string(1_000), "1K");
+        assert_eq!(format_tokens_string(1_500), "1.5K");
+        assert_eq!(format_tokens_string(1_950), "2K");
+        assert_eq!(format_tokens_string(9_950), "10K");
+        assert_eq!(format_tokens_string(10_499), "10K");
+        assert_eq!(format_tokens_string(10_500), "11K");
+        assert_eq!(format_tokens_string(512_000), "512K");
+        assert_eq!(format_tokens_string(999_499), "999K");
+        assert_eq!(format_tokens_string(999_500), "1M");
+        assert_eq!(format_tokens_string(999_999), "1M");
+        assert_eq!(format_tokens_string(1_000_000), "1M");
+        assert_eq!(format_tokens_string(1_048_576), "1M");
+        assert_eq!(format_tokens_string(1_234_567), "1.2M");
+        assert_eq!(format_tokens_string(9_950_000), "10M");
+        assert_eq!(format_tokens_string(2_000_000), "2M");
+        assert_eq!(format_tokens_string(12_345_678), "12M");
+        assert_eq!(format_tokens_string(999_499_999), "999M");
+        assert_eq!(format_tokens_string(999_500_000), "1B");
+        assert_eq!(format_tokens_string(999_999_999), "1B");
+        assert_eq!(format_tokens_string(1_000_000_000), "1B");
+        assert_eq!(format_tokens_string(1_338_000_000), "1.3B");
+        assert_eq!(format_tokens_string(2_550_000_000), "2.6B");
+        assert_eq!(format_tokens_string(9_950_000_000), "10B");
+        assert_eq!(format_tokens_string(10_000_000_000), "10B");
+        assert_eq!(format_tokens_string(1_234_500_000_000), "1,235B");
     }
 }

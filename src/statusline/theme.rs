@@ -2,189 +2,71 @@
 
 use crate::config::layout::{GlyphMode, ThemeStyle};
 
-/// 256-color ANSI palette indices for statusline segments and surfaces.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Palette {
-    pub(super) ready: u8,
-    pub(super) thinking: u8,
-    pub(super) working: u8,
-    pub(super) tool: u8,
-    pub(super) review: u8,
-    pub(super) error: u8,
-    pub(super) model: u8,
-    pub(super) dir: u8,
-    pub(super) vcs_clean: u8,
-    pub(super) vcs_dirty: u8,
-    pub(super) ctx_ok: u8,
-    pub(super) ctx_warn: u8,
-    pub(super) ctx_crit: u8,
-    pub(super) cache: u8,
-    pub(super) speed_ok: u8,
-    pub(super) speed_slow: u8,
-    pub(super) cost: u8,
-    pub(super) muted: u8,
-    pub(super) sep: u8,
-    pub(super) pill_bg: u8,
-    pub(super) pl_bg_a: u8,
-    pub(super) pl_bg_b: u8,
-    pub(super) pl_accent_fg: u8,
+macro_rules! table_struct {
+    ($(#[$doc:meta])* $vis:vis struct $name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy)]
+        $vis struct $name {
+            $($vis $field: $ty,)+
+        }
+
+        impl $name {
+            #[expect(
+                clippy::too_many_arguments,
+                reason = "positional const constructor for static palette and glyph tables"
+            )]
+            const fn new($($field: $ty),+) -> Self {
+                Self { $($field),+ }
+            }
+        }
+    };
 }
 
-const PALETTE_DEFAULT: Palette = Palette {
-    ready: 78,
-    thinking: 220,
-    working: 81,
-    tool: 177,
-    review: 141,
-    error: 203,
-    model: 183,
-    dir: 117,
-    vcs_clean: 75,
-    vcs_dirty: 203,
-    ctx_ok: 78,
-    ctx_warn: 220,
-    ctx_crit: 203,
-    cache: 111,
-    speed_ok: 80,
-    speed_slow: 214,
-    cost: 150,
-    muted: 245,
-    sep: 240,
-    pill_bg: 236,
-    pl_bg_a: 237,
-    pl_bg_b: 235,
-    pl_accent_fg: 232,
-};
+table_struct! {
+    /// 256-color ANSI palette indices for statusline segments and surfaces.
+    ///
+    /// Semantic aliases: `ready` = ok, `thinking` = warn, `error` = crit / `vcs_dirty`.
+    pub(super) struct Palette {
+        ready: u8,
+        thinking: u8,
+        working: u8,
+        tool: u8,
+        review: u8,
+        error: u8,
+        model: u8,
+        dir: u8,
+        vcs_clean: u8,
+        cache: u8,
+        speed_ok: u8,
+        speed_slow: u8,
+        cost: u8,
+        muted: u8,
+        sep: u8,
+        pill_bg: u8,
+        pl_bg_a: u8,
+        pl_bg_b: u8,
+        pl_accent_fg: u8,
+    }
+}
 
-const PALETTE_NORD: Palette = Palette {
-    ready: 108,
-    thinking: 222,
-    working: 110,
-    tool: 139,
-    review: 139,
-    error: 174,
-    model: 110,
-    dir: 109,
-    vcs_clean: 74,
-    vcs_dirty: 174,
-    ctx_ok: 108,
-    ctx_warn: 222,
-    ctx_crit: 174,
-    cache: 110,
-    speed_ok: 109,
-    speed_slow: 215,
-    cost: 151,
-    muted: 244,
-    sep: 239,
-    pill_bg: 236,
-    pl_bg_a: 238,
-    pl_bg_b: 235,
-    pl_accent_fg: 233,
-};
-
-const PALETTE_CATPPUCCIN: Palette = Palette {
-    ready: 114,
-    thinking: 223,
-    working: 117,
-    tool: 183,
-    review: 183,
-    error: 210,
-    model: 183,
-    dir: 117,
-    vcs_clean: 111,
-    vcs_dirty: 210,
-    ctx_ok: 114,
-    ctx_warn: 223,
-    ctx_crit: 210,
-    cache: 147,
-    speed_ok: 116,
-    speed_slow: 216,
-    cost: 151,
-    muted: 245,
-    sep: 240,
-    pill_bg: 237,
-    pl_bg_a: 238,
-    pl_bg_b: 236,
-    pl_accent_fg: 232,
-};
-
-const PALETTE_TOKYO_NIGHT: Palette = Palette {
-    ready: 114,
-    thinking: 221,
-    working: 111,
-    tool: 141,
-    review: 183,
-    error: 204,
-    model: 147,
-    dir: 110,
-    vcs_clean: 111,
-    vcs_dirty: 204,
-    ctx_ok: 114,
-    ctx_warn: 221,
-    ctx_crit: 204,
-    cache: 117,
-    speed_ok: 80,
-    speed_slow: 215,
-    cost: 150,
-    muted: 244,
-    sep: 239,
-    pill_bg: 235,
-    pl_bg_a: 236,
-    pl_bg_b: 234,
-    pl_accent_fg: 232,
-};
-
-const PALETTE_GRUVBOX: Palette = Palette {
-    ready: 142,
-    thinking: 214,
-    working: 108,
-    tool: 175,
-    review: 175,
-    error: 167,
-    model: 175,
-    dir: 109,
-    vcs_clean: 109,
-    vcs_dirty: 167,
-    ctx_ok: 142,
-    ctx_warn: 214,
-    ctx_crit: 167,
-    cache: 108,
-    speed_ok: 142,
-    speed_slow: 208,
-    cost: 142,
-    muted: 245,
-    sep: 240,
-    pill_bg: 236,
-    pl_bg_a: 237,
-    pl_bg_b: 235,
-    pl_accent_fg: 234,
-};
-
-const PALETTE_LIGHT: Palette = Palette {
-    ready: 28,
-    thinking: 130,
-    working: 25,
-    tool: 90,
-    review: 91,
-    error: 160,
-    model: 54,
-    dir: 24,
-    vcs_clean: 25,
-    vcs_dirty: 160,
-    ctx_ok: 28,
-    ctx_warn: 130,
-    ctx_crit: 160,
-    cache: 31,
-    speed_ok: 29,
-    speed_slow: 166,
-    cost: 28,
-    muted: 242,
-    sep: 248,
-    pill_bg: 254,
-    pl_bg_a: 254,
-    pl_bg_b: 252,
-    pl_accent_fg: 255,
-};
+const PALETTE_DEFAULT: Palette = Palette::new(
+    78, 220, 81, 177, 141, 203, 183, 117, 75, 111, 80, 214, 150, 245, 240, 236, 237, 235, 232,
+);
+const PALETTE_NORD: Palette = Palette::new(
+    108, 222, 110, 139, 139, 174, 110, 109, 74, 110, 109, 215, 151, 244, 239, 236, 238, 235, 233,
+);
+const PALETTE_CATPPUCCIN: Palette = Palette::new(
+    114, 223, 117, 183, 183, 210, 183, 117, 111, 147, 116, 216, 151, 245, 240, 237, 238, 236, 232,
+);
+const PALETTE_TOKYO_NIGHT: Palette = Palette::new(
+    114, 221, 111, 141, 183, 204, 147, 110, 111, 117, 80, 215, 150, 244, 239, 235, 236, 234, 232,
+);
+const PALETTE_GRUVBOX: Palette = Palette::new(
+    142, 214, 108, 175, 175, 167, 175, 109, 109, 108, 142, 208, 142, 245, 240, 236, 237, 235, 234,
+);
+const PALETTE_LIGHT: Palette = Palette::new(
+    28, 130, 25, 90, 91, 160, 54, 24, 25, 31, 29, 166, 28, 242, 248, 254, 254, 252, 255,
+);
 
 /// Returns the static 256-color palette for `theme`.
 ///
@@ -201,95 +83,98 @@ pub(super) const fn palette_for(theme: ThemeStyle) -> &'static Palette {
     }
 }
 
-/// Glyph set selected by [`GlyphMode`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct GlyphSet {
-    pub(super) ready: &'static str,
-    pub(super) thinking: &'static str,
-    pub(super) working: &'static str,
-    pub(super) tool: &'static str,
-    pub(super) review: &'static str,
-    pub(super) error: &'static str,
-    pub(super) other: &'static str,
-    pub(super) dir: &'static str,
-    pub(super) branch: &'static str,
-    pub(super) cache_label: &'static str,
-    pub(super) cache_read: &'static str,
-    pub(super) reset: &'static str,
-    pub(super) speed: &'static str,
-    pub(super) ttft: &'static str,
-    pub(super) mode: &'static str,
-    pub(super) ellipsis: &'static str,
-    pub(super) bar_chars: [char; 5],
-    pub(super) pl_right: &'static str,
-    pub(super) pill_caps: Option<(&'static str, &'static str)>,
+table_struct! {
+    /// Glyph set selected by [`GlyphMode`].
+    pub(super) struct GlyphSet {
+        ready: &'static str,
+        thinking: &'static str,
+        working: &'static str,
+        tool: &'static str,
+        review: &'static str,
+        error: &'static str,
+        other: &'static str,
+        dir: &'static str,
+        branch: &'static str,
+        cache_label: &'static str,
+        cache_read: &'static str,
+        reset: &'static str,
+        speed: &'static str,
+        ttft: &'static str,
+        mode: &'static str,
+        ellipsis: &'static str,
+        bar_chars: [char; 5],
+        pl_right: &'static str,
+        pill_caps: Option<(&'static str, &'static str)>,
+    }
 }
 
-const GLYPHS_UNICODE: GlyphSet = GlyphSet {
-    ready: "●",
-    thinking: "◆",
-    working: "⚙",
-    tool: "✦",
-    review: "◎",
-    error: "✖",
-    other: "◌",
-    dir: "⌂",
-    branch: "⎇",
-    cache_label: "◈ cache",
-    cache_read: "↻",
-    reset: "↻",
-    speed: "⚡",
-    ttft: "⏱",
-    mode: "◇",
-    ellipsis: "…",
-    bar_chars: ['█', '▓', '▒', '░', '·'],
-    pl_right: "\u{e0b0}",
-    pill_caps: None,
-};
+const UNICODE_BAR: [char; 5] = ['█', '▓', '▒', '░', '·'];
 
-const GLYPHS_NERD: GlyphSet = GlyphSet {
-    ready: "\u{f111}",
-    thinking: "\u{f0eb}",
-    working: "\u{f085}",
-    tool: "\u{f0ad}",
-    review: "\u{f06e}",
-    error: "\u{f057}",
-    other: "\u{f254}",
-    dir: "\u{f07c}",
-    branch: "\u{e0a0}",
-    cache_label: "\u{f1c0} cache",
-    cache_read: "\u{f021}",
-    reset: "\u{f021}",
-    speed: "\u{f0e7}",
-    ttft: "\u{f017}",
-    mode: "\u{f0e8}",
-    ellipsis: "…",
-    bar_chars: ['█', '▓', '▒', '░', '·'],
-    pl_right: "\u{e0b0}",
-    pill_caps: Some(("\u{e0b6}", "\u{e0b4}")),
-};
+const GLYPHS_UNICODE: GlyphSet = GlyphSet::new(
+    "●",
+    "◆",
+    "⚙",
+    "✦",
+    "◎",
+    "✖",
+    "◌",
+    "⌂",
+    "⎇",
+    "◈ cache",
+    "↻",
+    "↻",
+    "⚡",
+    "⏱",
+    "◇",
+    "…",
+    UNICODE_BAR,
+    "\u{e0b0}",
+    None,
+);
 
-const GLYPHS_ASCII: GlyphSet = GlyphSet {
-    ready: "*",
-    thinking: "~",
-    working: ">",
-    tool: "#",
-    review: "@",
-    error: "!",
-    other: ".",
-    dir: "dir:",
-    branch: "git:",
-    cache_label: "cache",
-    cache_read: "cr:",
-    reset: "r:",
-    speed: "spd",
-    ttft: "ttft",
-    mode: "mode:",
-    ellipsis: "..",
-    bar_chars: ['#', '=', '-', '.', '.'],
-    pl_right: ">",
-    pill_caps: None,
-};
+const GLYPHS_NERD: GlyphSet = GlyphSet::new(
+    "\u{f111}",
+    "\u{f0eb}",
+    "\u{f085}",
+    "\u{f0ad}",
+    "\u{f06e}",
+    "\u{f057}",
+    "\u{f254}",
+    "\u{f07c}",
+    "\u{e0a0}",
+    "\u{f1c0} cache",
+    "\u{f021}",
+    "\u{f021}",
+    "\u{f0e7}",
+    "\u{f017}",
+    "\u{f0e8}",
+    "…",
+    UNICODE_BAR,
+    "\u{e0b0}",
+    Some(("\u{e0b6}", "\u{e0b4}")),
+);
+
+const GLYPHS_ASCII: GlyphSet = GlyphSet::new(
+    "*",
+    "~",
+    ">",
+    "#",
+    "@",
+    "!",
+    ".",
+    "dir:",
+    "git:",
+    "cache",
+    "cr:",
+    "r:",
+    "spd",
+    "ttft",
+    "mode:",
+    "..",
+    ['#', '=', '-', '.', '.'],
+    ">",
+    None,
+);
 
 /// Returns the static glyph table for `mode`.
 pub(super) const fn glyphs_for(mode: GlyphMode) -> &'static GlyphSet {

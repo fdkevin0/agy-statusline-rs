@@ -87,18 +87,16 @@ impl TimeZoneSpec {
 
     /// Formats the timezone offset at `unix_secs` as `UTC`, `UTC+HH:MM`, or `UTC-HH:MM`.
     pub(crate) fn format_offset_at(&self, unix_secs: i64) -> String {
-        let secs =
-            Timestamp::from_second(unix_secs).map_or(0, |ts| self.inner.to_offset(ts).seconds());
-        if secs == 0 {
+        let Ok(offset) = Timestamp::from_second(unix_secs).map(|ts| self.inner.to_offset(ts))
+        else {
             return "UTC".to_string();
-        }
-        let sign = if secs < 0 { '-' } else { '+' };
-        let abs = secs.unsigned_abs();
-        let (hours, mins, rem_secs) = (abs / 3_600, (abs % 3_600) / 60, abs % 60);
-        if rem_secs == 0 {
-            format!("UTC{sign}{hours:02}:{mins:02}")
+        };
+        if offset == Offset::UTC {
+            "UTC".to_string()
+        } else if offset.seconds() % 3_600 == 0 {
+            format!("UTC{offset}:00")
         } else {
-            format!("UTC{sign}{hours:02}:{mins:02}:{rem_secs:02}")
+            format!("UTC{offset}")
         }
     }
 
@@ -122,15 +120,7 @@ impl TimeZoneSpec {
             },
             |ts| {
                 let dt = self.inner.to_datetime(ts);
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                    dt.year(),
-                    dt.month(),
-                    dt.day(),
-                    dt.hour(),
-                    dt.minute(),
-                    dt.second()
-                )
+                format!("{} {}", dt.date(), dt.time())
             },
         )
     }
@@ -169,6 +159,18 @@ mod tests {
         let ts_utc_17 = parse_rfc3339_unix_secs("2026-11-17T20:00:00Z").unwrap();
         assert_eq!(shanghai.format_offset_at(ts_utc_17), "UTC+08:00");
         assert_eq!(format_day(shanghai.local_day(ts_utc_17)), "2026-11-18");
+        assert_eq!(
+            shanghai.local_datetime_string(ts_utc_17),
+            "2026-11-18 04:00:00"
+        );
+        assert_eq!(
+            TimeZoneSpec::fixed_offset(5 * 3_600 + 30 * 60).format_offset_at(ts_utc_17),
+            "UTC+05:30"
+        );
+        assert_eq!(
+            TimeZoneSpec::fixed_offset(3_661).format_offset_at(ts_utc_17),
+            "UTC+01:01:01"
+        );
 
         assert_eq!(TimeZoneSpec::utc().format_offset_at(ts_utc_17), "UTC");
         assert_eq!(

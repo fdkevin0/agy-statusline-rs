@@ -6,6 +6,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::layout::impl_cycle_enum;
+
 /// Active additive aggregation metric for daily usage, heatmap, KPIs, and model rankings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum StatsMetric {
@@ -17,56 +19,32 @@ pub enum StatsMetric {
     Turns,
 }
 
-impl StatsMetric {
-    /// All 5 metrics in canonical shortcut key (`1`–`5`) order.
-    pub const ALL: &'static [Self] = &[
-        Self::Total,
-        Self::Cost,
-        Self::InputOutput,
-        Self::Output,
-        Self::Turns,
-    ];
+impl_cycle_enum!(StatsMetric, pub ALL => [Total, Cost, InputOutput, Output, Turns]);
 
-    /// Cycles forward (`dir = 1`) or backward (`dir = -1`) across [`Self::ALL`].
-    #[must_use]
-    pub fn step(self, dir: isize) -> Self {
-        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as isize;
-        let len = Self::ALL.len() as isize;
-        let next = (idx + dir.rem_euclid(len)).rem_euclid(len) as usize;
-        Self::ALL[next]
+impl StatsMetric {
+    const fn meta(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Total => ("total", "Total", "Tot"),
+            Self::Cost => ("cost", "Cost ($)", "Cost"),
+            Self::InputOutput => ("io", "In+Out", "I+O"),
+            Self::Output => ("output", "Output", "Out"),
+            Self::Turns => ("turns", "Turns", "Trn"),
+        }
     }
 
     /// Canonical CLI/config slug.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Total => "total",
-            Self::Cost => "cost",
-            Self::InputOutput => "io",
-            Self::Output => "output",
-            Self::Turns => "turns",
-        }
+        self.meta().0
     }
 
     /// Concise display label shown in pills, table headers, and pane titles.
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Total => "Total",
-            Self::Cost => "Cost ($)",
-            Self::InputOutput => "In+Out",
-            Self::Output => "Output",
-            Self::Turns => "Turns",
-        }
+        self.meta().1
     }
 
     /// Ultra-short label for narrow terminals.
     pub const fn compact_label(self) -> &'static str {
-        match self {
-            Self::Total => "Tot",
-            Self::Cost => "Cost",
-            Self::InputOutput => "I+O",
-            Self::Output => "Out",
-            Self::Turns => "Trn",
-        }
+        self.meta().2
     }
 }
 
@@ -96,7 +74,7 @@ impl FromStr for StatsMetric {
 
 impl Serialize for StatsMetric {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -170,151 +148,150 @@ impl FromStr for SortDir {
     }
 }
 
-/// Sortable column in the single-conversation Turns table.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum TurnSortField {
-    #[default]
-    Turn,
-    Time,
-    Model,
-    Context,
-    Input,
-    Cache,
-    Output,
-    CacheHit,
-    Speed,
-    Ttft,
-    Cost,
+/// Column metadata shared by [`TableSort`] field enums.
+pub trait SortField: Copy + Eq + Default + fmt::Display + FromStr<Err = String> {
+    /// Natural initial sort direction when selecting this column.
+    fn default_dir(self) -> SortDir;
+    /// Column header text shown in the interactive table.
+    fn header_label(self) -> &'static str;
 }
 
-impl TurnSortField {
-    /// Natural initial sort direction when switching to this column.
-    pub const fn default_dir(self) -> SortDir {
-        match self {
-            Self::Turn | Self::Time | Self::Model | Self::CacheHit => SortDir::Asc,
-            Self::Context
-            | Self::Input
-            | Self::Cache
-            | Self::Output
-            | Self::Speed
-            | Self::Ttft
-            | Self::Cost => SortDir::Desc,
-        }
-    }
+/// Active sort column and direction for an interactive table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableSort<F> {
+    pub field: F,
+    pub dir: SortDir,
+}
 
-    /// Canonical config/CLI slug.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Turn => "turn",
-            Self::Time => "time",
-            Self::Model => "model",
-            Self::Context => "ctx",
-            Self::Input => "input",
-            Self::Cache => "cache",
-            Self::Output => "output",
-            Self::CacheHit => "cache_hit",
-            Self::Speed => "speed",
-            Self::Ttft => "ttft",
-            Self::Cost => "cost",
-        }
-    }
-
-    /// Column header text shown in the Turns table.
-    pub const fn header_label(self) -> &'static str {
-        match self {
-            Self::Turn => "#",
-            Self::Time => "Time",
-            Self::Model => "Model",
-            Self::Context => "Ctx",
-            Self::Input => "Input",
-            Self::Cache => "Cache",
-            Self::Output => "Out",
-            Self::CacheHit => "Hit%",
-            Self::Speed => "tok/s",
-            Self::Ttft => "TTFT",
-            Self::Cost => "Cost",
+impl<F: SortField> Default for TableSort<F> {
+    fn default() -> Self {
+        let field = F::default();
+        Self {
+            field,
+            dir: field.default_dir(),
         }
     }
 }
 
-impl fmt::Display for TurnSortField {
+impl<F: SortField> TableSort<F> {
+    /// Selects `field` with its natural direction, or toggles direction if already active.
+    #[must_use]
+    pub fn click(self, field: F) -> Self {
+        Self {
+            field,
+            dir: if self.field == field {
+                self.dir.toggle()
+            } else {
+                field.default_dir()
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn toggle_dir(self) -> Self {
+        Self {
+            field: self.field,
+            dir: self.dir.toggle(),
+        }
+    }
+
+    pub fn label(self, ascii: bool) -> String {
+        format!("{} {}", self.field.header_label(), self.dir.arrow(ascii))
+    }
+}
+
+impl<F: fmt::Display> fmt::Display for TableSort<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        write!(f, "{}:{}", self.field, self.dir)
     }
 }
 
-impl FromStr for TurnSortField {
+impl<F: SortField> FromStr for TableSort<F> {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "turn" | "index" | "#" => Ok(Self::Turn),
-            "time" => Ok(Self::Time),
-            "model" => Ok(Self::Model),
-            "ctx" | "context" => Ok(Self::Context),
-            "input" => Ok(Self::Input),
-            "cache" => Ok(Self::Cache),
-            "output" | "out" => Ok(Self::Output),
-            "cache_hit" | "hit" => Ok(Self::CacheHit),
-            "speed" | "tok/s" => Ok(Self::Speed),
-            "ttft" => Ok(Self::Ttft),
-            "cost" => Ok(Self::Cost),
-            _ => Err(format!("unknown turn sort field '{raw}'")),
-        }
+        let trimmed = raw.trim();
+        let (field_raw, dir_raw) = trimmed
+            .split_once(':')
+            .map_or((trimmed, None), |(f, d)| (f, Some(d)));
+        let field = field_raw.parse::<F>()?;
+        let dir = match dir_raw {
+            Some(d) => d.parse::<SortDir>()?,
+            None => field.default_dir(),
+        };
+        Ok(Self { field, dir })
     }
 }
 
-macro_rules! impl_table_sort {
-    ($(#[$doc:meta])* $name:ident, $field_ty:ty, $default_field:expr, $default_dir:expr) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct $name {
-            pub field: $field_ty,
-            pub dir: SortDir,
-        }
+impl<F: fmt::Display> Serialize for TableSort<F> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
 
-        impl Default for $name {
-            fn default() -> Self {
-                Self {
-                    field: $default_field,
-                    dir: $default_dir,
-                }
-            }
+impl<'de, F: SortField> Deserialize<'de> for TableSort<F> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+macro_rules! define_sort_fields {
+    (
+        $(#[$doc:meta])*
+        pub enum $name:ident ($err_kind:literal) {
+            $(
+                $(#[$vmeta:meta])*
+                $variant:ident => $slug:literal $(| $alias:literal)*, $header:literal, $dir:ident
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $(
+                $(#[$vmeta])*
+                $variant,
+            )+
         }
 
         impl $name {
-            /// Selects `field` with its natural direction, or toggles direction if already active.
-            #[must_use]
-            pub const fn click(self, field: $field_ty) -> Self {
-                if self.field as u8 == field as u8 {
-                    Self {
-                        field,
-                        dir: self.dir.toggle(),
-                    }
-                } else {
-                    Self {
-                        field,
-                        dir: field.default_dir(),
-                    }
+            /// Natural initial sort direction when switching to this column.
+            pub const fn default_dir(self) -> SortDir {
+                match self {
+                    $(Self::$variant => SortDir::$dir,)+
                 }
             }
 
-            #[must_use]
-            pub const fn toggle_dir(self) -> Self {
-                Self {
-                    field: self.field,
-                    dir: self.dir.toggle(),
+            /// Canonical config/CLI slug.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $slug,)+
                 }
             }
 
-            pub fn label(self, ascii: bool) -> String {
-                format!("{} {}", self.field.header_label(), self.dir.arrow(ascii))
+            /// Column header text shown in the table.
+            pub const fn header_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $header,)+
+                }
+            }
+        }
+
+        impl SortField for $name {
+            fn default_dir(self) -> SortDir {
+                self.default_dir()
+            }
+
+            fn header_label(self) -> &'static str {
+                self.header_label()
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}:{}", self.field, self.dir)
+                f.write_str(self.as_str())
             }
         }
 
@@ -322,147 +299,57 @@ macro_rules! impl_table_sort {
             type Err = String;
 
             fn from_str(raw: &str) -> Result<Self, Self::Err> {
-                let trimmed = raw.trim();
-                let (field_raw, dir_raw) = match trimmed.split_once(':') {
-                    Some((f, d)) => (f, Some(d)),
-                    None => (trimmed, None),
-                };
-                let field = field_raw.parse::<$field_ty>()?;
-                let dir = match dir_raw {
-                    Some(d) => d.parse::<SortDir>()?,
-                    None => field.default_dir(),
-                };
-                Ok(Self { field, dir })
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.to_string())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                String::deserialize(deserializer)?
-                    .parse()
-                    .map_err(serde::de::Error::custom)
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    $($slug $(| $alias)* => Ok(Self::$variant),)+
+                    _ => Err(format!("unknown {} '{raw}'", $err_kind)),
+                }
             }
         }
     };
 }
 
-impl_table_sort!(
-    /// Active sort column and direction for the single-conversation Turns table (defaults to `# ↑`).
-    TurnSort,
-    TurnSortField,
-    TurnSortField::Turn,
-    SortDir::Asc
-);
-
-/// Sortable column in the historical conversations list table.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum ConversationSortField {
-    #[default]
-    Modified,
-    Id,
-    Title,
-    Model,
-    Workspace,
-    Turns,
-    Tokens,
-    CacheHit,
-    Cost,
-    Duration,
-    Subagents,
-    Source,
-}
-
-impl ConversationSortField {
-    pub const fn default_dir(self) -> SortDir {
-        match self {
-            Self::Modified
-            | Self::Turns
-            | Self::Tokens
-            | Self::CacheHit
-            | Self::Cost
-            | Self::Duration
-            | Self::Subagents => SortDir::Desc,
-            Self::Id | Self::Title | Self::Model | Self::Workspace | Self::Source => SortDir::Asc,
-        }
-    }
-
-    /// Canonical config/CLI slug.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Modified => "modified",
-            Self::Id => "id",
-            Self::Title => "title",
-            Self::Model => "model",
-            Self::Workspace => "workspace",
-            Self::Turns => "turns",
-            Self::Tokens => "tokens",
-            Self::CacheHit => "cache_hit",
-            Self::Cost => "cost",
-            Self::Duration => "duration",
-            Self::Subagents => "subagents",
-            Self::Source => "source",
-        }
-    }
-
-    pub const fn header_label(self) -> &'static str {
-        match self {
-            Self::Modified => "Modified",
-            Self::Id => "ID",
-            Self::Title => "Title",
-            Self::Model => "Model",
-            Self::Workspace => "Workspace",
-            Self::Turns => "Turns",
-            Self::Tokens => "Tokens",
-            Self::CacheHit => "Hit%",
-            Self::Cost => "Cost",
-            Self::Duration => "Dur",
-            Self::Subagents => "Sub",
-            Self::Source => "Src",
-        }
+define_sort_fields! {
+    /// Sortable column in the single-conversation Turns table.
+    pub enum TurnSortField ("turn sort field") {
+        #[default]
+        Turn => "turn" | "index" | "#", "#", Asc,
+        Time => "time", "Time", Asc,
+        Model => "model", "Model", Asc,
+        Context => "ctx" | "context", "Ctx", Desc,
+        Input => "input", "Input", Desc,
+        Cache => "cache", "Cache", Desc,
+        Output => "output" | "out", "Out", Desc,
+        CacheHit => "cache_hit" | "hit", "Hit%", Asc,
+        Speed => "speed" | "tok/s", "tok/s", Desc,
+        Ttft => "ttft", "TTFT", Desc,
+        Cost => "cost", "Cost", Desc,
     }
 }
 
-impl fmt::Display for ConversationSortField {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// Active sort column and direction for the single-conversation Turns table (defaults to `# ↑`).
+pub type TurnSort = TableSort<TurnSortField>;
+
+define_sort_fields! {
+    /// Sortable column in the historical conversations list table.
+    pub enum ConversationSortField ("conversation sort field") {
+        #[default]
+        Modified => "modified" | "time", "Modified", Desc,
+        Id => "id", "ID", Asc,
+        Title => "title", "Title", Asc,
+        Model => "model", "Model", Asc,
+        Workspace => "workspace" | "ws", "Workspace", Asc,
+        Turns => "turns" | "req", "Turns", Desc,
+        Tokens => "tokens" | "tok", "Tokens", Desc,
+        CacheHit => "cache_hit" | "hit" | "cache", "Hit%", Desc,
+        Cost => "cost" | "usd", "Cost", Desc,
+        Duration => "duration" | "dur", "Dur", Desc,
+        Subagents => "subagents" | "sub", "Sub", Desc,
+        Source => "source" | "src", "Src", Asc,
     }
 }
 
-impl FromStr for ConversationSortField {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "modified" | "time" => Ok(Self::Modified),
-            "id" => Ok(Self::Id),
-            "title" => Ok(Self::Title),
-            "model" => Ok(Self::Model),
-            "workspace" | "ws" => Ok(Self::Workspace),
-            "turns" | "req" => Ok(Self::Turns),
-            "tokens" | "tok" => Ok(Self::Tokens),
-            "cache_hit" | "hit" | "cache" => Ok(Self::CacheHit),
-            "cost" | "usd" => Ok(Self::Cost),
-            "duration" | "dur" => Ok(Self::Duration),
-            "subagents" | "sub" => Ok(Self::Subagents),
-            "source" | "src" => Ok(Self::Source),
-            _ => Err(format!("unknown conversation sort field '{raw}'")),
-        }
-    }
-}
-
-impl_table_sort!(
-    /// Active sort column and direction for the conversations picker (defaults to `Modified ↓`).
-    ConversationSort,
-    ConversationSortField,
-    ConversationSortField::Modified,
-    SortDir::Desc
-);
+/// Active sort column and direction for the conversations picker (defaults to `Modified ↓`).
+pub type ConversationSort = TableSort<ConversationSortField>;
 
 /// Persisted interactive TUI preferences shared across `stats` and `conversations`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

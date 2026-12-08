@@ -118,7 +118,7 @@ impl QuotaWindowView {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreditSeverity {
-    /// Balance is comfortably above [`LOW_CREDIT_WARN_THRESHOLD`].
+    /// Balance is comfortably above the low-credit warning threshold (`> 50`).
     #[default]
     Ok,
     /// Balance is in the low-credit warning band (`1..=50`).
@@ -204,22 +204,26 @@ pub(crate) fn format_quota_pct(remaining_pct: f64) -> String {
     }
 }
 
+fn scale_window(n: u64, unit_secs: u64, suffix: char) -> Option<(u64, String)> {
+    (n > 0)
+        .then(|| {
+            n.checked_mul(unit_secs)
+                .map(|s| (s, format!("{n}{suffix}")))
+        })
+        .flatten()
+}
+
 pub(crate) fn parse_window_token(token: &str) -> Option<(u64, String)> {
     match token {
-        "hourly" | "hour" => return Some((SECS_PER_HOUR, "1h".to_string())),
-        "daily" | "day" => return Some((SECS_PER_DAY, "1d".to_string())),
-        "weekly" | "week" => return Some((SECS_PER_WEEK, "7d".to_string())),
-        "monthly" | "month" => return Some((SECS_PER_MONTH, "mo".to_string())),
+        "hourly" | "hour" => return Some((SECS_PER_HOUR, "1h".into())),
+        "daily" | "day" => return Some((SECS_PER_DAY, "1d".into())),
+        "weekly" | "week" => return Some((SECS_PER_WEEK, "7d".into())),
+        "monthly" | "month" => return Some((SECS_PER_MONTH, "mo".into())),
         _ => {}
     }
-    if let Some(num) = token.strip_suffix('h') {
-        if let Some(n) = num.parse::<u64>().ok().filter(|&n| n > 0) {
-            return n.checked_mul(SECS_PER_HOUR).map(|s| (s, format!("{n}h")));
-        }
-    }
-    if let Some(num) = token.strip_suffix('d') {
-        if let Some(n) = num.parse::<u64>().ok().filter(|&n| n > 0) {
-            return n.checked_mul(SECS_PER_DAY).map(|s| (s, format!("{n}d")));
+    for (suffix, unit_secs) in [('h', SECS_PER_HOUR), ('d', SECS_PER_DAY)] {
+        if let Some(n) = token.strip_suffix(suffix).and_then(|s| s.parse().ok()) {
+            return scale_window(n, unit_secs, suffix);
         }
     }
     None
@@ -233,61 +237,49 @@ pub(crate) fn parse_window_tokens_at(
 ) -> Option<(u64, String, usize)> {
     if let (Some(num_tok), Some(unit_tok)) = (tokens.get(idx), tokens.get(idx + 1)) {
         let count = if num_tok == "five" {
-            Some(5u64)
+            Some(5)
         } else {
-            num_tok.parse::<u64>().ok().filter(|&n| n > 0)
+            num_tok.parse().ok()
         };
-        if let Some(n) = count {
-            let pair = match unit_tok.as_str() {
-                "h" | "hr" | "hrs" | "hour" | "hours" => {
-                    n.checked_mul(SECS_PER_HOUR).map(|s| (s, format!("{n}h")))
-                }
-                "d" | "day" | "days" => n.checked_mul(SECS_PER_DAY).map(|s| (s, format!("{n}d"))),
-                _ => None,
-            };
-            if let Some((secs, short)) = pair {
-                return Some((secs, short, 2));
-            }
+        let unit = match unit_tok.as_str() {
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some((SECS_PER_HOUR, 'h')),
+            "d" | "day" | "days" => Some((SECS_PER_DAY, 'd')),
+            _ => None,
+        };
+        if let Some((secs, short)) = count
+            .zip(unit)
+            .and_then(|(n, (u, s))| scale_window(n, u, s))
+        {
+            return Some((secs, short, 2));
         }
     }
     parse_window_token(tokens.get(idx)?).map(|(secs, short)| (secs, short, 1))
 }
 
 fn parse_bucket_descriptor(key: &str) -> Option<BucketDescriptor> {
-    let mut window_info: Option<(u64, String)> = None;
-    let mut is_3p = false;
-    let mut non_3p_tokens = Vec::new();
+    let (mut window_info, mut is_3p, mut rest) = (None, false, Vec::new());
     let tokens = tokenize_alnum_lower(key);
     let mut i = 0;
-
     while i < tokens.len() {
         if let Some((secs, short, consumed)) = parse_window_tokens_at(&tokens, i) {
-            if window_info.is_none() {
-                window_info = Some((secs, short));
-            }
+            window_info.get_or_insert((secs, short));
             i += consumed;
             continue;
         }
         let tok = &tokens[i];
-        if STRUCTURAL_NOISE_TOKENS.contains(&tok.as_str()) {
-            i += 1;
-            continue;
-        }
         if tok == "3p" {
             is_3p = true;
-            i += 1;
-            continue;
+        } else if !STRUCTURAL_NOISE_TOKENS.contains(&tok.as_str()) {
+            rest.push(tok.clone());
         }
-        non_3p_tokens.push(tok.clone());
         i += 1;
     }
-
     let (window_secs, win_short) = window_info?;
     let (provider, qualifiers) = if is_3p {
-        (None, non_3p_tokens)
+        (None, rest)
     } else {
-        let mut iter = non_3p_tokens.into_iter();
-        (iter.next(), iter.collect())
+        let mut it = rest.into_iter();
+        (it.next(), it.collect())
     };
     Some(BucketDescriptor {
         window_secs,
@@ -300,46 +292,28 @@ fn parse_bucket_descriptor(key: &str) -> Option<BucketDescriptor> {
 
 fn synthesize_label(desc: &BucketDescriptor) -> String {
     if desc.is_3p {
-        return format!("3p {}", desc.win_short);
-    }
-    if !desc.qualifiers.is_empty() {
+        format!("3p {}", desc.win_short)
+    } else if !desc.qualifiers.is_empty() {
         let joined = desc.qualifiers.join(" ");
         if desc.window_secs >= SECS_PER_DAY {
-            return joined;
+            joined
+        } else {
+            format!("{joined} {}", desc.win_short)
         }
-        return format!("{joined} {}", desc.win_short);
+    } else {
+        desc.win_short.clone()
     }
-    desc.win_short.clone()
 }
 
 fn collect_model_tokens(quota_id: Option<&str>, display_name: Option<&str>) -> BTreeSet<String> {
-    let mut tokens = BTreeSet::new();
-    if let Some(id) = quota_id {
-        tokens.extend(tokenize_alnum_lower(id));
-    }
-    if let Some(name) = display_name {
-        tokens.extend(tokenize_alnum_lower(name));
-    }
+    let mut tokens: BTreeSet<String> = [quota_id, display_name]
+        .into_iter()
+        .flatten()
+        .flat_map(tokenize_alnum_lower)
+        .collect();
     tokens.remove("orchestrator");
     tokens.remove("coordinator");
     tokens
-}
-
-/// Suppresses rolling `now + window_secs` countdowns on untouched 100% buckets so idle ticks
-/// do not render a synthetic full-window countdown.
-fn suppress_untouched_full_reset(
-    remaining_secs: Option<u64>,
-    remaining_frac: Option<f64>,
-    window_secs: u64,
-) -> Option<u64> {
-    let is_untouched_full = remaining_frac.is_some_and(|frac| frac >= UNTOUCHED_FULL_FRAC_MIN)
-        && remaining_secs
-            .is_some_and(|s| s.abs_diff(window_secs) <= UNTOUCHED_WINDOW_TOLERANCE_SECS);
-    if is_untouched_full {
-        None
-    } else {
-        remaining_secs
-    }
 }
 
 fn build_quota_view(
@@ -353,16 +327,16 @@ fn build_quota_view(
     let (capacity, remaining_secs) = match canon.capacity {
         CanonicalBucketCapacity::Fraction(frac) => {
             let remaining_pct = frac * 100.0;
-            let rem_secs = suppress_untouched_full_reset(
-                canon.remaining_reset_secs,
-                Some(frac),
-                desc.window_secs,
-            );
+            // Suppress rolling `now + window_secs` countdowns on untouched 100% buckets.
+            let rem_secs = canon.remaining_reset_secs.filter(|&s| {
+                !(frac >= UNTOUCHED_FULL_FRAC_MIN
+                    && s.abs_diff(desc.window_secs) <= UNTOUCHED_WINDOW_TOLERANCE_SECS)
+            });
             let pace_behind = rem_secs
                 .filter(|&s| s <= desc.window_secs)
                 .is_some_and(|s| {
-                    let time_left_pct = (s as f64) * 100.0 / (desc.window_secs as f64);
-                    (time_left_pct - remaining_pct) > PACE_BEHIND_DELTA_PCT
+                    ((s as f64) * 100.0 / (desc.window_secs as f64) - remaining_pct)
+                        > PACE_BEHIND_DELTA_PCT
                 });
             let burn =
                 bucket_history.map_or_default(|h| h.project_depletion(remaining_pct, rem_secs));
@@ -429,28 +403,10 @@ fn resolve_model_affinity<'a>(
     }
 }
 
-/// Ordered bucket-to-model affinity precedence (higher variants win).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum BucketMatchTier {
-    /// 3p bucket when model identity is absent and qualifiers are unmatched.
-    ThirdPartyMismatch,
-    /// 3p bucket when model identity is absent and qualifiers are empty.
-    ThirdPartyFallback,
-    /// 1p bucket from an unrelated provider when model identity is known.
-    UnrelatedProvider,
-    /// Qualified 1p bucket when model identity is absent.
-    NoModelQualified,
-    /// 1p bucket matching provider with unmatched qualifiers.
-    ProviderPartialQualifier,
-    /// Unqualified 1p bucket with no model identity, or 3p bucket for a 3p model with unmatched qualifiers.
-    GenericOrThirdPartyPartial,
-    /// Unqualified match on active provider, exact qualifier-only match, or unqualified 3p match for a 3p model.
-    ProviderOrThirdPartyExact,
-    /// Exact qualified match on active provider (or qualified 3p match for a 3p model).
-    ExactQualifiedMatch,
-}
-
-type AffinityScore = (BucketMatchTier, usize, isize);
+/// Compact bucket-to-model affinity score `(tier_rank, matched_qualifiers, -unmatched_qualifiers)`.
+/// Higher `tier_rank` wins: 0=3p mismatch, 1=3p fallback, 2=unrelated 1p, 3=no-model qualified,
+/// 4=1p partial qualifier, 5=generic 1p / 3p partial, 6=exact provider/3p, 7=exact qualified.
+type AffinityScore = (u8, usize, isize);
 
 fn score_bucket(
     desc: &BucketDescriptor,
@@ -464,56 +420,33 @@ fn score_bucket(
         .count();
     let unmatched_q = desc.qualifiers.len() - matched_q;
 
-    let tier = match (desc.is_3p, affinity) {
+    let rank = match (desc.is_3p, affinity) {
         // Known 1p models never cross-match 3p pools when their 1p buckets are disabled.
         (true, ModelAffinity::KnownProvider(_)) => return None,
-        (true, ModelAffinity::ThirdParty) => {
-            if unmatched_q == 0 && matched_q > 0 {
-                BucketMatchTier::ExactQualifiedMatch
-            } else if unmatched_q == 0 {
-                BucketMatchTier::ProviderOrThirdPartyExact
-            } else {
-                BucketMatchTier::GenericOrThirdPartyPartial
-            }
-        }
-        (true, ModelAffinity::Unknown) => {
-            if unmatched_q == 0 {
-                BucketMatchTier::ThirdPartyFallback
-            } else {
-                BucketMatchTier::ThirdPartyMismatch
-            }
-        }
+        (true, ModelAffinity::ThirdParty) if unmatched_q == 0 && matched_q > 0 => 7,
+        (true, ModelAffinity::ThirdParty) if unmatched_q == 0 => 6,
+        (true, ModelAffinity::ThirdParty) => 5,
+        (true, ModelAffinity::Unknown) => u8::from(unmatched_q == 0),
         (false, ModelAffinity::KnownProvider(providers)) => {
-            let provider_matched = desc
+            let prov = desc
                 .provider
                 .as_ref()
                 .is_some_and(|p| providers.contains(p));
-            if provider_matched && unmatched_q == 0 && matched_q > 0 {
-                BucketMatchTier::ExactQualifiedMatch
-            } else if unmatched_q == 0 && (provider_matched || matched_q > 0) {
-                BucketMatchTier::ProviderOrThirdPartyExact
-            } else if provider_matched {
-                BucketMatchTier::ProviderPartialQualifier
+            if prov && unmatched_q == 0 && matched_q > 0 {
+                7
+            } else if unmatched_q == 0 && (prov || matched_q > 0) {
+                6
+            } else if prov {
+                4
             } else {
-                BucketMatchTier::UnrelatedProvider
+                2
             }
         }
-        (false, ModelAffinity::ThirdParty) => BucketMatchTier::UnrelatedProvider,
-        (false, ModelAffinity::Unknown) => {
-            if unmatched_q == 0 {
-                BucketMatchTier::GenericOrThirdPartyPartial
-            } else {
-                BucketMatchTier::NoModelQualified
-            }
-        }
+        (false, ModelAffinity::ThirdParty) => 2,
+        (false, ModelAffinity::Unknown) if unmatched_q == 0 => 5,
+        (false, ModelAffinity::Unknown) => 3,
     };
-
-    Some((tier, matched_q, -(unmatched_q as isize)))
-}
-
-struct Candidate {
-    score: AffinityScore,
-    view: QuotaWindowView,
+    Some((rank, matched_q, -(unmatched_q as isize)))
 }
 
 fn is_tighter_view(cand_view: &QuotaWindowView, cur_view: &QuotaWindowView) -> bool {
@@ -532,42 +465,39 @@ fn is_tighter_view(cand_view: &QuotaWindowView, cur_view: &QuotaWindowView) -> b
     }
 }
 
-fn update_best_candidate(slot: &mut Option<Candidate>, cand: Candidate) {
-    let replace = match slot {
-        None => true,
-        Some(cur) => {
-            cand.score > cur.score
-                || (cand.score == cur.score && is_tighter_view(&cand.view, &cur.view))
-        }
-    };
-    if replace {
-        *slot = Some(cand);
-    }
-}
+type WindowSlotPair<S> = (Option<(S, QuotaWindowView)>, Option<(S, QuotaWindowView)>);
 
-fn is_credit_bucket_key(key: &str) -> bool {
-    let tokens = tokenize_alnum_lower(key);
-    tokens
-        .iter()
-        .any(|t| t == "credit" || t == "credits" || t == "prepaid")
-        || is_primary_ai_credits_key(key)
-}
-
-fn format_credit_label(key: &str) -> String {
-    if is_primary_ai_credits_key(key) {
-        return "AI credits".to_string();
-    }
-    let tokens = tokenize_alnum_lower(key);
-    if tokens == ["prompt", "credits"] || tokens == ["prompt", "credit"] {
-        return "Prompt credits".to_string();
-    }
-    if tokens == ["flow", "credits"] || tokens == ["flow", "credit"] {
-        return "Flow credits".to_string();
-    }
-    if tokens.is_empty() {
-        "Credits".to_string()
+fn update_window_slot<S: Ord>(
+    pair: &mut WindowSlotPair<S>,
+    window_secs: u64,
+    score: S,
+    view: QuotaWindowView,
+) {
+    let slot = if window_secs < SECS_PER_DAY {
+        &mut pair.0
     } else {
-        tokens.join(" ")
+        &mut pair.1
+    };
+    let replace = slot.as_ref().is_none_or(|(cur_score, cur_view)| {
+        score > *cur_score || (score == *cur_score && is_tighter_view(&view, cur_view))
+    });
+    if replace {
+        *slot = Some((score, view));
+    }
+}
+
+fn format_credit_label(tokens: &[String]) -> String {
+    match tokens
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["google", "one", "ai"] | ["ai", "credits" | "credit"] => "AI credits".into(),
+        ["prompt", "credits" | "credit"] => "Prompt credits".into(),
+        ["flow", "credits" | "credit"] => "Flow credits".into(),
+        [] => "Credits".into(),
+        _ => tokens.join(" "),
     }
 }
 
@@ -578,35 +508,40 @@ pub(crate) fn resolve_credit_views(
     snapshot_ts: u64,
     now_unix_secs: u64,
 ) -> Vec<CreditView> {
-    let mut credits = Vec::new();
-    for (key, bucket) in quota {
-        if bucket.disabled == Some(true) || parse_bucket_descriptor(key).is_some() {
-            continue;
-        }
-        let known_credit_key = is_credit_bucket_key(key);
-        let amount = match bucket.remaining_amount {
-            Some(amt) => amt,
-            None if known_credit_key && bucket.remaining_fraction.is_none() => 0,
-            None => continue,
-        };
-        if !known_credit_key && bucket.remaining_fraction.is_some() {
-            continue;
-        }
-        let reset_compact = match resolve_bucket_reset(bucket, snapshot_ts, now_unix_secs) {
-            BucketReset::Future { remaining_secs, .. } => {
-                Some(format_duration_compact(remaining_secs))
+    quota
+        .iter()
+        .filter_map(|(key, bucket)| {
+            if bucket.disabled == Some(true) || parse_bucket_descriptor(key).is_some() {
+                return None;
             }
-            BucketReset::Expired | BucketReset::None => None,
-        };
-        credits.push(CreditView {
-            key: key.clone(),
-            label: format_credit_label(key),
-            remaining_amount: amount,
-            reset_compact,
-            severity: classify_credit_severity(amount),
-        });
-    }
-    credits
+            let tokens = tokenize_alnum_lower(key);
+            let known_credit_key = tokens
+                .iter()
+                .any(|t| matches!(t.as_str(), "credit" | "credits" | "prepaid"))
+                || is_primary_ai_credits_key(key);
+            let amount = match bucket.remaining_amount {
+                Some(amt) => amt,
+                None if known_credit_key && bucket.remaining_fraction.is_none() => 0,
+                None => return None,
+            };
+            if !known_credit_key && bucket.remaining_fraction.is_some() {
+                return None;
+            }
+            let reset_compact = match resolve_bucket_reset(bucket, snapshot_ts, now_unix_secs) {
+                BucketReset::Future { remaining_secs, .. } => {
+                    Some(format_duration_compact(remaining_secs))
+                }
+                BucketReset::Expired | BucketReset::None => None,
+            };
+            Some(CreditView {
+                key: key.clone(),
+                label: format_credit_label(&tokens),
+                remaining_amount: amount,
+                reset_compact,
+                severity: classify_credit_severity(amount),
+            })
+        })
+        .collect()
 }
 
 /// Resolves the primary credit view from a quota map, preferring `ai_credits` /
@@ -642,39 +577,48 @@ fn title_case_words(words: &[String]) -> String {
 fn classify_pool_kind(desc: &BucketDescriptor) -> (QuotaPoolKind, String) {
     if desc.is_3p {
         let name = if desc.qualifiers.is_empty() {
-            "Claude/3P".to_string()
+            "Claude/3P".into()
         } else {
             title_case_words(&desc.qualifiers)
         };
-        return (QuotaPoolKind::ThirdParty, name);
-    }
-    if !desc.qualifiers.is_empty() {
-        return (
+        (QuotaPoolKind::ThirdParty, name)
+    } else if !desc.qualifiers.is_empty() {
+        (
             QuotaPoolKind::ProviderQualified,
             title_case_words(&desc.qualifiers),
-        );
-    }
-    if let Some(provider) = desc.provider.as_ref().filter(|p| p.as_str() != "other") {
-        return (
+        )
+    } else if let Some(provider) = desc.provider.as_ref().filter(|p| p.as_str() != "other") {
+        (
             QuotaPoolKind::ProviderBase,
             title_case_words(std::slice::from_ref(provider)),
-        );
-    }
-    (QuotaPoolKind::Other, "Other".to_string())
-}
-
-fn update_tightest_view(slot: &mut Option<QuotaWindowView>, view: QuotaWindowView) {
-    let replace = match slot {
-        None => true,
-        Some(cur) => is_tighter_view(&view, cur),
-    };
-    if replace {
-        *slot = Some(view);
+        )
+    } else {
+        (QuotaPoolKind::Other, "Other".into())
     }
 }
 
-type PoolBucketsMap =
-    BTreeMap<(QuotaPoolKind, String), (Option<QuotaWindowView>, Option<QuotaWindowView>)>;
+fn for_each_active_window<'a>(
+    descriptors: impl IntoIterator<Item = (&'a String, BucketDescriptor, &'a QuotaBucket)>,
+    history: Option<&BTreeMap<String, BucketHistory>>,
+    snapshot_ts: u64,
+    now_unix_secs: u64,
+    mut on_view: impl FnMut(BucketDescriptor, QuotaWindowView),
+) {
+    for (key, desc, bucket) in descriptors {
+        if bucket.disabled == Some(true) {
+            continue;
+        }
+        if let Some(view) = build_quota_view(
+            &desc,
+            bucket,
+            history.and_then(|h| h.get(key)),
+            snapshot_ts,
+            now_unix_secs,
+        ) {
+            on_view(desc, view);
+        }
+    }
+}
 
 /// Summarizes a [`QuotaSnapshot`] using its authoritative `updated_at` timestamp for
 /// relative countdown aging and its sample ring buffers for burn-rate projections.
@@ -695,43 +639,28 @@ pub(crate) fn summarize_quota_pools_with_history(
     snapshot_ts: u64,
     now_unix_secs: u64,
 ) -> QuotaSummary {
-    let mut grouped: PoolBucketsMap = BTreeMap::new();
-
-    for (key, bucket) in quota {
-        if bucket.disabled == Some(true) {
-            continue;
-        }
-        let Some(desc) = parse_bucket_descriptor(key) else {
-            continue;
-        };
-        let bucket_hist = history.and_then(|h| h.get(key));
-        let Some(view) = build_quota_view(&desc, bucket, bucket_hist, snapshot_ts, now_unix_secs)
-        else {
-            continue;
-        };
-        let pool_key = classify_pool_kind(&desc);
-        let entry = grouped.entry(pool_key).or_insert((None, None));
-        if desc.window_secs < SECS_PER_DAY {
-            update_tightest_view(&mut entry.0, view);
-        } else {
-            update_tightest_view(&mut entry.1, view);
-        }
-    }
+    let mut grouped: BTreeMap<(QuotaPoolKind, String), WindowSlotPair<()>> = BTreeMap::new();
+    let descs = quota
+        .iter()
+        .filter_map(|(k, b)| parse_bucket_descriptor(k).map(|d| (k, d, b)));
+    for_each_active_window(descs, history, snapshot_ts, now_unix_secs, |desc, view| {
+        let entry = grouped.entry(classify_pool_kind(&desc)).or_default();
+        update_window_slot(entry, desc.window_secs, (), view);
+    });
 
     let pools = grouped
         .into_iter()
-        .map(
-            |((kind, name), (short_window, long_window))| QuotaPoolSummary {
-                kind,
-                name,
-                short_window,
-                long_window,
-            },
-        )
+        .map(|((kind, name), (short_w, long_w))| QuotaPoolSummary {
+            kind,
+            name,
+            short_window: short_w.map(|((), v)| v),
+            long_window: long_w.map(|((), v)| v),
+        })
         .collect();
-
-    let credits = resolve_credit_views(quota, snapshot_ts, now_unix_secs);
-    QuotaSummary { pools, credits }
+    QuotaSummary {
+        pools,
+        credits: resolve_credit_views(quota, snapshot_ts, now_unix_secs),
+    }
 }
 
 /// Resolves both the active short-window (`< 24h`) and multi-day (`>= 24h`) quota buckets
@@ -745,110 +674,142 @@ pub(crate) fn resolve_quota_views_for_model(
     now_unix_secs: u64,
 ) -> (Option<QuotaWindowView>, Option<QuotaWindowView>) {
     let model_tokens = collect_model_tokens(model_quota_id, model_display_name);
-    let all_descriptors: Vec<(&String, BucketDescriptor, &QuotaBucket)> = quota
+    let all_descriptors: Vec<_> = quota
         .iter()
-        .filter_map(|(key, bucket)| parse_bucket_descriptor(key).map(|desc| (key, desc, bucket)))
+        .filter_map(|(k, b)| parse_bucket_descriptor(k).map(|d| (k, d, b)))
         .collect();
     let affinity = resolve_model_affinity(
         &model_tokens,
         all_descriptors.iter().map(|(_, desc, _)| desc),
     );
 
-    let mut best_short: Option<Candidate> = None;
-    let mut best_multi: Option<Candidate> = None;
-    for (key, desc, bucket) in all_descriptors {
-        if bucket.disabled == Some(true) {
-            continue;
-        }
-        let Some(score) = score_bucket(&desc, &model_tokens, &affinity) else {
-            continue;
-        };
-        let bucket_hist = history.and_then(|h| h.get(key));
-        let Some(view) = build_quota_view(&desc, bucket, bucket_hist, snapshot_ts, now_unix_secs)
-        else {
-            continue;
-        };
-        let cand = Candidate { score, view };
-        if desc.window_secs < SECS_PER_DAY {
-            update_best_candidate(&mut best_short, cand);
-        } else {
-            update_best_candidate(&mut best_multi, cand);
-        }
-    }
-
-    (best_short.map(|c| c.view), best_multi.map(|c| c.view))
+    let mut best: WindowSlotPair<AffinityScore> = (None, None);
+    for_each_active_window(
+        all_descriptors,
+        history,
+        snapshot_ts,
+        now_unix_secs,
+        |desc, view| {
+            if let Some(score) = score_bucket(&desc, &model_tokens, &affinity) {
+                update_window_slot(&mut best, desc.window_secs, score, view);
+            }
+        },
+    );
+    (best.0.map(|(_, v)| v), best.1.map(|(_, v)| v))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn check_desc(raw: &str, secs: u64, short: &str, prov: Option<&str>, is_3p: bool) {
+        let d = parse_bucket_descriptor(raw).unwrap();
+        assert_eq!(
+            (
+                d.window_secs,
+                d.win_short.as_str(),
+                d.provider.as_deref(),
+                d.is_3p
+            ),
+            (secs, short, prov, is_3p),
+            "{raw}"
+        );
+        assert!(d.qualifiers.is_empty(), "qualifiers for {raw}");
+    }
+
+    fn pct_view(remaining_pct: f64, exhausting: bool, reset: &str) -> QuotaWindowView {
+        QuotaWindowView {
+            label: "5h".to_string(),
+            capacity: QuotaCapacity::Percent {
+                remaining_pct,
+                pace_behind: exhausting,
+                burn: BurnProjection::default(),
+                will_exhaust_before_reset: exhausting,
+            },
+            reset_compact: Some(reset.to_string()),
+        }
+    }
+
+    fn cred_view(amount: i64) -> QuotaWindowView {
+        QuotaWindowView {
+            label: "1h".to_string(),
+            capacity: QuotaCapacity::Credits(amount),
+            reset_compact: None,
+        }
+    }
+
+    fn frac_bucket(frac: f64, reset_secs: i64) -> QuotaBucket {
+        QuotaBucket {
+            remaining_fraction: Some(frac),
+            reset_in_seconds: Some(reset_secs),
+            ..Default::default()
+        }
+    }
+
+    fn pct_remaining(cap: QuotaCapacity) -> f64 {
+        match cap {
+            QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct,
+            QuotaCapacity::Credits(amount) => {
+                panic!("expected percent quota capacity, got credits({amount})")
+            }
+        }
+    }
+
     #[test]
     fn parses_hyphen_and_space_numeric_window_labels_without_leaking_qualifiers() {
-        let d_hyphen = parse_bucket_descriptor("gemini-5-hour").unwrap();
-        assert_eq!(d_hyphen.window_secs, 5 * SECS_PER_HOUR);
-        assert_eq!(d_hyphen.win_short, "5h");
-        assert_eq!(d_hyphen.provider.as_deref(), Some("gemini"));
-        assert_eq!(d_hyphen.qualifiers, Vec::<String>::new());
-
-        let d_space = parse_bucket_descriptor("gemini 5 hour").unwrap();
-        assert_eq!(d_space.window_secs, 5 * SECS_PER_HOUR);
-        assert_eq!(d_space.win_short, "5h");
-        assert_eq!(d_space.qualifiers, Vec::<String>::new());
-
-        let d_7day = parse_bucket_descriptor("gemini-7-day").unwrap();
-        assert_eq!(d_7day.window_secs, 7 * SECS_PER_DAY);
-        assert_eq!(d_7day.win_short, "7d");
-        assert_eq!(d_7day.qualifiers, Vec::<String>::new());
-
-        let d_24h = parse_bucket_descriptor("gemini-24-hour").unwrap();
-        assert_eq!(d_24h.window_secs, 24 * SECS_PER_HOUR);
-        assert_eq!(d_24h.win_short, "24h");
-        assert_eq!(d_24h.qualifiers, Vec::<String>::new());
-
-        let d_five = parse_bucket_descriptor("gemini-five-hour").unwrap();
-        assert_eq!(d_five.window_secs, 5 * SECS_PER_HOUR);
-        assert_eq!(d_five.win_short, "5h");
-        assert_eq!(d_five.qualifiers, Vec::<String>::new());
-
-        let d_five_space = parse_bucket_descriptor("3p five hour").unwrap();
-        assert_eq!(d_five_space.window_secs, 5 * SECS_PER_HOUR);
-        assert_eq!(d_five_space.win_short, "5h");
-        assert!(d_five_space.is_3p);
-        assert_eq!(d_five_space.qualifiers, Vec::<String>::new());
+        check_desc(
+            "gemini-5-hour",
+            5 * SECS_PER_HOUR,
+            "5h",
+            Some("gemini"),
+            false,
+        );
+        check_desc(
+            "gemini 5 hour",
+            5 * SECS_PER_HOUR,
+            "5h",
+            Some("gemini"),
+            false,
+        );
+        check_desc(
+            "gemini-7-day",
+            7 * SECS_PER_DAY,
+            "7d",
+            Some("gemini"),
+            false,
+        );
+        check_desc(
+            "gemini-24-hour",
+            24 * SECS_PER_HOUR,
+            "24h",
+            Some("gemini"),
+            false,
+        );
+        check_desc(
+            "gemini-five-hour",
+            5 * SECS_PER_HOUR,
+            "5h",
+            Some("gemini"),
+            false,
+        );
+        check_desc("3p five hour", 5 * SECS_PER_HOUR, "5h", None, true);
     }
 
     #[test]
     fn unconfigured_orchestrator_without_gemini_tokens_resolves_as_unknown_affinity() {
         let now = 1_000_000;
         let quota = BTreeMap::from([
-            (
-                "gemini-5h".to_string(),
-                QuotaBucket {
-                    remaining_fraction: Some(0.90),
-                    reset_in_seconds: Some(3_600),
-                    ..Default::default()
-                },
-            ),
-            (
-                "3p-5h".to_string(),
-                QuotaBucket {
-                    remaining_fraction: Some(0.40),
-                    reset_in_seconds: Some(3_600),
-                    ..Default::default()
-                },
-            ),
+            ("gemini-5h".to_string(), frac_bucket(0.90, 3_600)),
+            ("3p-5h".to_string(), frac_bucket(0.40, 3_600)),
         ]);
 
-        let descriptors: Vec<BucketDescriptor> = quota
+        let descs: Vec<_> = quota
             .keys()
             .filter_map(|k| parse_bucket_descriptor(k))
             .collect();
+        let tokens = collect_model_tokens(Some("orchestrator"), Some("Orchestrator"));
         assert_eq!(
-            resolve_model_affinity(
-                &collect_model_tokens(Some("orchestrator"), Some("Orchestrator")),
-                &descriptors
-            ),
+            resolve_model_affinity(&tokens, &descs),
             ModelAffinity::Unknown
         );
 
@@ -861,118 +822,29 @@ mod tests {
             now,
         )
         .0
-        .expect("expected active 5h quota view");
-        assert_eq!(view.label, "5h", "expected generic 5h label");
-        assert!(
-            matches!(
-                view.capacity,
-                QuotaCapacity::Percent { remaining_pct, .. }
-                    if (remaining_pct - 90.0).abs() < 1e-6
-            ),
-            "expected 90% remaining capacity, got {:?}",
-            view.capacity
-        );
+        .expect("active 5h quota view");
+        assert_eq!(view.label, "5h");
+        assert!((pct_remaining(view.capacity) - 90.0).abs() < 1e-6);
     }
 
     #[test]
     fn quota_severity_and_primary_ai_credits_identity_are_canonical() {
-        let ok_view = QuotaWindowView {
-            label: "5h".to_string(),
-            capacity: QuotaCapacity::Percent {
-                remaining_pct: 60.0,
-                pace_behind: false,
-                burn: BurnProjection::default(),
-                will_exhaust_before_reset: false,
-            },
-            reset_compact: Some("3h".to_string()),
-        };
-        let warn_low = QuotaWindowView {
-            label: "5h".to_string(),
-            capacity: QuotaCapacity::Percent {
-                remaining_pct: 25.0,
-                pace_behind: false,
-                burn: BurnProjection::default(),
-                will_exhaust_before_reset: false,
-            },
-            reset_compact: Some("3h".to_string()),
-        };
-        let exhausting = QuotaWindowView {
-            label: "5h".to_string(),
-            capacity: QuotaCapacity::Percent {
-                remaining_pct: 55.0,
-                pace_behind: true,
-                burn: BurnProjection::default(),
-                will_exhaust_before_reset: true,
-            },
-            reset_compact: Some("4h".to_string()),
-        };
-        let crit_pct = QuotaWindowView {
-            label: "5h".to_string(),
-            capacity: QuotaCapacity::Percent {
-                remaining_pct: 10.0,
-                pace_behind: false,
-                burn: BurnProjection::default(),
-                will_exhaust_before_reset: false,
-            },
-            reset_compact: Some("1h".to_string()),
-        };
-        let cred_low = QuotaWindowView {
-            label: "1h".to_string(),
-            capacity: QuotaCapacity::Credits(20),
-            reset_compact: None,
-        };
-        let cred_crit = QuotaWindowView {
-            label: "1h".to_string(),
-            capacity: QuotaCapacity::Credits(0),
-            reset_compact: None,
-        };
+        assert_eq!(pct_view(60.0, false, "3h").severity(), QuotaSeverity::Ok);
+        assert_eq!(pct_view(25.0, false, "3h").severity(), QuotaSeverity::Warn);
+        assert_eq!(
+            pct_view(55.0, true, "4h").severity(),
+            QuotaSeverity::Exhausting
+        );
+        assert_eq!(
+            pct_view(10.0, false, "1h").severity(),
+            QuotaSeverity::Critical
+        );
+        assert_eq!(cred_view(20).severity(), QuotaSeverity::Warn);
+        assert_eq!(cred_view(0).severity(), QuotaSeverity::Critical);
 
-        assert_eq!(
-            ok_view.severity(),
-            QuotaSeverity::Ok,
-            "60% on-pace should be Ok"
-        );
-        assert_eq!(
-            warn_low.severity(),
-            QuotaSeverity::Warn,
-            "25% should be Warn"
-        );
-        assert_eq!(
-            exhausting.severity(),
-            QuotaSeverity::Exhausting,
-            "exhausting bucket >10% should be Exhausting"
-        );
-        assert_eq!(
-            crit_pct.severity(),
-            QuotaSeverity::Critical,
-            "<=10% should be Critical"
-        );
-        assert_eq!(
-            cred_low.severity(),
-            QuotaSeverity::Warn,
-            "credits 1..=50 should be Warn"
-        );
-        assert_eq!(
-            cred_crit.severity(),
-            QuotaSeverity::Critical,
-            "credits <=0 should be Critical"
-        );
-
-        assert!(
-            is_primary_ai_credits_key("google_one_ai"),
-            "google_one_ai must match"
-        );
-        assert!(
-            is_primary_ai_credits_key("GOOGLE_ONE_AI"),
-            "uppercase GOOGLE_ONE_AI must match"
-        );
-        assert!(
-            is_primary_ai_credits_key("ai_credits"),
-            "ai_credits must match"
-        );
-        assert!(
-            !is_primary_ai_credits_key("org_prepaid_credits"),
-            "org prepaid must not match primary google_one_ai"
-        );
+        assert!(is_primary_ai_credits_key("google_one_ai"));
+        assert!(is_primary_ai_credits_key("GOOGLE_ONE_AI"));
+        assert!(is_primary_ai_credits_key("ai_credits"));
+        assert!(!is_primary_ai_credits_key("org_prepaid_credits"));
     }
 }

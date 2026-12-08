@@ -27,15 +27,14 @@ pub(crate) struct RoleSpec {
 
 impl RoleSpec {
     pub(crate) fn from_raw(raw_model: Option<&str>, raw_effort: Option<&str>) -> Option<Self> {
-        let cleaned_model = sanitize_optional_setting(raw_model)?;
-        let explicit_effort =
-            sanitize_optional_setting(raw_effort).map(|e| canonicalize_effort_label(&e));
-        let (model, embedded_effort) = split_sanitized_model_and_effort(&cleaned_model);
-        if model.is_empty() {
-            return None;
-        }
-        let effort = explicit_effort.or(embedded_effort);
-        Some(Self { model, effort })
+        let sanitize = |v: Option<&str>| v.map(sanitize_inline_text).filter(|s| !s.is_empty());
+        let cleaned = sanitize(raw_model)?;
+        let explicit = sanitize(raw_effort).map(|e| canonicalize_effort_label(&e));
+        let (model, embedded) = split_sanitized_model_and_effort(&cleaned);
+        (!model.is_empty()).then(|| Self {
+            model,
+            effort: explicit.or(embedded),
+        })
     }
 }
 
@@ -52,21 +51,17 @@ impl OrchestratorSettings {
     /// Returns `true` when both `planner` and `executor` resolve to the same model and
     /// thinking effort (`AGY >= 1.5.17` single-agent direct execution).
     pub(crate) fn is_degenerate_single_agent(&self) -> bool {
-        let (Some(planner), Some(executor)) = (&self.planner, &self.executor) else {
+        let (Some(p), Some(e)) = (&self.planner, &self.executor) else {
             return false;
         };
-        !planner.model.is_empty()
-            && planner.model.eq_ignore_ascii_case(&executor.model)
-            && match (planner.effort.as_deref(), executor.effort.as_deref()) {
+        !p.model.is_empty()
+            && p.model.eq_ignore_ascii_case(&e.model)
+            && match (p.effort.as_deref(), e.effort.as_deref()) {
                 (Some(a), Some(b)) => normalize_effort_words(a) == normalize_effort_words(b),
                 (None, None) => true,
                 _ => false,
             }
     }
-}
-
-fn sanitize_optional_setting(raw: Option<&str>) -> Option<String> {
-    raw.map(sanitize_inline_text).filter(|s| !s.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -77,27 +72,30 @@ struct OrchestratorOnlySettings {
 
 fn extract_orchestrator_value(val: &Value) -> Option<OrchestratorSettings> {
     let obj = val.as_object()?;
-    let planner = RoleSpec::from_raw(
-        obj.get("planner").and_then(Value::as_str),
-        obj.get("plannerEffort").and_then(Value::as_str),
-    );
-    let executor = RoleSpec::from_raw(
-        obj.get("executor").and_then(Value::as_str),
-        obj.get("executorEffort").and_then(Value::as_str),
-    );
+    let str_key = |k| obj.get(k).and_then(Value::as_str);
+    let planner = RoleSpec::from_raw(str_key("planner"), str_key("plannerEffort"));
+    let executor = RoleSpec::from_raw(str_key("executor"), str_key("executorEffort"));
     (planner.is_some() || executor.is_some()).then_some(OrchestratorSettings { planner, executor })
 }
 
-pub(crate) fn read_orchestrator_settings(cli_dir: &Path) -> Option<OrchestratorSettings> {
-    let content =
-        read_bounded_file_to_string(&cli_dir.join("settings.json"), MAX_SETTINGS_FILE_BYTES)
-            .ok()?;
-    let trimmed_bom = content.strip_prefix('\u{feff}').unwrap_or(&content);
-    if trimmed_bom.trim().is_empty() {
-        return None;
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let content = read_bounded_file_to_string(path, MAX_SETTINGS_FILE_BYTES)?;
+    let trimmed = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    if trimmed.trim().is_empty() {
+        return Ok(None);
     }
-    let parsed: OrchestratorOnlySettings = serde_json::from_str(trimmed_bom).ok()?;
-    parsed
+    serde_json::from_str(trimmed).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON in {}: {e}", path.display()),
+        )
+    })
+}
+
+pub(crate) fn read_orchestrator_settings(cli_dir: &Path) -> Option<OrchestratorSettings> {
+    read_json_file::<OrchestratorOnlySettings>(&cli_dir.join("settings.json"))
+        .ok()
+        .flatten()?
         .orchestrator
         .as_ref()
         .and_then(extract_orchestrator_value)
@@ -137,51 +135,54 @@ pub(crate) fn set_statusline_fields(
     command_path: &Path,
     stack_with_default: bool,
 ) {
-    map.insert("type".to_string(), Value::String("command".to_string()));
-    map.insert(
-        "command".to_string(),
-        Value::String(command_path.to_string_lossy().into_owned()),
-    );
-    map.insert("enabled".to_string(), Value::Bool(true));
-    map.insert(
-        "stack_with_default".to_string(),
-        Value::Bool(stack_with_default),
-    );
+    map.extend([
+        ("type".into(), Value::String("command".into())),
+        (
+            "command".into(),
+            Value::String(command_path.to_string_lossy().into_owned()),
+        ),
+        ("enabled".into(), Value::Bool(true)),
+        ("stack_with_default".into(), Value::Bool(stack_with_default)),
+    ]);
 }
 
 pub(crate) fn read_settings_object(
     settings_path: &Path,
     allow_missing: bool,
 ) -> io::Result<Map<String, Value>> {
-    match read_bounded_file_to_string(settings_path, MAX_SETTINGS_FILE_BYTES) {
-        Ok(content) => {
-            let trimmed_bom = content.strip_prefix('\u{feff}').unwrap_or(&content);
-            if trimmed_bom.trim().is_empty() {
-                return Ok(Map::new());
-            }
-            let parsed: Value = serde_json::from_str(trimmed_bom).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid JSON in {}: {e}", settings_path.display()),
-                )
-            })?;
-            match parsed {
-                Value::Object(map) => Ok(map),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{} must contain a top-level JSON object",
-                        settings_path.display()
-                    ),
-                )),
-            }
-        }
+    match read_json_file::<Value>(settings_path) {
+        Ok(None) => Ok(Map::new()),
+        Ok(Some(Value::Object(map))) => Ok(map),
+        Ok(Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} must contain a top-level JSON object",
+                settings_path.display()
+            ),
+        )),
         Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
         Err(e) => Err(e),
     }
 }
 
-fn write_settings_object(settings_path: &Path, root: Map<String, Value>) -> io::Result<()> {
+fn update_statusline(
+    settings_path: &Path,
+    allow_missing: bool,
+    mutate: impl FnOnce(&mut Map<String, Value>),
+) -> io::Result<()> {
+    let mut root = read_settings_object(settings_path, allow_missing)?;
+    let mut sl_map = match root.remove("statusLine") {
+        Some(Value::Object(existing)) => existing,
+        _ if allow_missing => Map::new(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no statusLine block found in {}", settings_path.display()),
+            ));
+        }
+    };
+    mutate(&mut sl_map);
+    root.insert("statusLine".into(), Value::Object(sl_map));
     let mut formatted = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| io::Error::other(format!("failed to serialize settings: {e}")))?;
     formatted.push('\n');
@@ -195,29 +196,16 @@ pub(crate) fn apply_statusline_config(
     command_path: &Path,
     stack_with_default: bool,
 ) -> io::Result<()> {
-    let mut root = read_settings_object(settings_path, true)?;
-    let mut sl_map = match root.remove("statusLine") {
-        Some(Value::Object(existing)) => existing,
-        _ => Map::new(),
-    };
-    set_statusline_fields(&mut sl_map, command_path, stack_with_default);
-    root.insert("statusLine".to_string(), Value::Object(sl_map));
-
-    write_settings_object(settings_path, root)
+    update_statusline(settings_path, true, |sl| {
+        set_statusline_fields(sl, command_path, stack_with_default);
+    })
 }
 
 /// Toggles `statusLine.enabled` inside `settings_path` while preserving all other fields.
 pub fn set_statusline_enabled(settings_path: &Path, enabled: bool) -> io::Result<()> {
-    let mut root = read_settings_object(settings_path, false)?;
-    let Some(Value::Object(mut sl_map)) = root.remove("statusLine") else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no statusLine block found in {}", settings_path.display()),
-        ));
-    };
-    sl_map.insert("enabled".to_string(), Value::Bool(enabled));
-    root.insert("statusLine".to_string(), Value::Object(sl_map));
-    write_settings_object(settings_path, root)
+    update_statusline(settings_path, false, |sl| {
+        sl.insert("enabled".into(), Value::Bool(enabled));
+    })
 }
 
 #[cfg(test)]
@@ -226,16 +214,32 @@ mod tests {
 
     use super::*;
 
+    fn role(model: &str, effort: Option<&str>) -> RoleSpec {
+        RoleSpec {
+            model: model.to_string(),
+            effort: effort.map(str::to_string),
+        }
+    }
+
+    fn orch(planner: Option<RoleSpec>, executor: Option<RoleSpec>) -> OrchestratorSettings {
+        OrchestratorSettings { planner, executor }
+    }
+
+    fn write_settings(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("settings.json");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
     #[test]
     fn oversized_settings_file_is_rejected_without_clobbering() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
         let oversized = format!(
             "{}{}",
             " ".repeat(MAX_SETTINGS_FILE_BYTES as usize),
             r#"{"theme":"dark"}"#
         );
-        fs::write(&path, &oversized).unwrap();
+        let path = write_settings(dir.path(), &oversized);
 
         assert_eq!(
             read_settings_object(&path, true).unwrap_err().kind(),
@@ -258,8 +262,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dotfiles = dir.path().join("dotfiles");
         fs::create_dir_all(&dotfiles).unwrap();
-        let real = dotfiles.join("settings.json");
-        fs::write(&real, r#"{"existing":true}"#).unwrap();
+        let real = write_settings(&dotfiles, r#"{"existing":true}"#);
 
         let link = dir.path().join("settings.json");
         symlink(&real, &link).unwrap();
@@ -282,22 +285,14 @@ mod tests {
     #[test]
     fn extract_orchestrator_settings_sanitizes_and_preserves_on_apply() {
         let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        fs::write(
-            &settings,
+        let settings = write_settings(
+            dir.path(),
             "\u{feff}{\n  \"model\": \"Orchestrator (Neon)\",\n  \"orchestrator\": {\n    \"planner\": \"  Gemini 4 Carbon (High) \",\n    \"executor\": \"\"\n  },\n  \"effortByBase\": {\n    \"gemini-4-carbon\": \"high\"\n  }\n}",
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             read_orchestrator_settings(dir.path()),
-            Some(OrchestratorSettings {
-                planner: Some(RoleSpec {
-                    model: "Gemini 4 Carbon".to_string(),
-                    effort: Some("high".to_string()),
-                }),
-                executor: None,
-            }),
+            Some(orch(Some(role("Gemini 4 Carbon", Some("high"))), None)),
             "parsed structured planner RoleSpec"
         );
 
@@ -307,13 +302,7 @@ mod tests {
         });
         assert_eq!(
             extract_orchestrator_value(&ansi_sanitized),
-            Some(OrchestratorSettings {
-                planner: None,
-                executor: Some(RoleSpec {
-                    model: "Claude Sonnet 5.5".to_string(),
-                    effort: Some("medium".to_string()),
-                }),
-            }),
+            Some(orch(None, Some(role("Claude Sonnet 5.5", Some("medium"))))),
             "ANSI-sanitized executor RoleSpec"
         );
 
@@ -324,10 +313,7 @@ mod tests {
         let updated = read_settings_object(&settings, false).unwrap();
         assert_eq!(
             updated["orchestrator"],
-            serde_json::json!({
-                "planner": "  Gemini 4 Carbon (High) ",
-                "executor": ""
-            })
+            serde_json::json!({ "planner": "  Gemini 4 Carbon (High) ", "executor": "" })
         );
         assert_eq!(
             updated["effortByBase"],
@@ -338,25 +324,18 @@ mod tests {
     #[test]
     fn read_orchestrator_settings_projects_minimal_struct_with_bom_and_unrelated_keys() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("settings.json"),
+        write_settings(
+            dir.path(),
             "\u{feff}{\"trustedWorkspaces\":[\"/a\",\"/b\"],\"orchestrator\":{\"planner\":\" Gemini 4 Carbon (High) \",\"executor\":123}}",
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             read_orchestrator_settings(dir.path()),
-            Some(OrchestratorSettings {
-                planner: Some(RoleSpec {
-                    model: "Gemini 4 Carbon".to_string(),
-                    effort: Some("high".to_string()),
-                }),
-                executor: None,
-            }),
+            Some(orch(Some(role("Gemini 4 Carbon", Some("high"))), None)),
             "BOM + unrelated keys parsed into RoleSpec"
         );
 
-        fs::write(dir.path().join("settings.json"), r#"{"orchestrator":null}"#).unwrap();
+        write_settings(dir.path(), r#"{"orchestrator":null}"#);
         assert_eq!(
             read_orchestrator_settings(dir.path()),
             None,
@@ -367,18 +346,14 @@ mod tests {
     #[test]
     fn orchestrator_detects_single_agent_degeneration_and_separate_effort_fields() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("settings.json"),
+        write_settings(
+            dir.path(),
             r#"{"orchestrator":{"planner":"Gemini 4 Carbon","plannerEffort":"xhigh","executor":"Gemini 4 Carbon (Extra High)"}}"#,
-        )
-        .unwrap();
+        );
         let same = read_orchestrator_settings(dir.path()).unwrap();
         assert_eq!(
             same.planner,
-            Some(RoleSpec {
-                model: "Gemini 4 Carbon".to_string(),
-                effort: Some("xhigh".to_string()),
-            }),
+            Some(role("Gemini 4 Carbon", Some("xhigh"))),
             "planner parsed with separate plannerEffort"
         );
         assert!(
@@ -386,11 +361,10 @@ mod tests {
             "xhigh and Extra High match as degenerate single agent"
         );
 
-        fs::write(
-            dir.path().join("settings.json"),
+        write_settings(
+            dir.path(),
             r#"{"orchestrator":{"planner":"Gemini 4 Carbon (High)","executor":"Gemini 4 Carbon (Medium)"}}"#,
-        )
-        .unwrap();
+        );
         let diff_effort = read_orchestrator_settings(dir.path()).unwrap();
         assert!(
             !diff_effort.is_degenerate_single_agent(),
@@ -406,16 +380,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             canonicalized,
-            OrchestratorSettings {
-                planner: Some(RoleSpec {
-                    model: "Gemini 4 Carbon".to_string(),
-                    effort: Some("extra high".to_string()),
-                }),
-                executor: Some(RoleSpec {
-                    model: "Claude Sonnet 5.5".to_string(),
-                    effort: Some("medium".to_string()),
-                }),
-            },
+            orch(
+                Some(role("Gemini 4 Carbon", Some("extra high"))),
+                Some(role("Claude Sonnet 5.5", Some("medium"))),
+            ),
             "explicit *Effort fields canonicalize consistently with parenthetical suffixes"
         );
 
@@ -428,16 +396,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             aliases,
-            OrchestratorSettings {
-                planner: Some(RoleSpec {
-                    model: "Gemini 4 Carbon".to_string(),
-                    effort: Some("xhigh".to_string()),
-                }),
-                executor: Some(RoleSpec {
-                    model: "DeepSeek R2".to_string(),
-                    effort: Some("Turbo".to_string()),
-                }),
-            },
+            orch(
+                Some(role("Gemini 4 Carbon", Some("xhigh"))),
+                Some(role("DeepSeek R2", Some("Turbo"))),
+            ),
             "known aliases canonicalize while novel effort tiers are preserved verbatim"
         );
     }

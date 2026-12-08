@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,13 +17,23 @@ use agy_statusline::agy::hub::{
 };
 use agy_statusline::agy::quota::{load_quota_snapshot, QuotaSource};
 
-use common::{isolated_agy_cmd, run_statusline_stdin};
+use common::{run_agy, run_statusline_stdin};
 
 #[derive(Clone)]
 struct RouteReply {
     status: u16,
     chunked: bool,
     body: String,
+}
+
+impl RouteReply {
+    fn json(status: u16, chunked: bool, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            chunked,
+            body: body.into(),
+        }
+    }
 }
 
 struct LoopbackHubServer {
@@ -40,24 +51,20 @@ impl LoopbackHubServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
         let methods_seen = Arc::new(Mutex::new(Vec::new()));
-
-        let csrf = expected_csrf.to_string();
-        let shutdown_bg = Arc::clone(&shutdown);
-        let requests_bg = Arc::clone(&requests);
-        let methods_bg = Arc::clone(&methods_seen);
-
+        let csrf = expected_csrf.to_owned();
+        let (shutdown_bg, requests_bg, methods_bg) = (
+            Arc::clone(&shutdown),
+            Arc::clone(&requests),
+            Arc::clone(&methods_seen),
+        );
         let handle = thread::spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(mut stream) = incoming else {
-                    break;
-                };
+            for mut stream in listener.incoming().flatten() {
                 if shutdown_bg.load(Ordering::Acquire) {
                     break;
                 }
                 handle_single_connection(&mut stream, &csrf, &routes, &requests_bg, &methods_bg);
             }
         });
-
         Self {
             port,
             shutdown,
@@ -99,34 +106,25 @@ impl Drop for LoopbackHubServer {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
+    let (mut buf, mut chunk) = (Vec::with_capacity(1024), [0u8; 1024]);
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = stream.read(&mut chunk).ok().filter(|&n| n > 0)?;
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > 16 * 1024 {
             return None;
         }
     };
-    let head_str = std::str::from_utf8(&buf[..header_end]).ok()?;
-    let mut lines = head_str.split("\r\n");
-    let req_line = lines.next()?;
-    let path = req_line.split_whitespace().nth(1)?.to_string();
-    let mut csrf = String::new();
-    let mut content_length = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("x-codeium-csrf-token") {
-                csrf = v.trim().to_string();
-            } else if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
-            }
+    let mut lines = std::str::from_utf8(&buf[..header_end]).ok()?.split("\r\n");
+    let path = lines.next()?.split_whitespace().nth(1)?.to_owned();
+    let (mut csrf, mut content_length) = (String::new(), 0usize);
+    for (k, v) in lines.filter_map(|l| l.split_once(':')) {
+        if k.trim().eq_ignore_ascii_case("x-codeium-csrf-token") {
+            csrf = v.trim().to_owned();
+        } else if k.trim().eq_ignore_ascii_case("content-length") {
+            content_length = v.trim().parse().unwrap_or(0);
         }
     }
     let mut already = buf.len() - header_end;
@@ -147,37 +145,26 @@ fn write_http_reply(stream: &mut TcpStream, reply: &RouteReply) {
         404 => "Not Found",
         _ => "Error",
     };
-    if reply.chunked {
-        let bytes = reply.body.as_bytes();
-        let split = bytes.len() / 2;
-        let part1 = &bytes[..split];
-        let part2 = &bytes[split..];
-        let mut resp = format!(
+    let resp = if reply.chunked {
+        let (p1, p2) = reply.body.split_at(reply.body.len() / 2);
+        let mut out = format!(
             "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             reply.status
-        )
-        .into_bytes();
-        if !part1.is_empty() {
-            resp.extend_from_slice(format!("{:x}\r\n", part1.len()).as_bytes());
-            resp.extend_from_slice(part1);
-            resp.extend_from_slice(b"\r\n");
+        );
+        for part in [p1, p2].into_iter().filter(|p| !p.is_empty()) {
+            let _ = write!(out, "{:x}\r\n{part}\r\n", part.len());
         }
-        if !part2.is_empty() {
-            resp.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
-            resp.extend_from_slice(part2);
-            resp.extend_from_slice(b"\r\n");
-        }
-        resp.extend_from_slice(b"0\r\n\r\n");
-        let _ = stream.write_all(&resp);
+        out.push_str("0\r\n\r\n");
+        out
     } else {
-        let resp = format!(
+        format!(
             "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             reply.status,
             reply.body.len(),
             reply.body
-        );
-        let _ = stream.write_all(resp.as_bytes());
-    }
+        )
+    };
+    let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
@@ -192,26 +179,17 @@ fn handle_single_connection(
         return;
     };
     requests.fetch_add(1, Ordering::AcqRel);
-    let method = path.rsplit('/').next().unwrap_or("").to_string();
+    let method = path.rsplit('/').next().unwrap_or("").to_owned();
     methods_seen.lock().unwrap().push(method.clone());
 
-    if csrf != expected_csrf {
-        write_http_reply(
-            stream,
-            &RouteReply {
-                status: 403,
-                chunked: false,
-                body: r#"{"error":"invalid csrf"}"#.to_string(),
-            },
-        );
-        return;
-    }
-
-    let reply = routes.get(&method).cloned().unwrap_or(RouteReply {
-        status: 404,
-        chunked: false,
-        body: r#"{"error":"unknown method"}"#.to_string(),
-    });
+    let reply = if csrf == expected_csrf {
+        routes
+            .get(&method)
+            .cloned()
+            .unwrap_or_else(|| RouteReply::json(404, false, r#"{"error":"unknown method"}"#))
+    } else {
+        RouteReply::json(403, false, r#"{"error":"invalid csrf"}"#)
+    };
     write_http_reply(stream, &reply);
 }
 
@@ -223,80 +201,51 @@ fn write_hub_file(daemon_dir: &Path, filename: &str, port: u16, csrf: &str) {
 }
 
 fn sample_quota_routes(chunked_summary: bool) -> BTreeMap<String, RouteReply> {
+    let summary = serde_json::json!({
+        "groups": [
+            {
+                "displayName": "Gemini Models",
+                "description": "Shared Gemini quota",
+                "buckets": [
+                    { "bucketId": "gemini-5h", "remainingFraction": 0.72, "resetTime": "2099-11-26T16:00:00Z" },
+                    { "bucketId": "gemini-weekly", "resetTime": "2099-12-01T00:00:00Z" }
+                ]
+            },
+            {
+                "displayName": "Gemini 4 Argon",
+                "buckets": [
+                    { "bucketId": "argon-weekly", "remainingFraction": 0.55, "resetTime": "2099-12-01T00:00:00Z" }
+                ]
+            },
+            {
+                "displayName": "Claude & GPT",
+                "description": "Separate from Gemini",
+                "buckets": [
+                    { "bucketId": "3p-5h", "remainingFraction": 0.35, "resetTime": "2099-11-26T14:00:00Z" }
+                ]
+            }
+        ]
+    });
+    let user_status = serde_json::json!({
+        "userStatus": {
+            "email": "alice@example.com",
+            "userTier": {
+                "id": "g1-ultra-tier",
+                "name": "Google AI Ultra",
+                "description": "20x plan",
+                "availableCredits": [{ "creditType": "GOOGLE_ONE_AI", "creditAmount": "480" }]
+            },
+            "planStatus": { "planInfo": { "planName": "Pro" } }
+        }
+    });
     BTreeMap::from([
         (
-            "RetrieveUserQuotaSummary".to_string(),
-            RouteReply {
-                status: 200,
-                chunked: chunked_summary,
-                body: serde_json::json!({
-                    "groups": [
-                        {
-                            "displayName": "Gemini Models",
-                            "description": "Shared Gemini quota",
-                            "buckets": [
-                                {
-                                    "bucketId": "gemini-5h",
-                                    "remainingFraction": 0.72,
-                                    "resetTime": "2099-11-26T16:00:00Z"
-                                },
-                                {
-                                    "bucketId": "gemini-weekly",
-                                    "resetTime": "2099-12-01T00:00:00Z"
-                                }
-                            ]
-                        },
-                        {
-                            "displayName": "Gemini 4 Argon",
-                            "buckets": [
-                                {
-                                    "bucketId": "argon-weekly",
-                                    "remainingFraction": 0.55,
-                                    "resetTime": "2099-12-01T00:00:00Z"
-                                }
-                            ]
-                        },
-                        {
-                            "displayName": "Claude & GPT",
-                            "description": "Separate from Gemini",
-                            "buckets": [
-                                {
-                                    "bucketId": "3p-5h",
-                                    "remainingFraction": 0.35,
-                                    "resetTime": "2099-11-26T14:00:00Z"
-                                }
-                            ]
-                        }
-                    ]
-                })
-                .to_string(),
-            },
+            "RetrieveUserQuotaSummary".to_owned(),
+            RouteReply::json(200, chunked_summary, summary.to_string()),
         ),
         (
-            "GetUserStatus".to_string(),
-            RouteReply {
-                status: 200,
-                chunked: !chunked_summary,
-                body: serde_json::json!({
-                    "userStatus": {
-                        "email": "alice@example.com",
-                        "userTier": {
-                            "id": "g1-ultra-tier",
-                            "name": "Google AI Ultra",
-                            "description": "20x plan",
-                            "availableCredits": [
-                                { "creditType": "GOOGLE_ONE_AI", "creditAmount": "480" }
-                            ]
-                        },
-                        "planStatus": {
-                            "planInfo": {
-                                "planName": "Pro"
-                            }
-                        }
-                    }
-                })
-                .to_string(),
-            },
+            "GetUserStatus".to_owned(),
+            RouteReply::json(200, !chunked_summary, user_status.to_string()),
         ),
     ])
 }
@@ -374,7 +323,7 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
     assert!(!cached_hit.live_probe_attempted);
     assert_eq!(server.request_count(), 2);
 
-    // Shut down the server and advance past TTL -> falls back to cached snapshot cleanly.
+    // Shut down server and advance past TTL -> falls back to cached snapshot cleanly.
     server.stop();
     let fallback = fetch_or_load_quota_snapshot(
         &[daemon_dir],
@@ -403,7 +352,6 @@ fn tier2_loopback_hub_rpc_rejects_bad_csrf_and_accepts_valid_token() {
         Some("alice@example.com")
     );
     assert_eq!(server.request_count(), 2);
-
     server.stop();
 }
 
@@ -423,41 +371,27 @@ fn tier2_doctor_cli_displays_live_hub_rpc_quota_and_multi_root_stores() {
     let server = LoopbackHubServer::start("doctor-csrf", sample_quota_routes(false));
     write_hub_file(&cli_daemon, "hub_doctor.json", server.port(), "doctor-csrf");
 
-    let output = isolated_agy_cmd(root)
-        .env("NO_COLOR", "1")
-        .arg("doctor")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let text = String::from_utf8(output.stdout).unwrap();
-
-    assert!(text.contains("Tools:    git="), "doctor stdout:\n{text}");
-    assert!(
-        text.contains("Conversations (desktop):"),
-        "doctor stdout:\n{text}"
-    );
-    assert!(
-        text.contains("found, 1 conversation .db file"),
-        "doctor stdout:\n{text}"
-    );
+    let text = run_agy(root, &["doctor"]);
+    assert!(text.contains("Tools:    git="), "{text}");
+    assert!(text.contains("Conversations (desktop):"), "{text}");
+    assert!(text.contains("found, 1 conversation .db file"), "{text}");
     assert!(
         text.contains("Quota:    live Hub RPC (fresh) · tier=Ultra 20x · credits=480"),
-        "doctor stdout:\n{text}"
+        "{text}"
     );
-    assert!(text.contains("Pools:"), "doctor stdout:\n{text}");
-    assert!(text.contains("Gemini"), "doctor stdout:\n{text}");
-    assert!(text.contains("Argon"), "doctor stdout:\n{text}");
-    assert!(text.contains("Claude/3P"), "doctor stdout:\n{text}");
-
+    assert!(text.contains("Pools:"), "{text}");
+    assert!(text.contains("Gemini"), "{text}");
+    assert!(text.contains("Argon"), "{text}");
+    assert!(text.contains("Claude/3P"), "{text}");
     server.stop();
 }
 
 #[test]
 fn tier2_statusline_stdin_exits_zero_on_malformed_and_empty_inputs() {
     let dir = tempfile::tempdir().unwrap();
-    let rendered_empty = run_statusline_stdin(dir.path(), &["--preset=minimal"], "");
-    assert!(rendered_empty.contains("READY"));
-
-    let rendered_bad = run_statusline_stdin(dir.path(), &["--preset=minimal"], "{not-valid-json");
-    assert!(rendered_bad.contains("READY"));
+    assert!(run_statusline_stdin(dir.path(), &["--preset=minimal"], "").contains("READY"));
+    assert!(
+        run_statusline_stdin(dir.path(), &["--preset=minimal"], "{not-valid-json")
+            .contains("READY")
+    );
 }

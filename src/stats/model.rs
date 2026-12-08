@@ -48,25 +48,18 @@ impl ScanDiagnostics {
             return;
         }
         self.retry_count = self.retry_count.saturating_add(1);
-        match attempt.status_class {
-            RetryStatusClass::RateLimit429 => {
-                self.retries_429 = self.retries_429.saturating_add(1);
-            }
-            RetryStatusClass::Capacity503 => {
-                self.retries_503 = self.retries_503.saturating_add(1);
-            }
-            RetryStatusClass::Upstream5xx => {
-                self.retries_5xx = self.retries_5xx.saturating_add(1);
-            }
-            RetryStatusClass::Timeout => {
-                self.retries_timeout = self.retries_timeout.saturating_add(1);
-            }
-            RetryStatusClass::Canceled => {}
+        let bucket = match attempt.status_class {
+            RetryStatusClass::RateLimit429 => Some(&mut self.retries_429),
+            RetryStatusClass::Capacity503 => Some(&mut self.retries_503),
+            RetryStatusClass::Upstream5xx => Some(&mut self.retries_5xx),
+            RetryStatusClass::Timeout => Some(&mut self.retries_timeout),
+            RetryStatusClass::Canceled => None,
             RetryStatusClass::Disconnect
             | RetryStatusClass::ModelOutput
-            | RetryStatusClass::Other => {
-                self.retries_other = self.retries_other.saturating_add(1);
-            }
+            | RetryStatusClass::Other => Some(&mut self.retries_other),
+        };
+        if let Some(counter) = bucket {
+            *counter = counter.saturating_add(1);
         }
         if let Some(delay) = attempt
             .retry_delay_secs

@@ -6,21 +6,20 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Paragraph, Row, TableState};
 use ratatui::Frame;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::{
-    cmp_opt_f64, compute_header_hits, render_footer_bar, render_table_with_scrollbar, right_cell,
-    sort_header_cell, ClickRegions, HeaderHits, Palette, SpanBar, TableChrome, TableHit,
+    cmp_opt_by, cmp_opt_f64, compute_header_hits, render_empty_pane, render_footer_items,
+    right_cell, sort_header_cell, step_cycle, step_idx, ClickRegions, HeaderHits, Palette,
+    PaneTable, ScreenAction, SpanBar, TableHit,
 };
-use crate::stats::metric::{
-    format_pct, format_usd_short, ConversationSort, ConversationSortField, SortDir,
-};
+use crate::stats::metric::{format_pct, format_usd_short, ConversationSort, ConversationSortField};
 use crate::stats::query::{
     filter_and_rank_conversations, group_conversations_by_workspace, SourceFilter,
 };
@@ -32,28 +31,23 @@ use crate::stats::render::{
 use crate::stats::{ConversationListItem, ConversationStatus, ConversationsViewOptions};
 use crate::sys::fmt::{format_tokens_string as fmt_tok, truncate_to_width};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PickerAction {
-    Continue,
-    Reload,
-    Select(String),
-    CopyId(String),
-    Back,
-    Quit,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PickerClick {
+enum PickerCmd {
     StartSearch,
     ExitSearch,
     ClearQuery,
+    Esc,
     CycleSource,
     ToggleCwd,
     ToggleGroup,
     OpenSelected,
     CopyId,
     CycleSortField,
+    ToggleSortDir,
     ToggleSubagents,
+    Move(isize),
+    JumpHome,
+    JumpEnd,
     Reload,
     Back,
     Quit,
@@ -71,15 +65,6 @@ enum PickerRow {
     Conversation(usize),
 }
 
-fn cmp_opt_str_ci(a: Option<&str>, b: Option<&str>, dir: SortDir) -> Ordering {
-    match (a, b) {
-        (Some(va), Some(vb)) => dir.apply(va.to_ascii_lowercase().cmp(&vb.to_ascii_lowercase())),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerCol {
     Sort(ConversationSortField),
@@ -94,63 +79,35 @@ impl PickerCol {
         }
     }
 
-    const fn is_right_aligned(self) -> bool {
-        matches!(
-            self,
-            Self::Sort(
-                ConversationSortField::Turns
-                    | ConversationSortField::Tokens
-                    | ConversationSortField::CacheHit
-                    | ConversationSortField::Cost
-                    | ConversationSortField::Duration
-                    | ConversationSortField::Subagents
-            )
-        )
-    }
-
-    fn constraint(self, show_full_time: bool) -> Constraint {
+    fn spec(self, show_full_time: bool) -> (Constraint, bool) {
+        use ConversationSortField as F;
         match self {
-            Self::Sort(ConversationSortField::Modified) => {
-                Constraint::Length(if show_full_time { 16 } else { 11 })
-            }
-            Self::Sort(ConversationSortField::Id) | Self::Diag => Constraint::Length(10),
-            Self::Sort(ConversationSortField::Title) => Constraint::Min(14),
-            Self::Sort(ConversationSortField::Model | ConversationSortField::Workspace) => {
-                Constraint::Length(14)
-            }
-            Self::Sort(ConversationSortField::Turns) => Constraint::Length(5),
-            Self::Sort(ConversationSortField::Tokens | ConversationSortField::Cost) => {
-                Constraint::Length(7)
-            }
-            Self::Sort(ConversationSortField::CacheHit | ConversationSortField::Duration) => {
-                Constraint::Length(6)
-            }
-            Self::Sort(ConversationSortField::Subagents | ConversationSortField::Source) => {
-                Constraint::Length(4)
-            }
+            Self::Sort(F::Modified) => (
+                Constraint::Length(if show_full_time { 16 } else { 11 }),
+                false,
+            ),
+            Self::Sort(F::Id) | Self::Diag => (Constraint::Length(10), false),
+            Self::Sort(F::Title) => (Constraint::Min(14), false),
+            Self::Sort(F::Model | F::Workspace) => (Constraint::Length(14), false),
+            Self::Sort(F::Turns) => (Constraint::Length(5), true),
+            Self::Sort(F::Tokens | F::Cost) => (Constraint::Length(7), true),
+            Self::Sort(F::CacheHit | F::Duration) => (Constraint::Length(6), true),
+            Self::Sort(F::Subagents) => (Constraint::Length(4), true),
+            Self::Sort(F::Source) => (Constraint::Length(4), false),
         }
     }
 
-    fn header(self, sort: ConversationSort, pal: &Palette) -> Cell<'static> {
+    fn header(self, sort: ConversationSort, right: bool, pal: &Palette) -> Cell<'static> {
         match self {
             Self::Sort(field) => sort_header_cell(
                 field.header_label(),
                 sort.field == field,
                 sort.dir,
-                self.is_right_aligned(),
+                right,
                 pal,
             ),
             Self::Diag => Cell::from("Diag").style(pal.dim()),
         }
-    }
-}
-
-fn cmp_opt_u64(a: Option<u64>, b: Option<u64>, dir: SortDir) -> Ordering {
-    match (a, b) {
-        (Some(va), Some(vb)) => dir.apply(va.cmp(&vb)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
     }
 }
 
@@ -159,25 +116,28 @@ fn cmp_conversations(
     b: &ConversationListItem,
     sort: ConversationSort,
 ) -> Ordering {
+    let ci = |x: &&str, y: &&str| x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
     let ord = match sort.field {
         ConversationSortField::Modified => sort
             .dir
             .apply(a.last_modified_secs.cmp(&b.last_modified_secs)),
         ConversationSortField::Id => sort.dir.apply(a.conversation_id.cmp(&b.conversation_id)),
         ConversationSortField::Title => {
-            cmp_opt_str_ci(a.title.as_deref(), b.title.as_deref(), sort.dir)
+            cmp_opt_by(a.title.as_deref(), b.title.as_deref(), sort.dir, ci)
         }
         ConversationSortField::Model => {
-            cmp_opt_str_ci(a.model.as_deref(), b.model.as_deref(), sort.dir)
+            cmp_opt_by(a.model.as_deref(), b.model.as_deref(), sort.dir, ci)
         }
         ConversationSortField::Workspace => {
-            cmp_opt_str_ci(a.workspace.as_deref(), b.workspace.as_deref(), sort.dir)
+            cmp_opt_by(a.workspace.as_deref(), b.workspace.as_deref(), sort.dir, ci)
         }
         ConversationSortField::Turns => sort.dir.apply(a.turns.cmp(&b.turns)),
         ConversationSortField::Tokens => sort.dir.apply(a.total_tokens.cmp(&b.total_tokens)),
         ConversationSortField::CacheHit => cmp_opt_f64(a.cache_hit_pct, b.cache_hit_pct, sort.dir),
         ConversationSortField::Cost => cmp_opt_f64(a.priced_usd, b.priced_usd, sort.dir),
-        ConversationSortField::Duration => cmp_opt_u64(a.duration_secs, b.duration_secs, sort.dir),
+        ConversationSortField::Duration => {
+            cmp_opt_by(a.duration_secs, b.duration_secs, sort.dir, Ord::cmp)
+        }
         ConversationSortField::Subagents => sort.dir.apply(a.subagent_count.cmp(&b.subagent_count)),
         ConversationSortField::Source => sort.dir.apply(a.source.cmp(&b.source)),
     };
@@ -185,6 +145,7 @@ fn cmp_conversations(
         .then_with(|| a.conversation_id.cmp(&b.conversation_id))
 }
 
+#[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "TUI screen state with independent filter toggles and column-presence flags"
@@ -210,8 +171,8 @@ pub(super) struct PickerScreen {
     active_id: Option<String>,
     status_msg: Option<String>,
     search_bar: Rect,
-    search_hits: ClickRegions<PickerClick>,
-    footer_hits: ClickRegions<PickerClick>,
+    search_hits: ClickRegions<PickerCmd>,
+    footer_hits: ClickRegions<PickerCmd>,
     table_hit: TableHit,
     header_hits: HeaderHits<Option<ConversationSortField>>,
     last_list_width: Option<usize>,
@@ -226,31 +187,14 @@ impl PickerScreen {
     ) -> Self {
         let current_dir = view.current_dir.map(Path::to_path_buf);
         let mut screen = Self {
-            items: Vec::new(),
-            filtered: Vec::new(),
-            display_rows: Vec::new(),
-            selected: 0,
-            scroll_offset: 0,
             input: Input::new(view.query.unwrap_or("").trim().to_string()),
-            searching: false,
             show_subagents: view.show_subagents,
-            source_filter: SourceFilter::All,
             cwd_only: view.cwd_only && current_dir.is_some(),
             current_dir,
             grouped: view.group_by_workspace,
             sort,
-            has_cli: false,
-            has_desktop: false,
-            has_cost: false,
-            has_diag: false,
             active_id: active_id.map(str::to_ascii_lowercase),
-            status_msg: None,
-            search_bar: Rect::default(),
-            search_hits: ClickRegions::default(),
-            footer_hits: ClickRegions::default(),
-            table_hit: TableHit::default(),
-            header_hits: HeaderHits::default(),
-            last_list_width: None,
+            ..Default::default()
         };
         screen.replace_items(items, active_id);
         screen
@@ -263,66 +207,41 @@ impl PickerScreen {
         self.has_diag = self.items.iter().any(|it| !it.diagnostics.is_empty());
     }
 
-    fn selected_item_idx(&self) -> Option<usize> {
+    fn selected_conversation_id(&self) -> Option<String> {
         match self.display_rows.get(self.selected) {
-            Some(PickerRow::Conversation(idx)) => Some(*idx),
+            Some(PickerRow::Conversation(idx)) => Some(self.items[*idx].conversation_id.clone()),
             _ => None,
         }
     }
 
-    fn selected_conversation_id(&self) -> Option<String> {
-        self.selected_item_idx()
-            .map(|idx| self.items[idx].conversation_id.clone())
-    }
-
-    fn first_selectable_row(&self) -> usize {
-        self.display_rows
-            .iter()
-            .position(|r| matches!(r, PickerRow::Conversation(_)))
-            .unwrap_or(0)
-    }
-
-    fn last_selectable_row(&self) -> usize {
-        self.display_rows
-            .iter()
-            .rposition(|r| matches!(r, PickerRow::Conversation(_)))
-            .unwrap_or(0)
+    fn edge_selectable_row(&self, last: bool) -> usize {
+        let is_conv = |r: &PickerRow| matches!(r, PickerRow::Conversation(_));
+        if last {
+            self.display_rows.iter().rposition(is_conv)
+        } else {
+            self.display_rows.iter().position(is_conv)
+        }
+        .unwrap_or(0)
     }
 
     fn move_selection(&mut self, delta: isize) {
         let len = self.display_rows.len();
+        let target = step_idx(self.selected, delta, len);
+        let is_conv = |&i: &usize| matches!(self.display_rows[i], PickerRow::Conversation(_));
         if len == 0 {
             self.selected = 0;
-            return;
-        }
-        let target = if delta >= 0 {
-            self.selected.saturating_add(delta as usize).min(len - 1)
-        } else {
-            self.selected.saturating_sub(delta.unsigned_abs())
-        };
-        if matches!(self.display_rows[target], PickerRow::Conversation(_)) {
+        } else if is_conv(&target) {
             self.selected = target;
-            return;
-        }
-        if delta >= 0 {
-            if let Some(pos) =
-                (target..len).find(|&i| matches!(self.display_rows[i], PickerRow::Conversation(_)))
-            {
-                self.selected = pos;
-            } else if let Some(pos) = (0..target)
+        } else if let Some(pos) = if delta >= 0 {
+            (target..len)
+                .find(is_conv)
+                .or_else(|| (0..target).rev().find(is_conv))
+        } else {
+            (0..=target)
                 .rev()
-                .find(|&i| matches!(self.display_rows[i], PickerRow::Conversation(_)))
-            {
-                self.selected = pos;
-            }
-        } else if let Some(pos) = (0..=target)
-            .rev()
-            .find(|&i| matches!(self.display_rows[i], PickerRow::Conversation(_)))
-        {
-            self.selected = pos;
-        } else if let Some(pos) =
-            (target..len).find(|&i| matches!(self.display_rows[i], PickerRow::Conversation(_)))
-        {
+                .find(is_conv)
+                .or_else(|| (target..len).find(is_conv))
+        } {
             self.selected = pos;
         }
     }
@@ -333,16 +252,6 @@ impl PickerScreen {
         }) {
             self.selected = pos;
         }
-    }
-
-    fn cwd_label(&self) -> Option<String> {
-        let dir = self.current_dir.as_deref()?;
-        Some(
-            dir.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(".")
-                .to_string(),
-        )
     }
 
     pub(super) fn active_id(&self) -> Option<&str> {
@@ -359,6 +268,11 @@ impl PickerScreen {
 
     pub(super) fn set_status_msg(&mut self, msg: impl Into<String>) {
         self.status_msg = Some(msg.into());
+    }
+
+    fn reset_and_recompute(&mut self) {
+        (self.selected, self.scroll_offset) = (0, 0);
+        self.recompute_filtered();
     }
 
     pub(super) fn replace_items(
@@ -397,11 +311,10 @@ impl PickerScreen {
     }
 
     fn recompute_filtered(&mut self) {
-        let cwd_filter: Option<&Path> = if self.cwd_only {
-            self.current_dir.as_deref()
-        } else {
-            None
-        };
+        let cwd_filter = self
+            .cwd_only
+            .then_some(self.current_dir.as_deref())
+            .flatten();
         self.filtered = filter_and_rank_conversations(
             &self.items,
             self.input.value(),
@@ -425,9 +338,7 @@ impl PickerScreen {
                     priced_usd: g.priced_usd,
                     has_priced: g.has_priced,
                 });
-                for idx in g.indices {
-                    rows.push(PickerRow::Conversation(idx));
-                }
+                rows.extend(g.indices.into_iter().map(PickerRow::Conversation));
             }
             self.display_rows = rows;
         } else {
@@ -440,21 +351,20 @@ impl PickerScreen {
         }
 
         if self.display_rows.is_empty() {
-            self.selected = 0;
-            self.scroll_offset = 0;
+            (self.selected, self.scroll_offset) = (0, 0);
         } else {
             if self.selected >= self.display_rows.len() {
-                self.selected = self.last_selectable_row();
+                self.selected = self.edge_selectable_row(true);
             }
             if !matches!(self.display_rows[self.selected], PickerRow::Conversation(_)) {
-                self.selected = self.first_selectable_row();
+                self.selected = self.edge_selectable_row(false);
             }
         }
     }
 
     fn visible_columns(&self, inner_w: usize) -> Vec<PickerCol> {
         use ConversationSortField as F;
-        let candidates: &[(PickerCol, bool)] = &[
+        [
             (PickerCol::Sort(F::Modified), true),
             (PickerCol::Sort(F::Id), true),
             (PickerCol::Sort(F::Title), true),
@@ -474,269 +384,200 @@ impl PickerScreen {
                 self.has_cli && self.has_desktop && inner_w >= 140,
             ),
             (PickerCol::Diag, self.has_diag && inner_w >= 150),
-        ];
-        candidates
-            .iter()
-            .filter_map(|&(col, visible)| visible.then_some(col))
-            .collect()
+        ]
+        .into_iter()
+        .filter_map(|(col, visible)| visible.then_some(col))
+        .collect()
     }
 
-    fn cycle_sort_field(&mut self) {
-        let fields: Vec<ConversationSortField> = self
-            .visible_columns(self.last_list_width.unwrap_or(usize::MAX))
-            .into_iter()
-            .filter_map(PickerCol::sort_field)
-            .collect();
-        let next_field = fields
-            .iter()
-            .position(|&f| f == self.sort.field)
-            .map_or(ConversationSortField::Modified, |idx| {
-                fields[(idx + 1) % fields.len()]
-            });
-        self.sort = ConversationSort {
-            field: next_field,
-            dir: next_field.default_dir(),
-        };
-        self.selected = 0;
-        self.recompute_filtered();
-    }
-
-    fn click_sort_field(&mut self, field: ConversationSortField) {
-        self.sort = self.sort.click(field);
-        self.selected = 0;
-        self.recompute_filtered();
-    }
-
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
-        self.status_msg = None;
-        let page = self.table_hit.data_rows.max(5) as isize;
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c' | 'C') => return PickerAction::Quit,
-                KeyCode::Char('n' | 'j') => {
-                    self.move_selection(1);
-                    return PickerAction::Continue;
-                }
-                KeyCode::Char('p' | 'k') => {
-                    self.move_selection(-1);
-                    return PickerAction::Continue;
-                }
-                _ => {}
+    fn apply_cmd(&mut self, cmd: PickerCmd, has_back: bool) -> ScreenAction {
+        match cmd {
+            PickerCmd::StartSearch => self.searching = true,
+            PickerCmd::ExitSearch => self.searching = false,
+            PickerCmd::ClearQuery => {
+                self.input.reset();
+                self.searching = false;
+                self.reset_and_recompute();
             }
-        }
-
-        if self.searching {
-            match key.code {
-                KeyCode::Esc => self.searching = false,
-                KeyCode::Enter => {
-                    if let Some(id) = self.selected_conversation_id() {
-                        return PickerAction::Select(id);
-                    }
-                    self.searching = false;
-                }
-                KeyCode::Up => self.move_selection(-1),
-                KeyCode::Down => self.move_selection(1),
-                KeyCode::PageUp => self.move_selection(-page),
-                KeyCode::PageDown => self.move_selection(page),
-                _ => {
-                    if let Some(changed) = self.input.handle_event(&Event::Key(key)) {
-                        if changed.value {
-                            self.selected = 0;
-                            self.scroll_offset = 0;
-                            self.recompute_filtered();
-                        }
-                    }
-                }
-            }
-            return PickerAction::Continue;
-        }
-
-        match key.code {
-            KeyCode::Char('q') => return PickerAction::Quit,
-            KeyCode::Char('b') => return PickerAction::Back,
-            KeyCode::Esc => {
+            PickerCmd::Esc => {
                 if !self.input.value().is_empty()
                     || self.source_filter != SourceFilter::All
                     || self.cwd_only
                 {
                     self.input.reset();
-                    self.source_filter = SourceFilter::All;
-                    self.cwd_only = false;
-                    self.selected = 0;
-                    self.scroll_offset = 0;
-                    self.recompute_filtered();
+                    (self.source_filter, self.cwd_only) = (SourceFilter::All, false);
+                    self.reset_and_recompute();
                 } else {
-                    return PickerAction::Back;
+                    return ScreenAction::Back;
                 }
             }
-            KeyCode::Char('/') => self.searching = true,
-            KeyCode::Char('a') => {
-                self.show_subagents = !self.show_subagents;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
-            }
-            KeyCode::Char('w') if self.current_dir.is_some() => {
-                self.cwd_only = !self.cwd_only;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
-            }
-            KeyCode::Char('W') => {
-                let pinned = self.selected_conversation_id();
-                self.grouped = !self.grouped;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
-                if let Some(id) = pinned.as_deref() {
-                    self.select_conversation_id(id);
-                }
-            }
-            KeyCode::Char('f') if self.has_cli && self.has_desktop => {
-                self.source_filter = self.source_filter.next();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
-            }
-            KeyCode::Char('s') => self.cycle_sort_field(),
-            KeyCode::Char('S') => {
-                self.sort = self.sort.toggle_dir();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
-            }
-            KeyCode::Char('r') => return PickerAction::Reload,
-            KeyCode::Char('y') => {
-                if let Some(id) = self.selected_conversation_id() {
-                    return PickerAction::CopyId(id);
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(id) = self.selected_conversation_id() {
-                    return PickerAction::Select(id);
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::PageUp => self.move_selection(-page),
-            KeyCode::PageDown => self.move_selection(page),
-            KeyCode::Home | KeyCode::Char('g') => {
-                self.selected = self.first_selectable_row();
-                self.scroll_offset = 0;
-            }
-            KeyCode::End | KeyCode::Char('G') => self.selected = self.last_selectable_row(),
-            _ => {}
-        }
-        PickerAction::Continue
-    }
-
-    fn apply_click(&mut self, click: PickerClick, has_back: bool) -> PickerAction {
-        match click {
-            PickerClick::StartSearch => self.searching = true,
-            PickerClick::ExitSearch => self.searching = false,
-            PickerClick::ClearQuery => {
-                self.input.reset();
-                self.searching = false;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
-            }
-            PickerClick::CycleSource => {
-                if self.has_cli && self.has_desktop || self.source_filter != SourceFilter::All {
+            PickerCmd::CycleSource => {
+                if (self.has_cli && self.has_desktop) || self.source_filter != SourceFilter::All {
                     self.source_filter = self.source_filter.next();
                     self.searching = false;
-                    self.selected = 0;
-                    self.scroll_offset = 0;
-                    self.recompute_filtered();
+                    self.reset_and_recompute();
                 }
             }
-            PickerClick::ToggleCwd => {
+            PickerCmd::ToggleCwd => {
                 if self.current_dir.is_some() {
                     self.cwd_only = !self.cwd_only;
                     self.searching = false;
-                    self.selected = 0;
-                    self.scroll_offset = 0;
-                    self.recompute_filtered();
+                    self.reset_and_recompute();
                 }
             }
-            PickerClick::ToggleGroup => {
+            PickerCmd::ToggleGroup => {
                 let pinned = self.selected_conversation_id();
                 self.grouped = !self.grouped;
                 self.searching = false;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
+                self.reset_and_recompute();
                 if let Some(id) = pinned.as_deref() {
                     self.select_conversation_id(id);
                 }
             }
-            PickerClick::OpenSelected => {
+            PickerCmd::OpenSelected => {
                 if let Some(id) = self.selected_conversation_id() {
-                    return PickerAction::Select(id);
+                    return ScreenAction::OpenConversation(id);
                 }
-            }
-            PickerClick::CopyId => {
-                if let Some(id) = self.selected_conversation_id() {
-                    return PickerAction::CopyId(id);
-                }
-            }
-            PickerClick::CycleSortField => {
                 self.searching = false;
-                self.cycle_sort_field();
             }
-            PickerClick::ToggleSubagents => {
+            PickerCmd::CopyId => {
+                if let Some(id) = self.selected_conversation_id() {
+                    return ScreenAction::CopyId {
+                        id,
+                        is_subagent: false,
+                    };
+                }
+            }
+            PickerCmd::CycleSortField => {
+                self.searching = false;
+                let fields: Vec<_> = self
+                    .visible_columns(self.last_list_width.unwrap_or(usize::MAX))
+                    .into_iter()
+                    .filter_map(PickerCol::sort_field)
+                    .collect();
+                let next_field =
+                    step_cycle(&fields, self.sort.field, 1, ConversationSortField::Modified);
+                self.sort = ConversationSort {
+                    field: next_field,
+                    dir: next_field.default_dir(),
+                };
+                self.reset_and_recompute();
+            }
+            PickerCmd::ToggleSortDir => {
+                self.sort = self.sort.toggle_dir();
+                self.reset_and_recompute();
+            }
+            PickerCmd::ToggleSubagents => {
                 self.searching = false;
                 self.show_subagents = !self.show_subagents;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.recompute_filtered();
+                self.reset_and_recompute();
             }
-            PickerClick::Reload => {
+            PickerCmd::Move(delta) => self.move_selection(delta),
+            PickerCmd::JumpHome => {
+                (self.selected, self.scroll_offset) = (self.edge_selectable_row(false), 0);
+            }
+            PickerCmd::JumpEnd => self.selected = self.edge_selectable_row(true),
+            PickerCmd::Reload => {
                 self.searching = false;
-                return PickerAction::Reload;
+                return ScreenAction::Refresh;
             }
-            PickerClick::Back if has_back => return PickerAction::Back,
-            PickerClick::Back => {}
-            PickerClick::Quit => return PickerAction::Quit,
+            PickerCmd::Back if has_back => return ScreenAction::Back,
+            PickerCmd::Back => {}
+            PickerCmd::Quit => return ScreenAction::Quit,
         }
-        PickerAction::Continue
+        ScreenAction::Continue
     }
 
-    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, has_back: bool) -> PickerAction {
-        let pos = Position::new(mouse.column, mouse.row);
-        let len = self.display_rows.len();
-        match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                self.status_msg = None;
-                self.move_selection(-3);
+    pub(super) fn handle_key(&mut self, key: KeyEvent) -> ScreenAction {
+        self.status_msg = None;
+        let page = self.table_hit.data_rows.max(5) as isize;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c' | 'C') => return ScreenAction::Quit,
+                KeyCode::Char('n' | 'j') => return self.apply_cmd(PickerCmd::Move(1), true),
+                KeyCode::Char('p' | 'k') => return self.apply_cmd(PickerCmd::Move(-1), true),
+                _ => {}
             }
-            MouseEventKind::ScrollDown => {
+        }
+        let cmd = if self.searching {
+            match key.code {
+                KeyCode::Esc => PickerCmd::ExitSearch,
+                KeyCode::Enter => PickerCmd::OpenSelected,
+                KeyCode::Up => PickerCmd::Move(-1),
+                KeyCode::Down => PickerCmd::Move(1),
+                KeyCode::PageUp => PickerCmd::Move(-page),
+                KeyCode::PageDown => PickerCmd::Move(page),
+                _ => {
+                    if self
+                        .input
+                        .handle_event(&Event::Key(key))
+                        .is_some_and(|c| c.value)
+                    {
+                        self.reset_and_recompute();
+                    }
+                    return ScreenAction::Continue;
+                }
+            }
+        } else {
+            match key.code {
+                KeyCode::Char('q') => PickerCmd::Quit,
+                KeyCode::Char('b') => PickerCmd::Back,
+                KeyCode::Esc => PickerCmd::Esc,
+                KeyCode::Char('/') => PickerCmd::StartSearch,
+                KeyCode::Char('a') => PickerCmd::ToggleSubagents,
+                KeyCode::Char('w') => PickerCmd::ToggleCwd,
+                KeyCode::Char('W') => PickerCmd::ToggleGroup,
+                KeyCode::Char('f') => PickerCmd::CycleSource,
+                KeyCode::Char('s') => PickerCmd::CycleSortField,
+                KeyCode::Char('S') => PickerCmd::ToggleSortDir,
+                KeyCode::Char('r') => PickerCmd::Reload,
+                KeyCode::Char('y') => PickerCmd::CopyId,
+                KeyCode::Enter => PickerCmd::OpenSelected,
+                KeyCode::Up | KeyCode::Char('k') => PickerCmd::Move(-1),
+                KeyCode::Down | KeyCode::Char('j') => PickerCmd::Move(1),
+                KeyCode::PageUp => PickerCmd::Move(-page),
+                KeyCode::PageDown => PickerCmd::Move(page),
+                KeyCode::Home | KeyCode::Char('g') => PickerCmd::JumpHome,
+                KeyCode::End | KeyCode::Char('G') => PickerCmd::JumpEnd,
+                _ => return ScreenAction::Continue,
+            }
+        };
+        self.apply_cmd(cmd, true)
+    }
+
+    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, has_back: bool) -> ScreenAction {
+        let pos = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 self.status_msg = None;
-                self.move_selection(3);
+                self.move_selection(if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                    -3
+                } else {
+                    3
+                });
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.status_msg = None;
-                if let Some(click) = self
+                if let Some(cmd) = self
                     .search_hits
                     .hit(pos)
                     .or_else(|| self.footer_hits.hit(pos))
                 {
-                    return self.apply_click(click, has_back);
+                    return self.apply_cmd(cmd, has_back);
                 }
                 if self.search_bar.contains(pos) {
                     self.searching = true;
-                    return PickerAction::Continue;
-                }
-                if let Some(Some(col)) = self.header_hits.col_at(pos) {
+                } else if let Some(Some(col)) = self.header_hits.col_at(pos) {
                     self.searching = false;
-                    self.click_sort_field(col);
-                    return PickerAction::Continue;
-                }
-                if let Some(target) = self.table_hit.row_at(pos, self.scroll_offset, len) {
+                    self.sort = self.sort.click(col);
+                    self.reset_and_recompute();
+                } else if let Some(target) =
+                    self.table_hit
+                        .row_at(pos, self.scroll_offset, self.display_rows.len())
+                {
                     if let PickerRow::Conversation(item_idx) = self.display_rows[target] {
                         if self.selected == target && !self.searching {
-                            return PickerAction::Select(
+                            return ScreenAction::OpenConversation(
                                 self.items[item_idx].conversation_id.clone(),
                             );
                         }
@@ -749,7 +590,7 @@ impl PickerScreen {
             }
             _ => {}
         }
-        PickerAction::Continue
+        ScreenAction::Continue
     }
 
     pub(super) fn draw(
@@ -771,12 +612,12 @@ impl PickerScreen {
         } else {
             String::new()
         };
-        let live_mark = if pal.ascii { "* Live" } else { "● Live" };
         let title = format!(
-            " agy-statusline conversations {sep} {}/{}{sub_tag}{grp_tag} {sep} {} {sep} {timezone} {sep} {live_mark} ",
+            " agy-statusline conversations {sep} {}/{}{sub_tag}{grp_tag} {sep} {} {sep} {timezone} {sep} {} ",
             self.filtered.len(),
             self.items.len(),
             self.sort.label(pal.ascii),
+            pal.sym("* Live", "● Live"),
         );
         let block = pal.pane_block(title, true);
         let inner = block.inner(area);
@@ -790,15 +631,12 @@ impl PickerScreen {
             return;
         }
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .split(inner);
-
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
         self.draw_search_bar(frame, chunks[0], pal);
         self.draw_list(frame, chunks[1], area, pal);
         self.footer_hits = self.draw_footer(frame, chunks[2], has_back, pal);
@@ -812,9 +650,8 @@ impl PickerScreen {
             let prefix_w = 3u16.min(area.width);
             let input_area = Rect {
                 x: area.x.saturating_add(prefix_w),
-                y: area.y,
                 width: area.width.saturating_sub(prefix_w),
-                height: area.height,
+                ..area
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(" / ", pal.bold(Color::Cyan))),
@@ -838,50 +675,56 @@ impl PickerScreen {
             frame.set_cursor_position(Position::new(cursor_x, area.y));
             return;
         }
+
         let mut bar = SpanBar::new(area);
+        let cwd_badge = self
+            .cwd_only
+            .then(|| {
+                self.current_dir.as_deref().map(|d| {
+                    format!(
+                        "[Cwd:{}]",
+                        d.file_name().and_then(|n| n.to_str()).unwrap_or(".")
+                    )
+                })
+            })
+            .flatten();
         let src_badge = (self.source_filter != SourceFilter::All)
             .then(|| format!("[Src:{}]", self.source_filter.label()));
-        let cwd_badge = if self.cwd_only {
-            self.cwd_label().map(|name| format!("[Cwd:{name}]"))
-        } else {
-            None
-        };
+
         if query_val.is_empty() {
             let _ = bar.push_click(
                 " Press / to fuzzy-search by title, model, workspace, or ID",
                 pal.dim(),
-                PickerClick::StartSearch,
+                PickerCmd::StartSearch,
             );
         } else {
-            let ellipsis = pal.ellipsis();
             let clear_label = "(Esc clear)";
-            let reserved = 3
-                + 2
+            let reserved = 5
                 + clear_label.len()
                 + src_badge.as_ref().map_or(0, |s| 2 + s.len())
                 + cwd_badge.as_ref().map_or(0, |s| 2 + s.len());
             let total_w = usize::from(area.width);
-            let query_budget = total_w
+            let budget = total_w
                 .checked_sub(reserved)
                 .filter(|&b| b > 0)
                 .unwrap_or_else(|| total_w.saturating_sub(3));
-            let shown_query = truncate_to_width(query_val, query_budget, ellipsis);
-            let _ = bar.push_click(" / ", pal.bold(Color::Yellow), PickerClick::StartSearch);
+            let _ = bar.push_click(" / ", pal.bold(Color::Yellow), PickerCmd::StartSearch);
             let _ = bar.push_click(
-                shown_query,
+                truncate_to_width(query_val, budget, pal.ellipsis()),
                 pal.bold(Color::Yellow),
-                PickerClick::StartSearch,
+                PickerCmd::StartSearch,
             );
             let _ = bar.push("  ", Style::default());
-            let _ = bar.push_click(clear_label, pal.dim(), PickerClick::ClearQuery);
+            let _ = bar.push_click(clear_label, pal.dim(), PickerCmd::ClearQuery);
         }
-        if let Some(badge) = cwd_badge {
-            let _ = bar.push("  ", Style::default());
-            let _ = bar.push_click(badge, pal.bold(Color::Green), PickerClick::ToggleCwd);
-        }
-        if let Some(badge) = src_badge {
-            let _ = bar.push("  ", Style::default());
-            let _ = bar.push_click(badge, pal.bold(Color::Yellow), PickerClick::CycleSource);
+        for (badge, color, cmd) in [
+            (cwd_badge, Color::Green, PickerCmd::ToggleCwd),
+            (src_badge, Color::Yellow, PickerCmd::CycleSource),
+        ] {
+            if let Some(b) = badge {
+                let _ = bar.push("  ", Style::default());
+                let _ = bar.push_click(b, pal.bold(color), cmd);
+            }
         }
         let (line, hits) = bar.finish();
         self.search_hits = hits;
@@ -901,42 +744,32 @@ impl PickerScreen {
             } else {
                 "  No conversations match the current filter (press Esc to clear)."
             };
-            frame.render_widget(Paragraph::new(Line::styled(msg, pal.dim())), list_area);
-            self.table_hit = TableHit {
-                pane: list_area,
-                ..Default::default()
-            };
+            self.table_hit = render_empty_pane(frame, list_area, None, msg, pal);
             self.header_hits = HeaderHits::default();
             return;
         }
 
         let inner_w = usize::from(list_area.width);
         self.last_list_width = Some(inner_w);
-        let show_full_time = inner_w >= 82;
-        let ellipsis = pal.ellipsis();
-        let active_mark = if pal.ascii { "*" } else { "●" };
-
+        let (show_full_time, ellipsis, active_mark) =
+            (inner_w >= 82, pal.ellipsis(), pal.sym("*", "●"));
         let cols = self.visible_columns(inner_w);
-        let widths: Vec<Constraint> = cols
-            .iter()
-            .map(|&col| col.constraint(show_full_time))
-            .collect();
-        let hdr_cells: Vec<Cell<'static>> =
-            cols.iter().map(|&col| col.header(self.sort, pal)).collect();
-        let hit_cols: Vec<Option<ConversationSortField>> =
-            cols.iter().map(|&col| col.sort_field()).collect();
-        let chrome = TableChrome {
-            highlight: true,
-            header: true,
-            footer: false,
-            border: false,
-        };
-        self.header_hits = compute_header_hits(list_area, &hit_cols, &widths, chrome, 2);
+        let specs: Vec<_> = cols.iter().map(|&col| col.spec(show_full_time)).collect();
+        let widths: Vec<Constraint> = specs.iter().map(|s| s.0).collect();
+        let header = Row::new(
+            cols.iter()
+                .zip(specs.iter())
+                .map(|(&col, &(_, right))| col.header(self.sort, right, pal)),
+        )
+        .style(pal.dim());
+        let hit_cols: Vec<_> = cols.iter().map(|&col| col.sort_field()).collect();
+        self.header_hits = compute_header_hits(list_area, &hit_cols, &widths, false);
 
         let total_rows = self.display_rows.len();
         let visible_rows = usize::from(list_area.height).saturating_sub(1).max(1);
-        let max_offset = total_rows.saturating_sub(visible_rows);
-        let mut offset = self.scroll_offset.min(max_offset);
+        let mut offset = self
+            .scroll_offset
+            .min(total_rows.saturating_sub(visible_rows));
         if self.selected < offset {
             offset = self.selected;
         } else if self.selected >= offset + visible_rows {
@@ -954,9 +787,10 @@ impl PickerScreen {
         }
         self.scroll_offset = offset;
         let window_end = (offset + visible_rows).min(total_rows);
-        let col_count = cols.len();
-        let group_arrow = if pal.ascii { ">" } else { "▸" };
-        let sep = pal.sep();
+        let (group_arrow, sep) = (pal.sym(">", "▸"), pal.sep());
+        let opt_trunc = |s: Option<&str>, max: usize| {
+            s.map_or_else(|| "-".to_string(), |v| truncate_to_width(v, max, ellipsis))
+        };
 
         // Viewport virtualization: build only the ~30-40 visible rows instead of all 1,000+ rows.
         let rows: Vec<Row<'static>> = self.display_rows[offset..window_end]
@@ -976,20 +810,15 @@ impl PickerScreen {
                     };
                     let summary = format!(
                         "{group_arrow} {label} ({count} {sep} {}{cost_part})",
-                        fmt_tok(*total_tokens),
+                        fmt_tok(*total_tokens)
                     );
                     let hdr_style = if pal.no_color {
                         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                     } else {
                         pal.bold(Color::Blue)
                     };
-                    let mut cells = Vec::with_capacity(col_count);
-                    cells.push(Cell::from("").style(hdr_style));
-                    cells.push(Cell::from("").style(hdr_style));
-                    cells.push(Cell::from(summary).style(hdr_style));
-                    while cells.len() < col_count {
-                        cells.push(Cell::from("").style(hdr_style));
-                    }
+                    let mut cells = vec![Cell::from("").style(hdr_style); cols.len()];
+                    cells[2] = Cell::from(summary).style(hdr_style);
                     Row::new(cells)
                 }
                 PickerRow::Conversation(idx) => {
@@ -999,129 +828,109 @@ impl PickerScreen {
                     let is_killed = it.status == Some(ConversationStatus::Killed);
                     let is_sub = it.parent_conversation_id.is_some();
 
-                    let cells: Vec<Cell<'static>> = cols
-                        .iter()
-                        .map(|&col| match col {
-                            PickerCol::Sort(ConversationSortField::Modified) => {
-                                let time_str = if it.last_modified_local.is_empty() {
-                                    "-".to_string()
-                                } else if show_full_time {
-                                    it.last_modified_local.clone()
-                                } else {
-                                    it.last_modified_local
-                                        .get(5..16)
-                                        .unwrap_or(&it.last_modified_local)
-                                        .to_string()
-                                };
-                                Cell::from(time_str).style(pal.dim())
-                            }
-                            PickerCol::Sort(ConversationSortField::Id) => {
-                                let short_id: String = it.conversation_id.chars().take(8).collect();
-                                if is_running {
-                                    Cell::from(format!("{active_mark} {short_id}"))
-                                        .style(pal.bold(Color::Green))
-                                } else if is_active {
-                                    Cell::from(format!("{active_mark} {short_id}"))
-                                        .style(pal.bold(Color::Cyan))
-                                } else {
-                                    Cell::from(format!("  {short_id}")).style(pal.dim())
-                                }
-                            }
-                            PickerCol::Sort(ConversationSortField::Title) => {
-                                let title_style = if is_running {
-                                    pal.bold(Color::Green)
-                                } else if is_active {
-                                    pal.bold(Color::White)
-                                } else if is_sub {
-                                    pal.fg(Color::Magenta)
-                                } else if it.title.is_none() || is_killed {
-                                    pal.dim()
-                                } else {
-                                    Style::default()
-                                };
-                                Cell::from(format_conversation_display_title(it)).style(title_style)
-                            }
-                            PickerCol::Sort(ConversationSortField::Model) => {
-                                let model = it.model.as_deref().map_or_else(
-                                    || "-".to_string(),
-                                    |m| truncate_to_width(m, 14, ellipsis),
-                                );
-                                let style = if it.model.is_some() {
+                    let cells = cols.iter().map(|&col| match col {
+                        PickerCol::Sort(ConversationSortField::Modified) => {
+                            let s = if it.last_modified_local.is_empty() {
+                                "-"
+                            } else if show_full_time {
+                                &it.last_modified_local
+                            } else {
+                                it.last_modified_local
+                                    .get(5..16)
+                                    .unwrap_or(&it.last_modified_local)
+                            };
+                            Cell::from(s.to_string()).style(pal.dim())
+                        }
+                        PickerCol::Sort(ConversationSortField::Id) => {
+                            let short_id: String = it.conversation_id.chars().take(8).collect();
+                            let (prefix, style) = if is_running {
+                                (active_mark, pal.bold(Color::Green))
+                            } else if is_active {
+                                (active_mark, pal.bold(Color::Cyan))
+                            } else {
+                                (" ", pal.dim())
+                            };
+                            Cell::from(format!("{prefix} {short_id}")).style(style)
+                        }
+                        PickerCol::Sort(ConversationSortField::Title) => {
+                            let style = if is_running {
+                                pal.bold(Color::Green)
+                            } else if is_active {
+                                pal.bold(Color::White)
+                            } else if is_sub {
+                                pal.fg(Color::Magenta)
+                            } else if it.title.is_none() || is_killed {
+                                pal.dim()
+                            } else {
+                                Style::default()
+                            };
+                            Cell::from(format_conversation_display_title(it)).style(style)
+                        }
+                        PickerCol::Sort(ConversationSortField::Model) => {
+                            Cell::from(opt_trunc(it.model.as_deref(), 14)).style(
+                                if it.model.is_some() {
                                     pal.fg(Color::Cyan)
                                 } else {
                                     pal.dim()
-                                };
-                                Cell::from(model).style(style)
-                            }
-                            PickerCol::Sort(ConversationSortField::Workspace) => {
-                                let ws = it.workspace.as_deref().map_or_else(
-                                    || "-".to_string(),
-                                    |w| truncate_to_width(w, 14, ellipsis),
-                                );
-                                Cell::from(ws).style(pal.fg(Color::Blue))
-                            }
-                            PickerCol::Sort(ConversationSortField::Turns) => {
-                                right_cell(format_conversation_turns(it), pal.dim())
-                            }
-                            PickerCol::Sort(ConversationSortField::Tokens) => right_cell(
-                                format_conversation_tokens(it),
-                                if it.total_tokens > 0 {
-                                    Style::default()
-                                } else {
-                                    pal.dim()
                                 },
-                            ),
-                            PickerCol::Sort(ConversationSortField::CacheHit) => right_cell(
-                                format_pct(it.cache_hit_pct),
-                                pal.cache_hit_style(it.cache_hit_pct),
-                            ),
-                            PickerCol::Sort(ConversationSortField::Cost) => {
-                                let cost_style = match it.priced_usd {
-                                    Some(c) if c >= 1.0 => pal.fg(Color::Yellow),
-                                    Some(_) => Style::default(),
-                                    None => pal.dim(),
-                                };
-                                right_cell(format_conversation_cost(it), cost_style)
-                            }
-                            PickerCol::Sort(ConversationSortField::Duration) => {
-                                right_cell(format_conversation_duration(it), pal.dim())
-                            }
-                            PickerCol::Sort(ConversationSortField::Subagents) => {
-                                let sub_style = if it.subagent_count > 0 {
-                                    pal.fg(Color::Magenta)
-                                } else {
-                                    pal.dim()
-                                };
-                                right_cell(format_conversation_subagents(it), sub_style)
-                            }
-                            PickerCol::Sort(ConversationSortField::Source) => {
-                                Cell::from(format_conversation_source_tag(it)).style(pal.dim())
-                            }
-                            PickerCol::Diag => {
-                                let diag = format_diagnostics_compact(&it.diagnostics, pal.ascii)
-                                    .map_or_else(
-                                        || "-".to_string(),
-                                        |d| truncate_to_width(&d, 10, ellipsis),
-                                    );
-                                let diag_style = if it.diagnostics.is_empty() {
+                            )
+                        }
+                        PickerCol::Sort(ConversationSortField::Workspace) => {
+                            Cell::from(opt_trunc(it.workspace.as_deref(), 14))
+                                .style(pal.fg(Color::Blue))
+                        }
+                        PickerCol::Sort(ConversationSortField::Turns) => {
+                            right_cell(format_conversation_turns(it), pal.dim())
+                        }
+                        PickerCol::Sort(ConversationSortField::Tokens) => right_cell(
+                            format_conversation_tokens(it),
+                            if it.total_tokens > 0 {
+                                Style::default()
+                            } else {
+                                pal.dim()
+                            },
+                        ),
+                        PickerCol::Sort(ConversationSortField::CacheHit) => right_cell(
+                            format_pct(it.cache_hit_pct),
+                            pal.cache_hit_style(it.cache_hit_pct),
+                        ),
+                        PickerCol::Sort(ConversationSortField::Cost) => right_cell(
+                            format_conversation_cost(it),
+                            match it.priced_usd {
+                                Some(c) if c >= 1.0 => pal.fg(Color::Yellow),
+                                Some(_) => Style::default(),
+                                None => pal.dim(),
+                            },
+                        ),
+                        PickerCol::Sort(ConversationSortField::Duration) => {
+                            right_cell(format_conversation_duration(it), pal.dim())
+                        }
+                        PickerCol::Sort(ConversationSortField::Subagents) => right_cell(
+                            format_conversation_subagents(it),
+                            if it.subagent_count > 0 {
+                                pal.fg(Color::Magenta)
+                            } else {
+                                pal.dim()
+                            },
+                        ),
+                        PickerCol::Sort(ConversationSortField::Source) => {
+                            Cell::from(format_conversation_source_tag(it)).style(pal.dim())
+                        }
+                        PickerCol::Diag => {
+                            let d = format_diagnostics_compact(&it.diagnostics, pal.ascii);
+                            Cell::from(opt_trunc(d.as_deref(), 10)).style(
+                                if it.diagnostics.is_empty() {
                                     pal.dim()
                                 } else {
                                     pal.fg(Color::Yellow)
-                                };
-                                Cell::from(diag).style(diag_style)
-                            }
-                        })
-                        .collect();
+                                },
+                            )
+                        }
+                    });
                     Row::new(cells)
                 }
             })
             .collect();
-
-        let table = Table::new(rows, widths)
-            .header(Row::new(hdr_cells).style(pal.dim()))
-            .column_spacing(1)
-            .row_highlight_style(pal.selected_row(true))
-            .highlight_symbol(pal.highlight_symbol());
 
         let sb_area = Rect::new(
             outer_area.x,
@@ -1130,16 +939,10 @@ impl PickerScreen {
             list_area.height,
         );
         let mut local_state = TableState::default();
-        self.table_hit = render_table_with_scrollbar(
-            frame,
-            table,
-            (list_area, sb_area),
-            &mut local_state,
-            self.selected,
-            total_rows,
-            Some(offset),
-            chrome,
-        );
+        self.table_hit = PaneTable::new(rows, widths, self.selected, true)
+            .header(header)
+            .virtualized(offset, total_rows, sb_area)
+            .render(frame, list_area, &mut local_state, pal);
     }
 
     fn draw_footer(
@@ -1148,59 +951,62 @@ impl PickerScreen {
         area: Rect,
         has_back: bool,
         pal: &Palette,
-    ) -> ClickRegions<PickerClick> {
-        render_footer_bar(
+    ) -> ClickRegions<PickerCmd> {
+        use PickerCmd as C;
+        if self.searching {
+            let prefix = format!(
+                "Type to search {} {} Select",
+                pal.sep(),
+                pal.sym("Up/Dn", "↑↓")
+            );
+            return render_footer_items(
+                frame,
+                area,
+                self.status_msg.as_deref(),
+                pal,
+                Some(&prefix),
+                &[
+                    (true, "Enter Open", C::OpenSelected),
+                    (true, "Esc Done", C::ExitSearch),
+                ],
+            );
+        }
+        let items = [
+            (true, "/ Search", C::StartSearch),
+            (true, "Enter Open", C::OpenSelected),
+            (true, "y Copy", C::CopyId),
+            (true, "s/S Sort", C::CycleSortField),
+            (self.current_dir.is_some(), "w Cwd", C::ToggleCwd),
+            (true, "W Group", C::ToggleGroup),
+            (true, "a Sub", C::ToggleSubagents),
+            (self.has_cli && self.has_desktop, "f Src", C::CycleSource),
+            (true, "r Reload", C::Reload),
+            (has_back, "b Back", C::Back),
+            (true, "q Quit", C::Quit),
+        ];
+        render_footer_items(
             frame,
             area,
             self.status_msg.as_deref(),
             pal,
-            |bar, sep, dim| {
-                if self.searching {
-                    let nav = if pal.ascii { "Up/Dn" } else { "↑↓" };
-                    let _ = bar.push(format!("Type to search{sep}{nav} Select"), dim);
-                    let _ =
-                        bar.push_sep_click(sep, dim, "Enter Open", dim, PickerClick::OpenSelected);
-                    let _ = bar.push_sep_click(sep, dim, "Esc Done", dim, PickerClick::ExitSearch);
-                } else {
-                    let nav = if pal.ascii { "j/k" } else { "↑↓/jk" };
-                    let _ = bar.push(format!("{nav} Select"), dim);
-                    let _ = bar.push_sep_click(sep, dim, "/ Search", dim, PickerClick::StartSearch);
-                    let _ =
-                        bar.push_sep_click(sep, dim, "Enter Open", dim, PickerClick::OpenSelected);
-                    let _ = bar.push_sep_click(sep, dim, "y Copy", dim, PickerClick::CopyId);
-                    let _ =
-                        bar.push_sep_click(sep, dim, "s/S Sort", dim, PickerClick::CycleSortField);
-                    if self.current_dir.is_some() {
-                        let _ = bar.push_sep_click(sep, dim, "w Cwd", dim, PickerClick::ToggleCwd);
-                    }
-                    let _ = bar.push_sep_click(sep, dim, "W Group", dim, PickerClick::ToggleGroup);
-                    let _ =
-                        bar.push_sep_click(sep, dim, "a Sub", dim, PickerClick::ToggleSubagents);
-                    if self.has_cli && self.has_desktop {
-                        let _ =
-                            bar.push_sep_click(sep, dim, "f Src", dim, PickerClick::CycleSource);
-                    }
-                    let _ = bar.push_sep_click(sep, dim, "r Reload", dim, PickerClick::Reload);
-                    if has_back {
-                        let _ = bar.push_sep_click(sep, dim, "b Back", dim, PickerClick::Back);
-                    }
-                    let _ = bar.push_sep_click(sep, dim, "q Quit", dim, PickerClick::Quit);
-                }
-            },
+            Some(pal.sym("j/k Select", "↑↓/jk Select")),
+            &items,
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     use super::*;
+    use crate::stats::metric::SortDir;
+    use crate::stats::test_util::{
+        buf_text, click, click_rect, csort, hit_rect, key, mouse, rect_text, test_term, type_str,
+        ASCII_PAL, PLAIN_PAL,
+    };
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
+    const ID_ROOT: &str = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+    const ID_SUB: &str = "9a1482f2-6b16-434c-99cd-fe86aa60ab9c";
+    const ID_DESK: &str = "deadbeef-1111-4111-8111-111111111111";
 
     fn item(
         id: &str,
@@ -1237,7 +1043,7 @@ mod tests {
     fn sample_items() -> Vec<ConversationListItem> {
         vec![
             item(
-                "8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
+                ID_ROOT,
                 "cli",
                 "Cache Hit Investigation",
                 Some("agy-statusline"),
@@ -1246,16 +1052,16 @@ mod tests {
                 1_795_500_000,
             ),
             item(
-                "9a1482f2-6b16-434c-99cd-fe86aa60ab9c",
+                ID_SUB,
                 "cli",
                 "Subagent Research",
                 None,
-                Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b"),
+                Some(ID_ROOT),
                 Some("research"),
                 1_795_499_900,
             ),
             item(
-                "deadbeef-1111-4111-8111-111111111111",
+                ID_DESK,
                 "desktop",
                 "Desktop UI Polish",
                 Some("frontend-app"),
@@ -1266,18 +1072,32 @@ mod tests {
         ]
     }
 
+    fn draw_picker(
+        term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+        p: &mut PickerScreen,
+        has_back: bool,
+        pal: &Palette,
+    ) -> String {
+        term.draw(|f| p.draw(f, f.area(), "UTC+08:00", has_back, pal))
+            .unwrap();
+        buf_text(term.backend().buffer())
+    }
+
+    fn click_ftr(p: &mut PickerScreen, target: PickerCmd, has_back: bool) -> ScreenAction {
+        let r = hit_rect(&p.footer_hits, target);
+        p.handle_mouse(click_rect(r), has_back)
+    }
+
     #[test]
     fn picker_supports_fuzzy_search_tui_input_editing_and_mouse_actions() {
         let mut p = PickerScreen::new(
             sample_items(),
-            Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b"),
+            Some(ID_ROOT),
             &ConversationsViewOptions::default(),
             ConversationSort::default(),
         );
-        // Subagents hidden by default -> 2 top-level rows.
         assert_eq!(p.filtered.len(), 2);
 
-        // Toggle subagents ('a') and cycle source ('f').
         p.handle_key(key(KeyCode::Char('a')));
         assert_eq!(p.filtered.len(), 3);
         p.handle_key(key(KeyCode::Char('f')));
@@ -1287,49 +1107,28 @@ mod tests {
         p.handle_key(key(KeyCode::Char('f')));
         assert_eq!(p.filtered.len(), 3);
 
-        // Fuzzy query via tui-input: "frnt pol" matches "frontend-app" + "Desktop UI Polish".
         p.handle_key(key(KeyCode::Char('/')));
         assert!(p.searching);
-        p.handle_key(key(KeyCode::Char('f')));
-        p.handle_key(key(KeyCode::Char('r')));
-        p.handle_key(key(KeyCode::Char('n')));
-        p.handle_key(key(KeyCode::Char('t')));
-        p.handle_key(key(KeyCode::Char(' ')));
-        p.handle_key(key(KeyCode::Char('p')));
-        p.handle_key(key(KeyCode::Char('o')));
-        p.handle_key(key(KeyCode::Char('l')));
+        type_str("frnt pol", |k| {
+            p.handle_key(k);
+        });
         assert_eq!(p.filtered.len(), 1);
         assert_eq!(
             p.handle_key(key(KeyCode::Enter)),
-            PickerAction::Select("deadbeef-1111-4111-8111-111111111111".to_string())
+            ScreenAction::OpenConversation(ID_DESK.to_string())
         );
 
-        // tui-input cursor editing: Left + Backspace + Esc chain.
         p.handle_key(key(KeyCode::Left));
         p.handle_key(key(KeyCode::Backspace));
         assert_eq!(p.input.value(), "frnt pl");
-        assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Continue);
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), ScreenAction::Continue);
         assert!(!p.searching);
-        assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Continue);
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), ScreenAction::Continue);
         assert_eq!(p.input.value(), "");
-        assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Back);
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), ScreenAction::Back);
 
-        // Render and verify mouse wheel + click-to-select + click-selected-to-open.
-        let pal = Palette {
-            no_color: true,
-            ascii: false,
-        };
-        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &pal))
-            .unwrap();
-        let rendered: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect();
+        let mut term = test_term(120, 32);
+        let rendered = draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
         assert!(
             rendered.contains(
                 "agy-statusline conversations · 3/3 · +Sub · Modified ↓ · UTC+08:00 · ● Live"
@@ -1338,117 +1137,59 @@ mod tests {
         );
         assert!(rendered.contains("b Back"));
 
-        let m = |kind, column, row| MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        p.handle_mouse(m(MouseEventKind::ScrollDown, 20, 10), true);
+        p.handle_mouse(mouse(MouseEventKind::ScrollDown, 20, 10), true);
         assert_eq!(p.selected, 2);
-        p.handle_mouse(m(MouseEventKind::ScrollUp, 20, 10), true);
+        p.handle_mouse(mouse(MouseEventKind::ScrollUp, 20, 10), true);
         assert_eq!(p.selected, 0);
 
-        let row1_y = p.table_hit.data_y0 + 1;
-        let list_x = p.table_hit.pane.x + 2;
+        let (list_x, row1_y) = (p.table_hit.pane.x + 2, p.table_hit.data_y0 + 1);
         assert_eq!(
-            p.handle_mouse(
-                m(MouseEventKind::Down(MouseButton::Left), list_x, row1_y),
-                true
-            ),
-            PickerAction::Continue
+            p.handle_mouse(click(list_x, row1_y), true),
+            ScreenAction::Continue
         );
         assert_eq!(p.selected, 1);
         assert_eq!(
-            p.handle_mouse(
-                m(MouseEventKind::Down(MouseButton::Left), list_x, row1_y),
-                true
-            ),
-            PickerAction::Select("9a1482f2-6b16-434c-99cd-fe86aa60ab9c".to_string())
+            p.handle_mouse(click(list_x, row1_y), true),
+            ScreenAction::OpenConversation(ID_SUB.to_string())
         );
 
-        // Clicking Title header sorts alphabetically by title and toggles asc/desc on repeat click.
-        let title_hit = p
+        let title_col = p
             .header_hits
             .cols
             .iter()
             .find(|c| c.col == Some(ConversationSortField::Title))
             .copied()
             .unwrap();
-        let title_hdr: String = (title_hit.x0..title_hit.x1)
-            .map(|x| terminal.backend().buffer()[(x, p.header_hits.y)].symbol())
-            .collect();
-        assert!(title_hdr.contains("Title"), "{title_hdr:?}");
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                title_hit.x0 + 1,
-                p.header_hits.y,
-            ),
-            true,
+        let title_rect = Rect::new(
+            title_col.x0,
+            p.header_hits.y,
+            title_col.x1 - title_col.x0,
+            1,
         );
-        assert_eq!(
-            p.sort,
-            ConversationSort {
-                field: ConversationSortField::Title,
-                dir: SortDir::Asc,
-            }
-        );
+        assert!(rect_text(term.backend().buffer(), title_rect).contains("Title"));
+
+        p.handle_mouse(click_rect(title_rect), true);
+        assert_eq!(p.sort, csort(ConversationSortField::Title, SortDir::Asc));
         assert_eq!(
             p.items[p.filtered[0]].title.as_deref(),
             Some("Cache Hit Investigation")
         );
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                title_hit.x0 + 1,
-                p.header_hits.y,
-            ),
-            true,
-        );
-        assert_eq!(
-            p.sort,
-            ConversationSort {
-                field: ConversationSortField::Title,
-                dir: SortDir::Desc,
-            }
-        );
+        p.handle_mouse(click_rect(title_rect), true);
+        assert_eq!(p.sort, csort(ConversationSortField::Title, SortDir::Desc));
         assert_eq!(
             p.items[p.filtered[0]].title.as_deref(),
             Some("Subagent Research")
         );
 
-        // 's' cycles sort columns across visible headers (Title -> Model), then 'y' copies selected ID.
         p.handle_key(key(KeyCode::Char('s')));
-        assert_eq!(
-            p.sort,
-            ConversationSort {
-                field: ConversationSortField::Model,
-                dir: SortDir::Asc,
-            }
-        );
-        let expected_copy_id = p.items[p.filtered[p.selected]].conversation_id.clone();
-        assert_eq!(
-            p.handle_key(key(KeyCode::Char('y'))),
-            PickerAction::CopyId(expected_copy_id.clone())
-        );
-        let copy_rect = p
-            .footer_hits
-            .find(|c| *c == PickerClick::CopyId)
-            .expect("footer should have clickable Copy ID");
-        assert_eq!(
-            p.handle_mouse(
-                m(
-                    MouseEventKind::Down(MouseButton::Left),
-                    copy_rect.x + 1,
-                    copy_rect.y
-                ),
-                true
-            ),
-            PickerAction::CopyId(expected_copy_id)
-        );
+        assert_eq!(p.sort, csort(ConversationSortField::Model, SortDir::Asc));
+        let expected_copy = ScreenAction::CopyId {
+            id: p.items[p.filtered[p.selected]].conversation_id.clone(),
+            is_subagent: false,
+        };
+        assert_eq!(p.handle_key(key(KeyCode::Char('y'))), expected_copy);
+        assert_eq!(click_ftr(&mut p, PickerCmd::CopyId, true), expected_copy);
 
-        // Live refresh preserves highlighted conversation and active search mode.
         p.selected = 1;
         let pinned_id = p.items[p.filtered[1]].conversation_id.clone();
         p.handle_key(key(KeyCode::Char('/')));
@@ -1466,32 +1207,16 @@ mod tests {
         assert!(p.searching);
         assert_eq!(p.items[p.filtered[p.selected]].conversation_id, pinned_id);
 
-        // Search-mode footer uses pure ASCII labels under --ascii.
-        let ascii_pal = Palette {
-            no_color: true,
-            ascii: true,
-        };
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &ascii_pal))
-            .unwrap();
-        let footer_row: String = (1..119)
-            .map(|x| terminal.backend().buffer()[(x, 30)].symbol())
-            .collect();
-        assert!(footer_row.contains("Up/Dn Select"), "{footer_row}");
-        assert!(footer_row.is_ascii(), "{footer_row}");
+        draw_picker(&mut term, &mut p, true, &ASCII_PAL);
+        let footer_row = rect_text(term.backend().buffer(), Rect::new(1, 30, 118, 1));
+        assert!(
+            footer_row.contains("Up/Dn Select") && footer_row.is_ascii(),
+            "{footer_row}"
+        );
     }
 
     #[test]
     fn picker_mouse_clicks_search_badges_and_footer_actions() {
-        let m = |kind, column, row| MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        let rect_text = |buf: &ratatui::buffer::Buffer, r: Rect| -> String {
-            (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect()
-        };
         let mut p = PickerScreen::new(
             sample_items(),
             None,
@@ -1501,194 +1226,65 @@ mod tests {
             },
             ConversationSort::default(),
         );
-        let pal = Palette {
-            no_color: true,
-            ascii: false,
-        };
-        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &pal))
-            .unwrap();
+        let mut term = test_term(120, 32);
+        draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
         assert_eq!(p.filtered.len(), 1);
 
-        // Clicking "(Esc clear)" in search bar clears the active query.
-        let clear_rect = p
-            .search_hits
-            .find(|c| *c == PickerClick::ClearQuery)
-            .unwrap();
+        let clear_rect = hit_rect(&p.search_hits, PickerCmd::ClearQuery);
         assert_eq!(
-            rect_text(terminal.backend().buffer(), clear_rect),
+            rect_text(term.backend().buffer(), clear_rect),
             "(Esc clear)"
         );
         assert_eq!(
-            p.handle_mouse(
-                m(
-                    MouseEventKind::Down(MouseButton::Left),
-                    clear_rect.x + 1,
-                    clear_rect.y
-                ),
-                true,
-            ),
-            PickerAction::Continue
+            p.handle_mouse(click_rect(clear_rect), true),
+            ScreenAction::Continue
         );
-        assert_eq!(p.input.value(), "");
-        assert_eq!(p.filtered.len(), 2);
+        assert_eq!((p.input.value(), p.filtered.len()), ("", 2));
 
-        // Footer toggles: Subagents and Source filter.
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &pal))
-            .unwrap();
-        let sub_btn = p
-            .footer_hits
-            .find(|c| *c == PickerClick::ToggleSubagents)
-            .unwrap();
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                sub_btn.x + 1,
-                sub_btn.y,
-            ),
-            true,
-        );
-        assert!(p.show_subagents);
-        assert_eq!(p.filtered.len(), 3);
+        draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
+        click_ftr(&mut p, PickerCmd::ToggleSubagents, true);
+        assert_eq!((p.show_subagents, p.filtered.len()), (true, 3));
+        click_ftr(&mut p, PickerCmd::CycleSource, true);
+        assert_eq!((p.source_filter, p.filtered.len()), (SourceFilter::Cli, 2));
 
-        let src_btn = p
-            .footer_hits
-            .find(|c| *c == PickerClick::CycleSource)
-            .unwrap();
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                src_btn.x + 1,
-                src_btn.y,
-            ),
-            true,
-        );
-        assert_eq!(p.source_filter, SourceFilter::Cli);
-        assert_eq!(p.filtered.len(), 2);
-
-        // Clicking "[Src:CLI]" badge in search bar cycles to Desktop.
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &pal))
-            .unwrap();
-        let src_badge = p
-            .search_hits
-            .find(|c| *c == PickerClick::CycleSource)
-            .unwrap();
+        draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
+        let src_badge = hit_rect(&p.search_hits, PickerCmd::CycleSource);
+        assert_eq!(rect_text(term.backend().buffer(), src_badge), "[Src:CLI]");
+        p.handle_mouse(click_rect(src_badge), true);
         assert_eq!(
-            rect_text(terminal.backend().buffer(), src_badge),
-            "[Src:CLI]"
+            (p.source_filter, p.filtered.len()),
+            (SourceFilter::Desktop, 1)
         );
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                src_badge.x + 1,
-                src_badge.y,
-            ),
-            true,
-        );
-        assert_eq!(p.source_filter, SourceFilter::Desktop);
-        assert_eq!(p.filtered.len(), 1);
 
-        // Footer "Enter Open" opens selected Desktop conversation.
-        let open_btn = p
-            .footer_hits
-            .find(|c| *c == PickerClick::OpenSelected)
-            .unwrap();
         assert_eq!(
-            p.handle_mouse(
-                m(
-                    MouseEventKind::Down(MouseButton::Left),
-                    open_btn.x + 1,
-                    open_btn.y
-                ),
-                true,
-            ),
-            PickerAction::Select("deadbeef-1111-4111-8111-111111111111".to_string())
+            click_ftr(&mut p, PickerCmd::OpenSelected, true),
+            ScreenAction::OpenConversation(ID_DESK.to_string())
         );
-
-        // Footer "/ Search" enters search mode; "Esc Done" exits search mode.
-        let search_btn = p
-            .footer_hits
-            .find(|c| *c == PickerClick::StartSearch)
-            .unwrap();
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                search_btn.x + 1,
-                search_btn.y,
-            ),
-            true,
-        );
+        click_ftr(&mut p, PickerCmd::StartSearch, true);
         assert!(p.searching);
 
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &pal))
-            .unwrap();
-        let done_btn = p
-            .footer_hits
-            .find(|c| *c == PickerClick::ExitSearch)
-            .unwrap();
-        assert_eq!(rect_text(terminal.backend().buffer(), done_btn), "Esc Done");
-        p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                done_btn.x + 1,
-                done_btn.y,
-            ),
-            true,
-        );
+        draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
+        let done_btn = hit_rect(&p.footer_hits, PickerCmd::ExitSearch);
+        assert_eq!(rect_text(term.backend().buffer(), done_btn), "Esc Done");
+        p.handle_mouse(click_rect(done_btn), true);
         assert!(!p.searching);
 
-        // Footer Reload, Back, Quit; and Back hidden when has_back is false.
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", true, &pal))
-            .unwrap();
-        let reload_btn = p.footer_hits.find(|c| *c == PickerClick::Reload).unwrap();
+        draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
         assert_eq!(
-            p.handle_mouse(
-                m(
-                    MouseEventKind::Down(MouseButton::Left),
-                    reload_btn.x + 1,
-                    reload_btn.y,
-                ),
-                true,
-            ),
-            PickerAction::Reload
+            click_ftr(&mut p, PickerCmd::Reload, true),
+            ScreenAction::Refresh
         );
-        let back_btn = p.footer_hits.find(|c| *c == PickerClick::Back).unwrap();
-        assert_eq!(rect_text(terminal.backend().buffer(), back_btn), "b Back");
+        let back_btn = hit_rect(&p.footer_hits, PickerCmd::Back);
+        assert_eq!(rect_text(term.backend().buffer(), back_btn), "b Back");
         assert_eq!(
-            p.handle_mouse(
-                m(
-                    MouseEventKind::Down(MouseButton::Left),
-                    back_btn.x + 1,
-                    back_btn.y
-                ),
-                true,
-            ),
-            PickerAction::Back
+            p.handle_mouse(click_rect(back_btn), true),
+            ScreenAction::Back
         );
-        let quit_btn = p.footer_hits.find(|c| *c == PickerClick::Quit).unwrap();
-        assert_eq!(
-            p.handle_mouse(
-                m(
-                    MouseEventKind::Down(MouseButton::Left),
-                    quit_btn.x + 1,
-                    quit_btn.y
-                ),
-                true,
-            ),
-            PickerAction::Quit
-        );
+        assert_eq!(click_ftr(&mut p, PickerCmd::Quit, true), ScreenAction::Quit);
 
-        terminal
-            .draw(|frame| p.draw(frame, frame.area(), "UTC+08:00", false, &pal))
-            .unwrap();
-        assert!(p.footer_hits.find(|c| *c == PickerClick::Back).is_none());
+        draw_picker(&mut term, &mut p, false, &PLAIN_PAL);
+        assert!(p.footer_hits.find(|c| *c == PickerCmd::Back).is_none());
 
-        // Long query on a narrow viewport truncates cleanly so both query and "(Esc clear)" stay visible/clickable.
         let mut narrow_p = PickerScreen::new(
             sample_items(),
             None,
@@ -1698,25 +1294,15 @@ mod tests {
             },
             ConversationSort::default(),
         );
-        let mut narrow_term = Terminal::new(TestBackend::new(40, 16)).unwrap();
-        narrow_term
-            .draw(|frame| narrow_p.draw(frame, frame.area(), "UTC+08:00", false, &pal))
-            .unwrap();
+        let mut narrow_term = test_term(40, 16);
+        draw_picker(&mut narrow_term, &mut narrow_p, false, &PLAIN_PAL);
         let search_line = rect_text(narrow_term.backend().buffer(), narrow_p.search_bar);
-        assert!(search_line.contains("super-long"), "{search_line}");
-        assert!(search_line.contains("(Esc clear)"), "{search_line}");
-        let narrow_clear = narrow_p
-            .search_hits
-            .find(|c| *c == PickerClick::ClearQuery)
-            .unwrap();
-        narrow_p.handle_mouse(
-            m(
-                MouseEventKind::Down(MouseButton::Left),
-                narrow_clear.x + 1,
-                narrow_clear.y,
-            ),
-            false,
+        assert!(
+            search_line.contains("super-long") && search_line.contains("(Esc clear)"),
+            "{search_line}"
         );
+        let narrow_clear = hit_rect(&narrow_p.search_hits, PickerCmd::ClearQuery);
+        narrow_p.handle_mouse(click_rect(narrow_clear), false);
         assert_eq!(narrow_p.input.value(), "");
     }
 
@@ -1734,34 +1320,33 @@ mod tests {
         );
         assert_eq!(p.filtered.len(), 2);
 
-        // 'w' filters to conversations matching current directory (including subdirs).
         p.handle_key(key(KeyCode::Char('w')));
-        assert!(p.cwd_only);
-        assert_eq!(p.filtered.len(), 1);
         assert_eq!(
-            p.selected_conversation_id().as_deref(),
-            Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b")
+            (
+                p.cwd_only,
+                p.filtered.len(),
+                p.selected_conversation_id().as_deref()
+            ),
+            (true, 1, Some(ID_ROOT))
         );
 
-        // 'Esc' clears cwd filter.
-        assert_eq!(p.handle_key(key(KeyCode::Esc)), PickerAction::Continue);
-        assert!(!p.cwd_only);
-        assert_eq!(p.filtered.len(), 2);
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), ScreenAction::Continue);
+        assert_eq!((p.cwd_only, p.filtered.len()), (false, 2));
 
-        // 'W' enables workspace grouping; display_rows includes group headers and navigation skips them.
         p.handle_key(key(KeyCode::Char('W')));
-        assert!(p.grouped);
-        assert_eq!(p.display_rows.len(), 4);
-        assert_eq!(p.selected, 1);
         assert_eq!(
-            p.selected_conversation_id().as_deref(),
-            Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b")
+            (
+                p.grouped,
+                p.display_rows.len(),
+                p.selected,
+                p.selected_conversation_id().as_deref()
+            ),
+            (true, 4, 1, Some(ID_ROOT))
         );
         p.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(p.selected, 3);
         assert_eq!(
-            p.selected_conversation_id().as_deref(),
-            Some("deadbeef-1111-4111-8111-111111111111")
+            (p.selected, p.selected_conversation_id().as_deref()),
+            (3, Some(ID_DESK))
         );
         p.handle_key(key(KeyCode::Char('k')));
         assert_eq!(p.selected, 1);

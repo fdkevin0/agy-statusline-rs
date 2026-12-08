@@ -14,11 +14,9 @@ use std::path::Path;
 use prost::Message as _;
 
 use super::{
-    DbFileFingerprint, PbDbFingerprint, RawTurn, ScanDiagnostics, ScannedDbData, StringInterner,
+    DbFileFingerprint, PbDbFingerprint, PbRawTurn, ScanDiagnostics, ScannedDbData, StringInterner,
 };
-use crate::sys::fs::{
-    atomic_write_cache_preserving_mode, is_safe_cache_target, read_bounded_regular_file,
-};
+use crate::sys::fs::{atomic_write_cache, is_safe_cache_target, read_bounded_regular_file};
 
 pub(crate) const STATS_SCAN_CACHE_FILE: &str = "stats_scan_cache.pb";
 const LEGACY_STATS_SCAN_CACHE_JSON: &str = "stats_scan_cache.json";
@@ -31,93 +29,6 @@ const MAX_STATS_SCAN_CACHE_ENTRIES: usize = 10_000;
 pub(super) struct CachedDbEntry {
     pub(super) fingerprint: DbFileFingerprint,
     pub(super) data: ScannedDbData,
-}
-
-#[derive(Clone, prost::Message)]
-struct PbRawTurn {
-    #[prost(int64, optional, tag = "1")]
-    ts_secs: Option<i64>,
-    #[prost(uint32, tag = "2")]
-    ts_quality: u32,
-    #[prost(uint64, tag = "3")]
-    model_enum: u64,
-    #[prost(uint32, optional, tag = "4")]
-    resp_idx: Option<u32>,
-    #[prost(uint32, optional, tag = "5")]
-    disp_idx: Option<u32>,
-    #[prost(uint64, tag = "6")]
-    input_tokens: u64,
-    #[prost(uint64, tag = "7")]
-    cache_read_tokens: u64,
-    #[prost(uint64, tag = "8")]
-    cache_write_tokens: u64,
-    #[prost(uint64, tag = "9")]
-    output_tokens: u64,
-    #[prost(uint64, tag = "10")]
-    thinking_tokens: u64,
-    #[prost(double, optional, tag = "11")]
-    native_cost_usd: Option<f64>,
-    #[prost(double, optional, tag = "12")]
-    decode_speed: Option<f64>,
-    #[prost(double, optional, tag = "13")]
-    ttft_secs: Option<f64>,
-    #[prost(string, tag = "14")]
-    response_id: String,
-    #[prost(string, tag = "15")]
-    message_id: String,
-    #[prost(string, tag = "16")]
-    request_id: String,
-}
-
-impl PbRawTurn {
-    fn from_domain(turn: &RawTurn, interner: &mut StringInterner) -> Self {
-        Self {
-            ts_secs: turn.ts_secs,
-            ts_quality: u32::from(turn.ts_quality),
-            model_enum: turn.model_enum,
-            resp_idx: interner.intern_opt(turn.response_model.as_deref()),
-            disp_idx: interner.intern_opt(turn.model_display_name.as_deref()),
-            input_tokens: turn.input_tokens,
-            cache_read_tokens: turn.cache_read_tokens,
-            cache_write_tokens: turn.cache_write_tokens,
-            output_tokens: turn.output_tokens,
-            thinking_tokens: turn.thinking_tokens,
-            native_cost_usd: turn.native_cost_usd,
-            decode_speed: turn.decode_speed,
-            ttft_secs: turn.ttft_secs,
-            response_id: turn.response_id.clone().unwrap_or_default(),
-            message_id: turn.message_id.clone().unwrap_or_default(),
-            request_id: turn.request_id.clone().unwrap_or_default(),
-        }
-    }
-
-    fn into_domain(self, strings: &[String]) -> Option<RawTurn> {
-        let resolve = |idx_opt: Option<u32>| -> Option<Option<String>> {
-            match idx_opt {
-                None => Some(None),
-                Some(idx) => strings.get(idx as usize).cloned().map(Some),
-            }
-        };
-        let non_empty = |s: String| (!s.is_empty()).then_some(s);
-        Some(RawTurn {
-            ts_secs: self.ts_secs,
-            ts_quality: u8::try_from(self.ts_quality).ok()?,
-            model_enum: self.model_enum,
-            response_model: resolve(self.resp_idx)?,
-            model_display_name: resolve(self.disp_idx)?,
-            input_tokens: self.input_tokens,
-            cache_read_tokens: self.cache_read_tokens,
-            cache_write_tokens: self.cache_write_tokens,
-            output_tokens: self.output_tokens,
-            thinking_tokens: self.thinking_tokens,
-            native_cost_usd: self.native_cost_usd,
-            decode_speed: self.decode_speed,
-            ttft_secs: self.ttft_secs,
-            response_id: non_empty(self.response_id),
-            message_id: non_empty(self.message_id),
-            request_id: non_empty(self.request_id),
-        })
-    }
 }
 
 #[derive(Clone, Copy, prost::Message)]
@@ -323,7 +234,7 @@ impl GlobalStatsCache {
         }
     }
 
-    /// Persists the cache atomically via [`atomic_write_cache_preserving_mode`] only if modified,
+    /// Persists the cache atomically via [`atomic_write_cache`] only if modified,
     /// enforcing symlink rejection and the serialized size cap.
     pub(super) fn save_if_dirty(&mut self, cache_path: &Path) -> bool {
         if !self.dirty {
@@ -344,7 +255,7 @@ impl GlobalStatsCache {
             return false;
         }
 
-        if atomic_write_cache_preserving_mode(cache_path, &bytes).is_ok() {
+        if atomic_write_cache(cache_path, &bytes).is_ok() {
             self.dirty = false;
             cleanup_legacy_json_cache(cache_path);
             true
@@ -359,13 +270,13 @@ mod tests {
     use super::*;
     use crate::stats::scan::{RawTurn, ScanDiagnostics};
 
-    fn sample_fp(size_bytes: u64, wal_size_bytes: u64, wal_ts: i64) -> DbFileFingerprint {
+    fn sample_fp(db_size_bytes: u64, wal_size_bytes: u64, wal_ts: i64) -> DbFileFingerprint {
         DbFileFingerprint {
             db_mtime_secs: 1_795_000_000,
             db_mtime_nanos: 0,
             db_ctime_secs: 1_795_000_000,
             db_ctime_nanos: 0,
-            db_size_bytes: size_bytes,
+            db_size_bytes,
             change_counter: Some(42),
             wal_mtime_secs: wal_ts,
             wal_mtime_nanos: 0,
@@ -408,20 +319,21 @@ mod tests {
 
     fn seed_multi_db_cache(db_count: usize, turns_per_db: usize) -> (GlobalStatsCache, usize) {
         let mut cache = GlobalStatsCache::default();
-        let mut legacy_json_entries = serde_json::Map::with_capacity(db_count);
+        let mut json_entries = serde_json::Map::with_capacity(db_count);
         for db_idx in 0..db_count {
             let mut turns = Vec::with_capacity(turns_per_db);
             let mut json_turns = Vec::with_capacity(turns_per_db);
             for turn_idx in 0..turns_per_db {
-                let ts_secs = 1_795_000_000 + (db_idx * 100 + turn_idx) as i64;
-                let response_id = format!("11111111-1111-4111-8111-{db_idx:06x}{turn_idx:06x}");
+                let ts = 1_795_000_000 + (db_idx * 100 + turn_idx) as i64;
+                let rid = format!("11111111-1111-4111-8111-{db_idx:06x}{turn_idx:06x}");
+                let inp = 25_000 + turn_idx as u64;
                 turns.push(RawTurn {
-                    ts_secs: Some(ts_secs),
+                    ts_secs: Some(ts),
                     ts_quality: 4,
                     model_enum: 1669,
                     response_model: Some("gemini-4-hydrogen-worker-agy".to_string()),
                     model_display_name: Some("Gemini 4 Hydrogen (Orchestrator)".to_string()),
-                    input_tokens: 25_000 + turn_idx as u64,
+                    input_tokens: inp,
                     cache_read_tokens: 120_000,
                     cache_write_tokens: 4_096,
                     output_tokens: 1_200,
@@ -429,48 +341,32 @@ mod tests {
                     native_cost_usd: None,
                     decode_speed: Some(85.5),
                     ttft_secs: Some(0.65),
-                    response_id: Some(response_id.clone()),
+                    response_id: Some(rid.clone()),
                     message_id: None,
                     request_id: None,
                 });
                 json_turns.push(serde_json::json!({
-                    "ts_secs": ts_secs,
-                    "ts_quality": 4,
-                    "model_enum": 1669,
+                    "ts_secs": ts, "ts_quality": 4, "model_enum": 1669,
                     "response_model": "gemini-4-hydrogen-worker-agy",
                     "model_display_name": "Gemini 4 Hydrogen (Orchestrator)",
-                    "input_tokens": 25_000 + turn_idx as u64,
-                    "cache_read_tokens": 120_000,
-                    "cache_write_tokens": 4_096,
-                    "output_tokens": 1_200,
-                    "thinking_tokens": 400,
-                    "decode_speed": 85.5,
-                    "ttft_secs": 0.65,
-                    "id_11": response_id,
+                    "input_tokens": inp, "cache_read_tokens": 120_000, "cache_write_tokens": 4_096,
+                    "output_tokens": 1_200, "thinking_tokens": 400, "decode_speed": 85.5,
+                    "ttft_secs": 0.65, "id_11": rid,
                 }));
             }
             let key = format!("/home/user/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-{db_idx:012x}.db");
             let fp = sample_fp(65_536 + db_idx as u64, 0, 0);
-            legacy_json_entries.insert(
+            json_entries.insert(
                 key.clone(),
                 serde_json::json!({
                     "fingerprint": {
-                        "db_mtime_secs": fp.db_mtime_secs,
-                        "db_mtime_nanos": fp.db_mtime_nanos,
-                        "db_ctime_secs": fp.db_ctime_secs,
-                        "db_ctime_nanos": fp.db_ctime_nanos,
-                        "db_size": fp.db_size_bytes,
-                        "change_counter": fp.change_counter,
-                        "wal_mtime_secs": fp.wal_mtime_secs,
-                        "wal_mtime_nanos": fp.wal_mtime_nanos,
-                        "wal_ctime_secs": fp.wal_ctime_secs,
-                        "wal_ctime_nanos": fp.wal_ctime_nanos,
-                        "wal_size": fp.wal_size_bytes,
+                        "db_mtime_secs": fp.db_mtime_secs, "db_mtime_nanos": 0,
+                        "db_ctime_secs": fp.db_ctime_secs, "db_ctime_nanos": 0,
+                        "db_size": fp.db_size_bytes, "change_counter": fp.change_counter,
+                        "wal_mtime_secs": 0, "wal_mtime_nanos": 0,
+                        "wal_ctime_secs": 0, "wal_ctime_nanos": 0, "wal_size": 0,
                     },
-                    "data": {
-                        "turns": json_turns,
-                        "diagnostics": ScanDiagnostics::default(),
-                    }
+                    "data": { "turns": json_turns, "diagnostics": ScanDiagnostics::default() }
                 }),
             );
             cache.upsert(
@@ -482,164 +378,100 @@ mod tests {
                 },
             );
         }
-        let legacy_json_bytes = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "entries": legacy_json_entries,
+        let legacy_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "entries": json_entries
         }))
         .unwrap()
         .len();
-        (cache, legacy_json_bytes)
+        (cache, legacy_bytes)
     }
 
     #[test]
     fn global_cache_roundtrips_prunes_deleted_and_skips_clean_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join(STATS_SCAN_CACHE_FILE);
+        let path = dir.path().join(STATS_SCAN_CACHE_FILE);
 
-        let mut cache = GlobalStatsCache::load(&cache_path);
-        assert!(
-            !cache.save_if_dirty(&cache_path),
-            "clean empty cache should not write"
-        );
-        assert!(
-            !cache_path.exists(),
-            "clean cache should not create file on disk"
-        );
+        let mut cache = GlobalStatsCache::load(&path);
+        assert!(!cache.save_if_dirty(&path));
+        assert!(!path.exists());
 
         let fp_a = sample_fp(4096, 0, 0);
         let fp_b = sample_fp(8192, 512, 1_795_000_010);
         cache.upsert("/db/a.db".to_string(), fp_a, sample_data(1_000));
         cache.upsert("/db/b.db".to_string(), fp_b, sample_data(2_000));
-        assert!(
-            cache.save_if_dirty(&cache_path),
-            "dirty cache should persist to disk"
-        );
-        assert!(
-            !cache.save_if_dirty(&cache_path),
-            "subsequent save with no mutations should be skipped"
-        );
+        assert!(cache.save_if_dirty(&path));
+        assert!(!cache.save_if_dirty(&path));
 
-        let mut reloaded = GlobalStatsCache::load(&cache_path);
-        assert_eq!(
-            reloaded.matching("/db/a.db", fp_a).unwrap().turns[0].input_tokens,
-            1_000,
-            "reloaded turn input_tokens should round-trip exactly"
-        );
-        assert_eq!(
-            reloaded
-                .matching("/db/a.db", fp_a)
-                .unwrap()
-                .diagnostics
-                .compaction_steps,
-            2,
-            "reloaded diagnostics should round-trip exactly"
-        );
-        assert!(
-            reloaded
-                .matching("/db/a.db", sample_fp(4096, 64, 1_795_000_010))
-                .is_none(),
-            "changed WAL fingerprint should miss cache"
-        );
+        let mut reloaded = GlobalStatsCache::load(&path);
+        let entry_a = reloaded.matching("/db/a.db", fp_a).unwrap();
+        assert_eq!(entry_a.turns[0].input_tokens, 1_000);
+        assert_eq!(entry_a.diagnostics.compaction_steps, 2);
+        assert!(reloaded
+            .matching("/db/a.db", sample_fp(4096, 64, 1_795_000_010))
+            .is_none());
 
-        let live = HashSet::from(["/db/a.db".to_string()]);
-        reloaded.prune_missing(&live);
-        assert!(
-            reloaded.save_if_dirty(&cache_path),
-            "pruning missing keys should mark cache dirty"
-        );
+        reloaded.prune_missing(&HashSet::from(["/db/a.db".to_string()]));
+        assert!(reloaded.save_if_dirty(&path));
 
-        let pruned = GlobalStatsCache::load(&cache_path);
-        assert!(
-            pruned.matching("/db/a.db", fp_a).is_some(),
-            "live entry should remain after prune"
-        );
-        assert!(
-            pruned.matching("/db/b.db", fp_b).is_none(),
-            "deleted entry should be pruned"
-        );
+        let pruned = GlobalStatsCache::load(&path);
+        assert!(pruned.matching("/db/a.db", fp_a).is_some());
+        assert!(pruned.matching("/db/b.db", fp_b).is_none());
+    }
+
+    fn pb_single(schema_version: u32, strings: Vec<String>, turns: Vec<PbRawTurn>) -> Vec<u8> {
+        PbStatsScanCache {
+            schema_version,
+            strings,
+            entries: vec![PbStatsScanEntry {
+                key: "/db/a.db".to_string(),
+                fingerprint: Some(sample_fp(4096, 0, 0).into()),
+                turns,
+                diagnostics: None,
+            }],
+        }
+        .encode_to_vec()
     }
 
     #[test]
     fn global_cache_falls_back_cleanly_on_corrupt_schema_mismatch_and_bad_string_index() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join(STATS_SCAN_CACHE_FILE);
+        let path = dir.path().join(STATS_SCAN_CACHE_FILE);
 
-        // Corrupt bytes fall back to empty cache without panicking.
-        fs::write(&cache_path, [0xff, 0xff, 0xff, 0xff, 0x7f]).unwrap();
-        let corrupt = GlobalStatsCache::load(&cache_path);
-        assert!(
-            corrupt.entries.is_empty(),
-            "corrupt protobuf payload should load as empty cache"
-        );
+        fs::write(&path, [0xff, 0xff, 0xff, 0xff, 0x7f]).unwrap();
+        assert!(GlobalStatsCache::load(&path).entries.is_empty());
 
-        // Mismatched schema version falls back to empty cache.
-        let wrong_version = PbStatsScanCache {
-            schema_version: STATS_SCAN_CACHE_SCHEMA_VERSION + 99,
-            strings: Vec::new(),
-            entries: vec![PbStatsScanEntry {
-                key: "/db/a.db".to_string(),
-                fingerprint: Some(sample_fp(4096, 0, 0).into()),
-                turns: Vec::new(),
-                diagnostics: None,
-            }],
-        }
-        .encode_to_vec();
-        fs::write(&cache_path, wrong_version).unwrap();
-        assert!(
-            GlobalStatsCache::load(&cache_path).entries.is_empty(),
-            "mismatched schema_version should load as empty cache"
-        );
+        fs::write(
+            &path,
+            pb_single(STATS_SCAN_CACHE_SCHEMA_VERSION + 99, vec![], vec![]),
+        )
+        .unwrap();
+        assert!(GlobalStatsCache::load(&path).entries.is_empty());
 
-        // Out-of-bounds interned string index falls back to empty cache.
-        let bad_string_idx = PbStatsScanCache {
-            schema_version: STATS_SCAN_CACHE_SCHEMA_VERSION,
-            strings: vec!["only-zero".to_string()],
-            entries: vec![PbStatsScanEntry {
-                key: "/db/a.db".to_string(),
-                fingerprint: Some(sample_fp(4096, 0, 0).into()),
-                turns: vec![PbRawTurn {
-                    resp_idx: Some(99),
-                    ..Default::default()
-                }],
-                diagnostics: None,
-            }],
-        }
-        .encode_to_vec();
-        fs::write(&cache_path, bad_string_idx).unwrap();
-        assert!(
-            GlobalStatsCache::load(&cache_path).entries.is_empty(),
-            "out-of-bounds interned string index should fall back to empty cache"
+        let bad_turn = PbRawTurn {
+            resp_idx: Some(99),
+            ..Default::default()
+        };
+        let bad = pb_single(
+            STATS_SCAN_CACHE_SCHEMA_VERSION,
+            vec!["only-zero".to_string()],
+            vec![bad_turn],
         );
+        fs::write(&path, bad).unwrap();
+        assert!(GlobalStatsCache::load(&path).entries.is_empty());
     }
 
     #[test]
     fn global_cache_protobuf_is_compact_enough_for_max_entry_scale() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join(STATS_SCAN_CACHE_FILE);
+        let path = dir.path().join(STATS_SCAN_CACHE_FILE);
 
         let (mut cache, approx_json_bytes) = seed_multi_db_cache(100, 12);
-        assert!(
-            cache.save_if_dirty(&cache_path),
-            "100-DB protobuf cache should save cleanly"
-        );
-        let pb_bytes = fs::metadata(&cache_path).unwrap().len() as usize;
-        assert!(
-            pb_bytes * 3 < approx_json_bytes,
-            "protobuf cache ({pb_bytes} B) should be >3x smaller than equivalent JSON ({approx_json_bytes} B)"
-        );
-
+        assert!(cache.save_if_dirty(&path));
+        let pb_bytes = fs::metadata(&path).unwrap().len() as usize;
+        assert!(pb_bytes * 3 < approx_json_bytes);
         let projected_10k_bytes = (pb_bytes as u64) * (MAX_STATS_SCAN_CACHE_ENTRIES as u64) / 100;
-        assert!(
-            projected_10k_bytes < MAX_STATS_SCAN_CACHE_BYTES,
-            "projected 10,000-DB cache ({projected_10k_bytes} B) must fit under MAX_STATS_SCAN_CACHE_BYTES ({MAX_STATS_SCAN_CACHE_BYTES} B)"
-        );
-
-        let reloaded = GlobalStatsCache::load(&cache_path);
-        assert_eq!(
-            reloaded.entries.len(),
-            100,
-            "all 100 entries should round-trip from protobuf cache"
-        );
+        assert!(projected_10k_bytes < MAX_STATS_SCAN_CACHE_BYTES);
+        assert_eq!(GlobalStatsCache::load(&path).entries.len(), 100);
     }
 
     #[test]
@@ -655,15 +487,9 @@ mod tests {
             sample_fp(4096, 0, 0),
             sample_data(500),
         );
-        assert!(
-            cache.save_if_dirty(&pb_path),
-            "protobuf cache save should succeed"
-        );
-        assert!(pb_path.is_file(), "protobuf cache file should exist");
-        assert!(
-            !legacy_json.exists(),
-            "stale regular stats_scan_cache.json should be cleaned up after pb write"
-        );
+        assert!(cache.save_if_dirty(&pb_path));
+        assert!(pb_path.is_file());
+        assert!(!legacy_json.exists());
     }
 
     #[cfg(unix)]
@@ -683,17 +509,10 @@ mod tests {
             sample_fp(4096, 0, 0),
             sample_data(500),
         );
-        assert!(
-            !cache.save_if_dirty(&link_path),
-            "symlinked cache target must be rejected"
-        );
-        assert_eq!(
-            fs::read(&real_target).unwrap(),
-            b"sentinel",
-            "symlink target must remain untouched"
-        );
+        assert!(!cache.save_if_dirty(&link_path));
+        assert_eq!(fs::read(&real_target).unwrap(), b"sentinel");
 
-        // Symlinked parent directory is also rejected on both read and write.
+        // Symlinked parent directory is rejected on both read and write.
         let real_dir = dir.path().join("real_cache_dir");
         fs::create_dir_all(&real_dir).unwrap();
         let valid_cache = real_dir.join(STATS_SCAN_CACHE_FILE);
@@ -703,31 +522,23 @@ mod tests {
             sample_fp(4096, 0, 0),
             sample_data(500),
         );
-        assert!(
-            seed.save_if_dirty(&valid_cache),
-            "regular cache in real dir should save"
-        );
+        assert!(seed.save_if_dirty(&valid_cache));
 
         let sym_dir = dir.path().join("sym_cache_dir");
         symlink(&real_dir, &sym_dir).unwrap();
-        let via_sym_parent = sym_dir.join(STATS_SCAN_CACHE_FILE);
-        let loaded = GlobalStatsCache::load(&via_sym_parent);
-        assert!(
-            loaded.matching("/db/a.db", sample_fp(4096, 0, 0)).is_none(),
-            "cache read through symlinked parent dir must be rejected"
-        );
+        let via_sym = sym_dir.join(STATS_SCAN_CACHE_FILE);
+        assert!(GlobalStatsCache::load(&via_sym)
+            .matching("/db/a.db", sample_fp(4096, 0, 0))
+            .is_none());
         let mut writer = GlobalStatsCache::default();
         writer.upsert(
             "/db/c.db".to_string(),
             sample_fp(4096, 0, 0),
             sample_data(999),
         );
-        assert!(
-            !writer.save_if_dirty(&via_sym_parent),
-            "cache write through symlinked parent dir must be rejected"
-        );
+        assert!(!writer.save_if_dirty(&via_sym));
 
-        // Symlinked legacy JSON sibling must NOT be removed when writing protobuf cache.
+        // Symlinked legacy JSON sibling must NOT be unlinked when writing protobuf cache.
         let legacy_sentinel = dir.path().join("legacy_sentinel.json");
         fs::write(&legacy_sentinel, b"keep-me").unwrap();
         let legacy_link = real_dir.join(LEGACY_STATS_SCAN_CACHE_JSON);
@@ -737,18 +548,8 @@ mod tests {
             sample_fp(8192, 0, 0),
             sample_data(750),
         );
-        assert!(
-            seed.save_if_dirty(&valid_cache),
-            "protobuf cache save should succeed alongside symlinked legacy json"
-        );
-        assert!(
-            fs::symlink_metadata(&legacy_link).is_ok(),
-            "symlinked legacy stats_scan_cache.json must not be unlinked"
-        );
-        assert_eq!(
-            fs::read(&legacy_sentinel).unwrap(),
-            b"keep-me",
-            "target of symlinked legacy json must remain intact"
-        );
+        assert!(seed.save_if_dirty(&valid_cache));
+        assert!(fs::symlink_metadata(&legacy_link).is_ok());
+        assert_eq!(fs::read(&legacy_sentinel).unwrap(), b"keep-me");
     }
 }

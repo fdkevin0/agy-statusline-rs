@@ -12,7 +12,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::agy::protobuf::{
-    extract_gen_metadata_summary, extract_step_payload_system_text, extract_step_phase_metadata,
+    extract_gen_metadata_record, extract_step_payload_system_text, extract_step_phase_metadata,
     is_foreign_cascade_id, RetryAttemptRecord, RetryStatusClass, TurnMetrics,
 };
 use crate::sys::fs::modified_timestamp;
@@ -97,102 +97,85 @@ pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Classification of a single path inspected via `symlink_metadata` (without following links).
-enum RegularFilePresence {
-    Present(fs::Metadata),
+/// Generic 3-state symlink-safe path inspection result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathCheck<T> {
+    Valid(T),
     Missing,
     Unsafe,
 }
 
-fn inspect_regular_file(path: &Path) -> RegularFilePresence {
+/// Resolution status for `<cli_dir>/conversations/<conversation_id>.db`.
+pub(crate) type ConversationDbResolution = PathCheck<PathBuf>;
+
+fn inspect_non_symlink(path: &Path, want_dir: bool) -> PathCheck<fs::Metadata> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             let ft = meta.file_type();
-            if ft.is_symlink() || !ft.is_file() {
-                RegularFilePresence::Unsafe
+            let kind_ok = if want_dir { ft.is_dir() } else { ft.is_file() };
+            if ft.is_symlink() || !kind_ok {
+                PathCheck::Unsafe
             } else {
-                RegularFilePresence::Present(meta)
+                PathCheck::Valid(meta)
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => RegularFilePresence::Missing,
-        Err(_) => RegularFilePresence::Unsafe,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => PathCheck::Missing,
+        Err(_) => PathCheck::Unsafe,
     }
 }
 
-/// Verified `-wal`/`-shm` sidecar metadata with 0-byte WAL timestamps normalized to `0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileStamp {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: u32,
+    size_bytes: u64,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = modified_timestamp(meta);
+        let (ctime_secs, ctime_nanos) = status_change_timestamp(meta);
+        Self {
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            size_bytes: meta.len(),
+        }
+    }
+}
+
 struct SidecarInspection {
-    wal_absent: bool,
-    shm_absent: bool,
-    wal_mtime_secs: i64,
-    wal_mtime_nanos: u32,
-    wal_ctime_secs: i64,
-    wal_ctime_nanos: u32,
-    wal_size_bytes: u64,
+    quiescent: bool,
+    wal: FileStamp,
 }
 
 /// Inspects `<db_path>-shm` and `<db_path>-wal` without following symlinks, normalizing idle
 /// 0-byte `-wal` timestamps to `0` so AGY startup touching empty WAL files does not invalidate caches.
 fn inspect_wal_shm_sidecars(db_path: &Path) -> Option<SidecarInspection> {
-    let shm_absent = match inspect_regular_file(&sidecar_path(db_path, "-shm")) {
-        RegularFilePresence::Present(_) => false,
-        RegularFilePresence::Missing => true,
-        RegularFilePresence::Unsafe => return None,
+    let shm_absent = match inspect_non_symlink(&sidecar_path(db_path, "-shm"), false) {
+        PathCheck::Valid(_) => false,
+        PathCheck::Missing => true,
+        PathCheck::Unsafe => return None,
     };
-    let (
-        wal_absent,
-        wal_mtime_secs,
-        wal_mtime_nanos,
-        wal_ctime_secs,
-        wal_ctime_nanos,
-        wal_size_bytes,
-    ) = match inspect_regular_file(&sidecar_path(db_path, "-wal")) {
-        RegularFilePresence::Present(wal_meta) if wal_meta.len() > 0 => {
-            let (mtime_secs, mtime_nanos) = modified_timestamp(&wal_meta);
-            let (ctime_secs, ctime_nanos) = status_change_timestamp(&wal_meta);
-            (
-                false,
-                mtime_secs,
-                mtime_nanos,
-                ctime_secs,
-                ctime_nanos,
-                wal_meta.len(),
-            )
-        }
-        RegularFilePresence::Present(_) => (false, 0, 0, 0, 0, 0),
-        RegularFilePresence::Missing => (true, 0, 0, 0, 0, 0),
-        RegularFilePresence::Unsafe => return None,
+    let (wal_absent, wal) = match inspect_non_symlink(&sidecar_path(db_path, "-wal"), false) {
+        PathCheck::Valid(m) if m.len() > 0 => (false, FileStamp::from_meta(&m)),
+        PathCheck::Valid(_) => (false, FileStamp::default()),
+        PathCheck::Missing => (true, FileStamp::default()),
+        PathCheck::Unsafe => return None,
     };
     Some(SidecarInspection {
-        wal_absent,
-        shm_absent,
-        wal_mtime_secs,
-        wal_mtime_nanos,
-        wal_ctime_secs,
-        wal_ctime_nanos,
-        wal_size_bytes,
+        quiescent: wal_absent && shm_absent,
+        wal,
     })
 }
 
-/// Safety classification for a SQLite database file and its `-wal`/`-shm` sidecars.
-#[derive(Debug)]
-enum SqlitePathStatus {
-    /// Regular non-symlink database file whose `-wal`/`-shm` sidecars are absent or regular files.
-    Valid(fs::Metadata),
-    /// Database file is absent and its `-wal`/`-shm` sidecars are absent or regular files.
-    Missing,
-    /// Database path or a `-wal`/`-shm` sidecar is a symlink, non-regular file, or unreadable.
-    Unsafe,
-}
-
-/// Inspects `db_path` and its `-wal`/`-shm` sidecars without following symlinks.
-fn inspect_sqlite_path(db_path: &Path) -> SqlitePathStatus {
-    let base = match inspect_regular_file(db_path) {
-        RegularFilePresence::Present(meta) => SqlitePathStatus::Valid(meta),
-        RegularFilePresence::Missing => SqlitePathStatus::Missing,
-        RegularFilePresence::Unsafe => return SqlitePathStatus::Unsafe,
-    };
-    if inspect_wal_shm_sidecars(db_path).is_none() {
-        return SqlitePathStatus::Unsafe;
+fn inspect_sqlite_path(db_path: &Path) -> PathCheck<fs::Metadata> {
+    let base = inspect_non_symlink(db_path, false);
+    if matches!(base, PathCheck::Unsafe) || inspect_wal_shm_sidecars(db_path).is_none() {
+        return PathCheck::Unsafe;
     }
     base
 }
@@ -200,8 +183,8 @@ fn inspect_sqlite_path(db_path: &Path) -> SqlitePathStatus {
 /// Returns `db_path`'s `symlink_metadata` when `db_path` is a safe regular file with safe sidecars.
 pub(crate) fn safe_sqlite_metadata(db_path: &Path) -> Option<fs::Metadata> {
     match inspect_sqlite_path(db_path) {
-        SqlitePathStatus::Valid(meta) => Some(meta),
-        SqlitePathStatus::Missing | SqlitePathStatus::Unsafe => None,
+        PathCheck::Valid(meta) => Some(meta),
+        PathCheck::Missing | PathCheck::Unsafe => None,
     }
 }
 
@@ -224,38 +207,24 @@ pub(crate) fn list_safe_conversation_dbs_in_dir(
 ) -> io::Result<Vec<DiscoveredConversationDb>> {
     let mut entries: Vec<_> = fs::read_dir(conv_dir)?.filter_map(Result::ok).collect();
     entries.sort_by_key(fs::DirEntry::file_name);
-    let mut dbs = Vec::new();
-    for entry in entries {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Some(stem) = name_str.strip_suffix(".db") else {
-            continue;
-        };
-        if !is_valid_uuid(stem) {
-            continue;
-        }
-        let path = entry.path();
-        let Some(metadata) = safe_sqlite_metadata(&path) else {
-            continue;
-        };
-        dbs.push(DiscoveredConversationDb {
-            conversation_id: stem.to_ascii_lowercase(),
-            path,
-            metadata,
-        });
-    }
+    let dbs = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let stem = name.to_string_lossy().strip_suffix(".db")?.to_owned();
+            if !is_valid_uuid(&stem) {
+                return None;
+            }
+            let path = entry.path();
+            let metadata = safe_sqlite_metadata(&path)?;
+            Some(DiscoveredConversationDb {
+                conversation_id: stem.to_ascii_lowercase(),
+                path,
+                metadata,
+            })
+        })
+        .collect();
     Ok(dbs)
-}
-
-/// Resolution status for `<cli_dir>/conversations/<conversation_id>.db`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConversationDbResolution {
-    /// Regular non-symlink database file with safe sidecars.
-    Valid(PathBuf),
-    /// Database file is genuinely absent (and exact-case sidecars are absent/regular).
-    Missing,
-    /// Invalid UUID, symlinked `conversations/` dir, symlinked `.db`/sidecar, or unreadable metadata.
-    Unsafe,
 }
 
 /// Resolves `<cli_dir>/conversations/<conversation_id>.db`, distinguishing `Missing` from `Unsafe`
@@ -265,38 +234,32 @@ pub(crate) fn resolve_conversation_db_status(
     conversation_id: &str,
 ) -> ConversationDbResolution {
     if !is_valid_uuid(conversation_id) {
-        return ConversationDbResolution::Unsafe;
+        return PathCheck::Unsafe;
     }
     let conv_dir = cli_dir.join("conversations");
-    match fs::symlink_metadata(&conv_dir) {
-        Ok(meta) => {
-            let ft = meta.file_type();
-            if ft.is_symlink() || !ft.is_dir() {
-                return ConversationDbResolution::Unsafe;
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return ConversationDbResolution::Missing;
-        }
-        Err(_) => return ConversationDbResolution::Unsafe,
+    match inspect_non_symlink(&conv_dir, true) {
+        PathCheck::Valid(_) => {}
+        PathCheck::Missing => return PathCheck::Missing,
+        PathCheck::Unsafe => return PathCheck::Unsafe,
     }
-    let exact = conv_dir.join(format!("{conversation_id}.db"));
-    match inspect_sqlite_path(&exact) {
-        SqlitePathStatus::Valid(_) => ConversationDbResolution::Valid(exact),
-        SqlitePathStatus::Unsafe => ConversationDbResolution::Unsafe,
-        SqlitePathStatus::Missing => {
+    let check = |name: &str| {
+        let path = conv_dir.join(format!("{name}.db"));
+        match inspect_sqlite_path(&path) {
+            PathCheck::Valid(_) => PathCheck::Valid(path),
+            PathCheck::Missing => PathCheck::Missing,
+            PathCheck::Unsafe => PathCheck::Unsafe,
+        }
+    };
+    match check(conversation_id) {
+        PathCheck::Missing => {
             let lower = conversation_id.to_ascii_lowercase();
             if lower == conversation_id {
-                ConversationDbResolution::Missing
+                PathCheck::Missing
             } else {
-                let candidate = conv_dir.join(format!("{lower}.db"));
-                match inspect_sqlite_path(&candidate) {
-                    SqlitePathStatus::Valid(_) => ConversationDbResolution::Valid(candidate),
-                    SqlitePathStatus::Missing => ConversationDbResolution::Missing,
-                    SqlitePathStatus::Unsafe => ConversationDbResolution::Unsafe,
-                }
+                check(&lower)
             }
         }
+        other => other,
     }
 }
 
@@ -311,8 +274,8 @@ pub(crate) fn resolve_conversation_db_path(
     conversation_id: &str,
 ) -> Option<PathBuf> {
     match resolve_conversation_db_status(cli_dir, conversation_id) {
-        ConversationDbResolution::Valid(path) => Some(path),
-        ConversationDbResolution::Missing | ConversationDbResolution::Unsafe => None,
+        PathCheck::Valid(path) => Some(path),
+        PathCheck::Missing | PathCheck::Unsafe => None,
     }
 }
 
@@ -329,20 +292,14 @@ pub(crate) fn resolve_conversation_db_path(
 /// ```
 pub fn is_valid_uuid(id: &str) -> bool {
     let bytes = id.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        let is_hyphen_pos = matches!(i, 8 | 13 | 18 | 23);
-        if is_hyphen_pos {
-            if b != b'-' {
-                return false;
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
             }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
+        })
 }
 
 /// Extracts the canonical lowercase UUID from a `<uuid>.db` file path when its stem is a valid UUID.
@@ -375,20 +332,16 @@ impl DbFileFingerprint {
     /// Compares metadata fields (`mtime`/`ctime`/`size` on `.db` and `-wal`), and also
     /// compares `change_counter` whenever both fingerprints carry it.
     pub(crate) fn matches_stat(&self, other: &Self) -> bool {
-        self.db_mtime_secs == other.db_mtime_secs
-            && self.db_mtime_nanos == other.db_mtime_nanos
-            && self.db_ctime_secs == other.db_ctime_secs
-            && self.db_ctime_nanos == other.db_ctime_nanos
-            && self.db_size_bytes == other.db_size_bytes
-            && self.wal_mtime_secs == other.wal_mtime_secs
-            && self.wal_mtime_nanos == other.wal_mtime_nanos
-            && self.wal_ctime_secs == other.wal_ctime_secs
-            && self.wal_ctime_nanos == other.wal_ctime_nanos
-            && self.wal_size_bytes == other.wal_size_bytes
-            && match (self.change_counter, other.change_counter) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            }
+        Self {
+            change_counter: None,
+            ..*self
+        } == Self {
+            change_counter: None,
+            ..*other
+        } && self
+            .change_counter
+            .zip(other.change_counter)
+            .is_none_or(|(a, b)| a == b)
     }
 }
 
@@ -417,71 +370,69 @@ fn status_change_timestamp(_meta: &fs::Metadata) -> (i64, u32) {
 
 fn build_db_fingerprint(
     db_meta: &fs::Metadata,
-    sidecars: &SidecarInspection,
+    wal: FileStamp,
     change_counter: Option<u32>,
 ) -> DbFileFingerprint {
-    let (db_mtime_secs, db_mtime_nanos) = modified_timestamp(db_meta);
-    let (db_ctime_secs, db_ctime_nanos) = status_change_timestamp(db_meta);
+    let db = FileStamp::from_meta(db_meta);
     DbFileFingerprint {
-        db_mtime_secs,
-        db_mtime_nanos,
-        db_ctime_secs,
-        db_ctime_nanos,
-        db_size_bytes: db_meta.len(),
+        db_mtime_secs: db.mtime_secs,
+        db_mtime_nanos: db.mtime_nanos,
+        db_ctime_secs: db.ctime_secs,
+        db_ctime_nanos: db.ctime_nanos,
+        db_size_bytes: db.size_bytes,
         change_counter,
-        wal_mtime_secs: sidecars.wal_mtime_secs,
-        wal_mtime_nanos: sidecars.wal_mtime_nanos,
-        wal_ctime_secs: sidecars.wal_ctime_secs,
-        wal_ctime_nanos: sidecars.wal_ctime_nanos,
-        wal_size_bytes: sidecars.wal_size_bytes,
+        wal_mtime_secs: wal.mtime_secs,
+        wal_mtime_nanos: wal.mtime_nanos,
+        wal_ctime_secs: wal.ctime_secs,
+        wal_ctime_nanos: wal.ctime_nanos,
+        wal_size_bytes: wal.size_bytes,
     }
 }
 
 /// Computes an `lstat`-only [`DbFileFingerprint`] (zero `openat` calls on the `.db` file)
 /// for fast cache validation while rejecting symlinked DBs or `-wal`/`-shm` sidecars.
 pub(crate) fn db_file_fingerprint(db_path: &Path) -> Option<DbFileFingerprint> {
-    let RegularFilePresence::Present(db_meta) = inspect_regular_file(db_path) else {
+    let PathCheck::Valid(db_meta) = inspect_non_symlink(db_path, false) else {
         return None;
     };
     let sidecars = inspect_wal_shm_sidecars(db_path)?;
-    Some(build_db_fingerprint(&db_meta, &sidecars, None))
+    Some(build_db_fingerprint(&db_meta, sidecars.wal, None))
 }
 
 /// Single-pass zero-lock SQLite readiness inspection (`4` `lstat`s + `100B` header read),
 /// capturing `DbFileFingerprint` (including `header[24..28]` `change_counter`) and WAL absence.
 pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
-    let RegularFilePresence::Present(db_meta) = inspect_regular_file(db_path) else {
+    let PathCheck::Valid(db_meta) = inspect_non_symlink(db_path, false) else {
         return None;
     };
     if db_meta.len() < SQLITE_HEADER_BYTES as u64 {
         return None;
     }
     let sidecars = inspect_wal_shm_sidecars(db_path)?;
-    match inspect_regular_file(&sidecar_path(db_path, "-journal")) {
-        RegularFilePresence::Present(journal_meta) if journal_meta.len() > 0 => return None,
-        RegularFilePresence::Unsafe => return None,
-        RegularFilePresence::Present(_) | RegularFilePresence::Missing => {}
+    match inspect_non_symlink(&sidecar_path(db_path, "-journal"), false) {
+        PathCheck::Unsafe => return None,
+        PathCheck::Valid(m) if m.len() > 0 => return None,
+        _ => {}
     }
 
-    let mut file = fs::File::open(db_path).ok()?;
     let mut header = [0u8; SQLITE_HEADER_BYTES];
-    file.read_exact(&mut header).ok()?;
+    fs::File::open(db_path).ok()?.read_exact(&mut header).ok()?;
     if &header[0..16] != SQLITE_MAGIC_PREFIX {
         return None;
     }
 
-    let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
-    let page_count = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
-    let schema_cookie = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
-    if !(page_count >= 2 && schema_cookie > 0) && sidecars.wal_size_bytes <= SQLITE_WAL_HEADER_BYTES
+    let be_u32 =
+        |o: usize| u32::from_be_bytes([header[o], header[o + 1], header[o + 2], header[o + 3]]);
+    let (change_counter, page_count, schema_cookie) = (be_u32(24), be_u32(28), be_u32(40));
+    if !(page_count >= 2 && schema_cookie > 0) && sidecars.wal.size_bytes <= SQLITE_WAL_HEADER_BYTES
     {
         return None;
     }
 
     Some(ReadySqliteDb {
         path: db_path.to_path_buf(),
-        fingerprint: build_db_fingerprint(&db_meta, &sidecars, Some(change_counter)),
-        quiescent: sidecars.wal_absent && sidecars.shm_absent,
+        fingerprint: build_db_fingerprint(&db_meta, sidecars.wal, Some(change_counter)),
+        quiescent: sidecars.quiescent,
     })
 }
 
@@ -568,21 +519,20 @@ pub(crate) fn read_db_with_seqlock<T, F>(
 where
     F: FnMut(&Connection) -> Option<T>,
 {
+    let verify = |fp: DbFileFingerprint| {
+        inspect_ready_sqlite_db(db_path)
+            .is_some_and(|after| after.fingerprint == fp)
+            .then_some(fp)
+    };
     let before = inspect_ready_sqlite_db(db_path)?;
     let (conn, used_immutable) = open_quiescent_or_readonly_db(&before).ok()?;
     let first = reader(&conn);
     drop(conn);
 
     if let Some(val) = first {
-        let after = inspect_ready_sqlite_db(db_path);
-        if after
-            .as_ref()
-            .is_some_and(|a| a.fingerprint == before.fingerprint)
-        {
-            return Some((val, Some(before.fingerprint)));
-        }
-        if !used_immutable {
-            return Some((val, None));
+        let verified = verify(before.fingerprint);
+        if verified.is_some() || !used_immutable {
+            return Some((val, verified));
         }
     } else if !used_immutable {
         return None;
@@ -593,12 +543,7 @@ where
     let conn = open_readonly_db_from_ready(&retry_before).ok()?;
     let val = reader(&conn)?;
     drop(conn);
-    let retry_after = inspect_ready_sqlite_db(db_path);
-    let verified_fp = retry_after
-        .as_ref()
-        .is_some_and(|a| a.fingerprint == retry_before.fingerprint)
-        .then_some(retry_before.fingerprint);
-    Some((val, verified_fp))
+    Some((val, verify(retry_before.fingerprint)))
 }
 
 /// Computes the exact median of finite values in `values`, returning `None` if empty.
@@ -645,22 +590,17 @@ fn record_retry_anomaly(summary: &mut RetryAnomalySummary, attempt: &RetryAttemp
         summary.latest_status_code = attempt.status_code;
     }
     summary.retry_count = summary.retry_count.saturating_add(1);
-    match attempt.status_class {
-        RetryStatusClass::RateLimit429 => {
-            summary.retries_429 = summary.retries_429.saturating_add(1);
-        }
-        RetryStatusClass::Capacity503 => {
-            summary.retries_503 = summary.retries_503.saturating_add(1);
-        }
-        _ => {
-            summary.retries_other = summary.retries_other.saturating_add(1);
-        }
-    }
-    if let Some(delay) = attempt
+    let bucket = match attempt.status_class {
+        RetryStatusClass::RateLimit429 => &mut summary.retries_429,
+        RetryStatusClass::Capacity503 => &mut summary.retries_503,
+        _ => &mut summary.retries_other,
+    };
+    *bucket = bucket.saturating_add(1);
+    if let Some(d) = attempt
         .retry_delay_secs
         .filter(|d| d.is_finite() && *d > 0.0)
     {
-        summary.total_retry_delay_secs += delay;
+        summary.total_retry_delay_secs += d;
     }
 }
 
@@ -682,16 +622,12 @@ fn finalize_conversation_metrics(
         .map(|t| (first.output_tokens as f64) / (t + first.decode_secs));
     metrics.thinking_tokens = first.thinking_tokens;
 
-    let total_tokens: u64 = turns
-        .iter()
-        .take(5)
-        .map(|t| t.output_tokens)
-        .fold(0u64, u64::saturating_add);
-    let total_secs: f64 = turns.iter().take(5).map(|t| t.decode_secs).sum();
-    if total_secs > 0.0 {
-        metrics.speed = Some((total_tokens as f64) / total_secs);
+    let (tok5, sec5) = turns.iter().take(5).fold((0u64, 0.0), |(t, s), turn| {
+        (t.saturating_add(turn.output_tokens), s + turn.decode_secs)
+    });
+    if sec5 > 0.0 {
+        metrics.speed = Some((tok5 as f64) / sec5);
     }
-
     let speeds: Vec<f64> = turns
         .iter()
         .map(|t| (t.output_tokens as f64) / t.decode_secs)
@@ -705,9 +641,9 @@ fn classify_step_phase_transition(
     payload_blob: Option<&[u8]>,
 ) -> Option<OrchestratorPhase> {
     match step_type {
-        STEP_TYPE_TOOL_CALL => match tool_name {
-            Some("exit_plan_mode") => Some(OrchestratorPhase::Executor),
-            Some("enter_plan_mode") => Some(OrchestratorPhase::Planner),
+        STEP_TYPE_TOOL_CALL => match tool_name? {
+            "exit_plan_mode" => Some(OrchestratorPhase::Executor),
+            "enter_plan_mode" => Some(OrchestratorPhase::Planner),
             _ => None,
         },
         STEP_TYPE_SYSTEM_MESSAGE => {
@@ -732,29 +668,29 @@ fn scan_boundary_rows(
     expected_conversation_id: Option<&str>,
 ) -> Option<(OrchestratorPhase, u64)> {
     while let Ok(Some(row)) = step_rows.next() {
-        let Ok(idx) = row.get::<_, i64>(0).and_then(|v| {
-            u64::try_from(v).map_err(|_| {
-                rusqlite::Error::InvalidColumnType(0, "idx".into(), rusqlite::types::Type::Integer)
-            })
-        }) else {
+        let (Ok(raw_idx), Ok(step_type)) = (row.get::<_, i64>(0), row.get::<_, i64>(1)) else {
             continue;
         };
-        let Ok(step_type) = row.get::<_, i64>(1) else {
+        let Ok(idx) = u64::try_from(raw_idx) else {
             continue;
         };
-        let meta_blob: Option<Vec<u8>> = row.get(2).ok().flatten();
-        let meta = meta_blob.as_deref().and_then(extract_step_phase_metadata);
+        let meta = row
+            .get::<_, Option<Vec<u8>>>(2)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(extract_step_phase_metadata);
         if is_foreign_cascade_id(
             meta.as_ref().and_then(|m| m.origin_cascade_id.as_deref()),
             expected_conversation_id,
         ) {
             continue;
         }
-        let payload_blob: Option<Vec<u8>> = row.get(3).ok().flatten();
+        let payload = row.get::<_, Option<Vec<u8>>>(3).ok().flatten();
         if let Some(phase) = classify_step_phase_transition(
             step_type,
             meta.as_ref().and_then(|m| m.tool_name.as_deref()),
-            payload_blob.as_deref(),
+            payload.as_deref(),
         ) {
             return Some((phase, idx));
         }
@@ -762,75 +698,53 @@ fn scan_boundary_rows(
     None
 }
 
+fn run_boundary_query(
+    conn: &Connection,
+    sql: &str,
+    params: &[i64],
+    expected_conversation_id: Option<&str>,
+) -> Option<(OrchestratorPhase, u64)> {
+    let mut stmt = conn.prepare(sql).ok()?;
+    let rows = stmt.query(rusqlite::params_from_iter(params)).ok()?;
+    scan_boundary_rows(rows, expected_conversation_id)
+}
+
 fn query_orchestrator_phase_boundary(
     conn: &Connection,
     expected_conversation_id: Option<&str>,
 ) -> Option<(OrchestratorPhase, u64)> {
-    // Stage 1a: anchor the newest own USER_INPUT (Planner) via pure reverse-index scan on
-    // `idx_steps_step_type(step_type, idx)` (zero TEMP B-TREE, immune to step_type=101 floods).
-    let user_boundary = conn
-        .prepare(
-            "SELECT idx, step_type, metadata, NULL
-             FROM steps
-             WHERE step_type = 14
-               AND (metadata IS NULL OR length(metadata) <= ?1)
-             ORDER BY idx DESC
-             LIMIT 16",
-        )
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query([MAX_ORCH_STEP_BLOB_BYTES])
-                .ok()
-                .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
-        });
-
-    // Stage 1b: scan system handoff messages strictly newer than `user_boundary` via pure
-    // reverse-index scan (zero TEMP B-TREE) so Swarm board notifications cannot evict USER_INPUT.
-    let user_min_idx = user_boundary
-        .and_then(|(_, idx)| i64::try_from(idx).ok())
-        .unwrap_or(-1);
-    let sys_boundary = conn
-        .prepare(
-            "SELECT idx, step_type, metadata, step_payload
-             FROM steps
-             WHERE step_type = 101
-               AND idx > ?2
-               AND (metadata IS NULL OR length(metadata) <= ?1)
-               AND step_payload IS NOT NULL
-               AND length(step_payload) <= ?1
-             ORDER BY idx DESC
-             LIMIT 256",
-        )
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query([MAX_ORCH_STEP_BLOB_BYTES, user_min_idx])
-                .ok()
-                .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
-        });
+    let min_after = |b: Option<(OrchestratorPhase, u64)>| {
+        b.and_then(|(_, idx)| i64::try_from(idx).ok()).unwrap_or(-1)
+    };
+    // Stage 1a: newest own USER_INPUT (Planner) via pure reverse-index scan.
+    let user_boundary = run_boundary_query(
+        conn,
+        "SELECT idx, step_type, metadata, NULL FROM steps \
+         WHERE step_type = 14 AND (metadata IS NULL OR length(metadata) <= ?1) \
+         ORDER BY idx DESC LIMIT 16",
+        &[MAX_ORCH_STEP_BLOB_BYTES],
+        expected_conversation_id,
+    );
+    // Stage 1b: system handoff messages strictly newer than `user_boundary`.
+    let sys_boundary = run_boundary_query(
+        conn,
+        "SELECT idx, step_type, metadata, step_payload FROM steps \
+         WHERE step_type = 101 AND idx > ?2 AND (metadata IS NULL OR length(metadata) <= ?1) \
+           AND step_payload IS NOT NULL AND length(step_payload) <= ?1 \
+         ORDER BY idx DESC LIMIT 256",
+        &[MAX_ORCH_STEP_BLOB_BYTES, min_after(user_boundary)],
+        expected_conversation_id,
+    );
     let base_boundary = sys_boundary.or(user_boundary);
-
-    // Stage 2: check only tool calls strictly newer than `base_boundary` so an in-flight
-    // `exit_plan_mode` / `enter_plan_mode` before its system message lands still takes effect.
-    let min_idx = base_boundary
-        .and_then(|(_, idx)| i64::try_from(idx).ok())
-        .unwrap_or(-1);
-    let tool_boundary = conn
-        .prepare(
-            "SELECT idx, step_type, metadata, NULL
-             FROM steps
-             WHERE step_type = 132
-               AND idx > ?2
-               AND (metadata IS NULL OR length(metadata) <= ?1)
-             ORDER BY idx DESC
-             LIMIT 256",
-        )
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query([MAX_ORCH_STEP_BLOB_BYTES, min_idx])
-                .ok()
-                .and_then(|rows| scan_boundary_rows(rows, expected_conversation_id))
-        });
-
+    // Stage 2: in-flight `exit_plan_mode`/`enter_plan_mode` tool calls newer than `base_boundary`.
+    let tool_boundary = run_boundary_query(
+        conn,
+        "SELECT idx, step_type, metadata, NULL FROM steps \
+         WHERE step_type = 132 AND idx > ?2 AND (metadata IS NULL OR length(metadata) <= ?1) \
+         ORDER BY idx DESC LIMIT 256",
+        &[MAX_ORCH_STEP_BLOB_BYTES, min_after(base_boundary)],
+        expected_conversation_id,
+    );
     tool_boundary.or(base_boundary)
 }
 
@@ -869,26 +783,23 @@ pub(crate) fn query_conversation_snapshot_for_id(
         let Ok(blob) = row.get::<_, Vec<u8>>(0) else {
             continue;
         };
-        let Some(summary) = extract_gen_metadata_summary(&blob) else {
+        let Some(rec) = extract_gen_metadata_record(&blob) else {
             continue;
         };
-        if is_foreign_cascade_id(
-            summary.origin_cascade_id.as_deref(),
-            expected_conversation_id,
-        ) {
+        if is_foreign_cascade_id(rec.origin_cascade_id.as_deref(), expected_conversation_id) {
             continue;
         }
 
         if needs_metrics && own_rows_seen < 9 {
             own_rows_seen += 1;
-            if let Some(tm) = summary.turn {
+            if let Some(tm) = rec.turn_metrics() {
                 turns.push(tm);
             }
-            metrics.max_context_tokens = metrics.max_context_tokens.or(summary.max_context_tokens);
+            metrics.max_context_tokens = metrics.max_context_tokens.or(rec.max_context_tokens);
             metrics.estimated_context_tokens = metrics
                 .estimated_context_tokens
-                .or(summary.estimated_context_tokens);
-            for attempt in summary.retry_attempts.iter().rev() {
+                .or(rec.estimated_context_tokens);
+            for attempt in rec.retry_attempts.iter().rev() {
                 record_retry_anomaly(&mut retry_summary, attempt);
             }
         }
@@ -897,14 +808,14 @@ pub(crate) fn query_conversation_snapshot_for_id(
         // exit_plan_mode turn cannot leak into the newly started Executor phase; if no step
         // boundary exists yet, bind the newest own gen_metadata model with `phase = None`.
         let after_boundary = boundary.is_none_or(|(_, phase_start_idx)| {
-            summary.step_indices.iter().any(|&s| s > phase_start_idx)
+            rec.step_indices.iter().any(|&s| s > phase_start_idx)
         });
         if !phase_model_resolved
             && after_boundary
-            && (summary.model_display_name.is_some() || summary.response_model.is_some())
+            && (rec.model_display_name.is_some() || rec.response_model.is_some())
         {
-            active_turn.model_display_name = summary.model_display_name;
-            active_turn.response_model = summary.response_model;
+            active_turn.model_display_name = rec.model_display_name;
+            active_turn.response_model = rec.response_model;
             phase_model_resolved = true;
         }
 
@@ -983,11 +894,148 @@ pub(crate) fn query_conversation_metadata_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agy::protobuf::{encode_gen_blob, encode_speed_1s_blob, GenBlobSpec};
+    use crate::agy::protobuf::{
+        encode_gen_blob, encode_speed_1s_blob, encode_step_system_payload,
+        encode_step_tool_call_meta, GenBlobSpec, RetrySpec,
+    };
+
+    const UUID: &str = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+    const PARENT_UUID: &str = "11111111-1111-4111-8111-111111111111";
+
+    struct OrchDb(Connection);
+
+    impl OrchDb {
+        fn open(indexed: bool) -> Self {
+            let conn = Connection::open_in_memory().unwrap();
+            let idx = if indexed {
+                "CREATE INDEX idx_steps_step_type ON steps(step_type, idx);"
+            } else {
+                ""
+            };
+            conn.execute_batch(&format!(
+                "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+                 {idx}"
+            ))
+            .unwrap();
+            Self(conn)
+        }
+
+        fn step_raw(
+            &self,
+            idx: i64,
+            ty: i64,
+            tool: Option<&str>,
+            origin: &str,
+            body: Option<&str>,
+        ) {
+            let meta = encode_step_tool_call_meta(tool, Some(origin));
+            let body = body.map(encode_step_system_payload);
+            self.0
+                .execute(
+                    "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![idx, ty, meta, body],
+                )
+                .unwrap();
+        }
+
+        fn user(&self, idx: i64) {
+            self.step_raw(idx, 14, None, UUID, None);
+        }
+
+        fn tool(&self, idx: i64, name: &str, body: Option<&str>) {
+            self.step_raw(idx, 132, Some(name), UUID, body);
+        }
+
+        fn sys(&self, idx: i64, text: &str) {
+            self.step_raw(idx, 101, None, UUID, Some(text));
+        }
+
+        fn fill(&self, start: i64, end_incl: i64, ty: i64, tool: Option<&str>, body: Option<&str>) {
+            let meta = encode_step_tool_call_meta(tool, Some(UUID));
+            let body = body.map(encode_step_system_payload);
+            self.0
+                .execute(
+                    "WITH RECURSIVE cnt(x) AS (VALUES(?1) UNION ALL SELECT x + 1 FROM cnt WHERE x < ?2)
+                     INSERT INTO steps (idx, step_type, metadata, step_payload)
+                     SELECT x, ?3, ?4, ?5 FROM cnt",
+                    rusqlite::params![start, end_incl, ty, meta, body],
+                )
+                .unwrap();
+        }
+
+        fn gen(&self, idx: i64, spec: GenBlobSpec<'_>) {
+            insert_gen(&self.0, idx, &encode_gen_blob(spec));
+        }
+
+        fn assert_turn(
+            &self,
+            phase: Option<OrchestratorPhase>,
+            disp: Option<&str>,
+            resp: Option<&str>,
+        ) {
+            assert_eq!(
+                query_active_orchestrator_turn_from_conn(&self.0, Some(UUID)),
+                orch_turn(phase, disp, resp)
+            );
+        }
+    }
+
+    fn create_temp_conv_db() -> (tempfile::TempDir, Connection, &'static str) {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let conn = Connection::open(conv_dir.join(format!("{UUID}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        (dir, conn, UUID)
+    }
+
+    fn insert_gen(conn: &Connection, idx: i64, blob: &[u8]) {
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            rusqlite::params![idx, blob],
+        )
+        .unwrap();
+    }
+
+    fn insert_gen_spec(conn: &Connection, idx: i64, spec: GenBlobSpec<'_>) {
+        insert_gen(conn, idx, &encode_gen_blob(spec));
+    }
+
+    fn insert_speeds(conn: &Connection, start_idx: i64, speeds: &[u64]) {
+        for (i, &s) in speeds.iter().enumerate() {
+            insert_gen(conn, start_idx + i as i64, &encode_speed_1s_blob(s));
+        }
+    }
+
+    fn orch_turn(
+        phase: Option<OrchestratorPhase>,
+        disp: Option<&str>,
+        resp: Option<&str>,
+    ) -> ActiveOrchestratorTurn {
+        ActiveOrchestratorTurn {
+            phase,
+            model_display_name: disp.map(str::to_string),
+            response_model: resp.map(str::to_string),
+        }
+    }
+
+    fn explain_plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ")
+    }
 
     #[test]
     fn uuid_validation() {
-        assert!(is_valid_uuid("8d0371e1-5a05-423b-a8bc-ed75995f9a8b"));
+        assert!(is_valid_uuid(UUID));
         assert!(is_valid_uuid("8D0371E1-5A05-423B-A8BC-ED75995F9A8B"));
         assert!(!is_valid_uuid("------------------------------------"));
         assert!(!is_valid_uuid("8d0371e15a05-423b-a8bc-ed75995f9a8b0"));
@@ -997,16 +1045,12 @@ mod tests {
     #[test]
     fn query_real_sqlite_db_in_temp_dir() {
         let (dir, conn, uuid) = create_temp_conv_db();
-        let blob = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             output_tok: 100,
             dur_secs: 2,
             ..Default::default()
-        });
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [blob],
-        )
-        .unwrap();
+        };
+        insert_gen_spec(&conn, 1, spec);
         drop(conn);
 
         let reader = SqliteConversationReader::new(dir.path());
@@ -1017,168 +1061,63 @@ mod tests {
     #[test]
     fn falls_back_when_newest_row_is_incomplete() {
         let (dir, conn, uuid) = create_temp_conv_db();
-        let valid = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             output_tok: 100,
             dur_secs: 2,
             ..Default::default()
-        });
-        let incomplete: &[u8] = &[0x12, 0x00];
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [valid],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-            [incomplete],
-        )
-        .unwrap();
+        };
+        insert_gen_spec(&conn, 1, spec);
+        insert_gen(&conn, 2, &[0x12, 0x00]);
         drop(conn);
 
-        let reader = SqliteConversationReader::new(dir.path());
-        assert_eq!(reader.conversation_metrics(uuid).speed, Some(50.0));
-    }
-
-    fn create_temp_conv_db() -> (tempfile::TempDir, Connection, &'static str) {
-        let dir = tempfile::tempdir().unwrap();
-        let conv_dir = dir.path().join("conversations");
-        std::fs::create_dir_all(&conv_dir).unwrap();
-        let uuid = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
-        let db_path = conv_dir.join(format!("{uuid}.db"));
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute(
-            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
-            [],
-        )
-        .unwrap();
-        (dir, conn, uuid)
+        let meta = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        assert_eq!(meta.speed, Some(50.0));
     }
 
     #[test]
     fn median_speed_odd_nine_turns_and_weighted_five_turns() {
         let (dir, conn, uuid) = create_temp_conv_db();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
-            [encode_speed_1s_blob(5)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [encode_speed_1s_blob(10)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-            [encode_speed_1s_blob(20)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (3, ?1)",
-            [encode_speed_1s_blob(30)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (4, ?1)",
-            [encode_speed_1s_blob(40)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (5, ?1)",
-            [encode_speed_1s_blob(80)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (6, ?1)",
-            [encode_speed_1s_blob(90)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (7, ?1)",
-            [encode_speed_1s_blob(100)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (8, ?1)",
-            [encode_speed_1s_blob(110)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (9, ?1)",
-            [encode_speed_1s_blob(120)],
-        )
-        .unwrap();
+        insert_speeds(&conn, 0, &[5, 10, 20, 30, 40, 80, 90, 100, 110, 120]);
         drop(conn);
 
-        let reader = SqliteConversationReader::new(dir.path());
-        let meta = reader.conversation_metrics(uuid);
-        assert_eq!(meta.speed, Some(100.0));
-        assert_eq!(meta.median_speed, Some(80.0));
-        assert_eq!(meta.last_turn_speed, Some(120.0));
+        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        assert_eq!(m.speed, Some(100.0));
+        assert_eq!(m.median_speed, Some(80.0));
+        assert_eq!(m.last_turn_speed, Some(120.0));
     }
 
     #[test]
     fn median_speed_even_turns_averages_middle_two() {
         let (dir, conn, uuid) = create_temp_conv_db();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [encode_speed_1s_blob(100)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-            [encode_speed_1s_blob(20)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (3, ?1)",
-            [encode_speed_1s_blob(60)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (4, ?1)",
-            [encode_speed_1s_blob(40)],
-        )
-        .unwrap();
+        insert_speeds(&conn, 1, &[100, 20, 60, 40]);
         drop(conn);
 
-        let reader = SqliteConversationReader::new(dir.path());
-        let meta = reader.conversation_metrics(uuid);
-        assert_eq!(meta.median_speed, Some(50.0));
-        assert_eq!(meta.speed, Some(55.0));
+        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        assert_eq!((m.median_speed, m.speed), (Some(50.0), Some(55.0)));
     }
 
     #[test]
     fn populates_estimated_context_and_thinking_tokens() {
         let (dir, conn, uuid) = create_temp_conv_db();
-        let turn_with_thinking = encode_gen_blob(GenBlobSpec {
+        let s1 = GenBlobSpec {
             output_tok: 350,
             thinking_tok: 250,
             dur_secs: 2,
             ..Default::default()
-        });
-        let ctx_start = encode_gen_blob(GenBlobSpec {
+        };
+        let s2 = GenBlobSpec {
             estimated_context_tokens: 64_000,
             max_context_tokens: 512_000,
             ..Default::default()
-        });
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [turn_with_thinking],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-            [ctx_start],
-        )
-        .unwrap();
+        };
+        insert_gen_spec(&conn, 1, s1);
+        insert_gen_spec(&conn, 2, s2);
         drop(conn);
 
-        let reader = SqliteConversationReader::new(dir.path());
-        let meta = reader.conversation_metrics(uuid);
-        assert_eq!(meta.estimated_context_tokens, Some(64_000));
-        assert_eq!(meta.max_context_tokens, Some(512_000));
-        assert_eq!(meta.thinking_tokens, Some(250));
-        assert_eq!(meta.speed, Some(175.0));
+        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        assert_eq!(m.estimated_context_tokens, Some(64_000));
+        assert_eq!(m.max_context_tokens, Some(512_000));
+        assert_eq!((m.thinking_tokens, m.speed), (Some(250), Some(175.0)));
     }
 
     #[test]
@@ -1193,11 +1132,10 @@ mod tests {
         let (dir, conn, uuid) = create_temp_conv_db();
         drop(conn);
         let cli_dir = dir.path();
-        let upper = uuid.to_ascii_uppercase();
 
         let exact = resolve_conversation_db_path(cli_dir, uuid).unwrap();
-        let via_upper = resolve_conversation_db_path(cli_dir, &upper).unwrap();
-        assert_eq!(exact, via_upper);
+        let upper = resolve_conversation_db_path(cli_dir, &uuid.to_ascii_uppercase()).unwrap();
+        assert_eq!(exact, upper);
         assert!(resolve_conversation_db_path(cli_dir, "not-a-uuid").is_none());
     }
 
@@ -1205,16 +1143,14 @@ mod tests {
     fn resolve_conversation_db_path_accepts_regular_sidecars_and_rejects_non_files() {
         let (dir, conn, uuid) = create_temp_conv_db();
         drop(conn);
-        let cli_dir = dir.path();
-        let conv_dir = cli_dir.join("conversations");
+        let conv_dir = dir.path().join("conversations");
 
         fs::write(conv_dir.join(format!("{uuid}.db-wal")), b"wal").unwrap();
         fs::write(conv_dir.join(format!("{uuid}.db-shm")), b"shm").unwrap();
-        assert!(resolve_conversation_db_path(cli_dir, uuid).is_some());
+        assert!(resolve_conversation_db_path(dir.path(), uuid).is_some());
 
-        let dir_uuid = "11111111-1111-4111-8111-111111111111";
-        fs::create_dir(conv_dir.join(format!("{dir_uuid}.db"))).unwrap();
-        assert!(resolve_conversation_db_path(cli_dir, dir_uuid).is_none());
+        fs::create_dir(conv_dir.join(format!("{PARENT_UUID}.db"))).unwrap();
+        assert!(resolve_conversation_db_path(dir.path(), PARENT_UUID).is_none());
     }
 
     #[cfg(unix)]
@@ -1223,419 +1159,231 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        let cli_dir = dir.path().join("cli");
-        let conv_dir = cli_dir.join("conversations");
-        let external = dir.path().join("external");
-        fs::create_dir_all(&conv_dir).unwrap();
-        fs::create_dir_all(&external).unwrap();
+        let cli = dir.path().join("cli");
+        let conv = cli.join("conversations");
+        let ext = dir.path().join("external");
+        fs::create_dir_all(&conv).unwrap();
+        fs::create_dir_all(&ext).unwrap();
 
-        let target_db = external.join("target.db");
+        let target_db = ext.join("target.db");
+        let target_sc = ext.join("sidecar");
         fs::write(&target_db, b"sqlite").unwrap();
-        let target_sidecar = external.join("sidecar");
-        fs::write(&target_sidecar, b"sidecar").unwrap();
+        fs::write(&target_sc, b"sidecar").unwrap();
+        let touch = |name: &str| fs::write(conv.join(name), b"sqlite").unwrap();
 
         // Symlinked <uuid>.db is rejected (exact and uppercase lookup).
-        let sym_uuid = "22222222-2222-4222-8222-222222222222";
-        symlink(&target_db, conv_dir.join(format!("{sym_uuid}.db"))).unwrap();
-        assert!(resolve_conversation_db_path(&cli_dir, sym_uuid).is_none());
-        assert!(resolve_conversation_db_path(&cli_dir, &sym_uuid.to_ascii_uppercase()).is_none());
+        let sym_u = "22222222-2222-4222-8222-222222222222";
+        symlink(&target_db, conv.join(format!("{sym_u}.db"))).unwrap();
+        assert!(resolve_conversation_db_path(&cli, sym_u).is_none());
+        assert!(resolve_conversation_db_path(&cli, &sym_u.to_ascii_uppercase()).is_none());
 
-        // Real <uuid>.db with symlinked -wal sidecar is rejected.
-        let wal_uuid = "33333333-3333-4333-8333-333333333333";
-        fs::write(conv_dir.join(format!("{wal_uuid}.db")), b"sqlite").unwrap();
-        symlink(&target_sidecar, conv_dir.join(format!("{wal_uuid}.db-wal"))).unwrap();
-        assert!(resolve_conversation_db_path(&cli_dir, wal_uuid).is_none());
+        // Real <uuid>.db with symlinked -wal or -shm sidecar is rejected.
+        let wal_u = "33333333-3333-4333-8333-333333333333";
+        touch(&format!("{wal_u}.db"));
+        symlink(&target_sc, conv.join(format!("{wal_u}.db-wal"))).unwrap();
+        assert!(resolve_conversation_db_path(&cli, wal_u).is_none());
 
-        // Real <uuid>.db with symlinked -shm sidecar is rejected.
-        let shm_uuid = "44444444-4444-4444-8444-444444444444";
-        fs::write(conv_dir.join(format!("{shm_uuid}.db")), b"sqlite").unwrap();
-        symlink(&target_sidecar, conv_dir.join(format!("{shm_uuid}.db-shm"))).unwrap();
-        assert!(resolve_conversation_db_path(&cli_dir, shm_uuid).is_none());
+        let shm_u = "44444444-4444-4444-8444-444444444444";
+        touch(&format!("{shm_u}.db"));
+        symlink(&target_sc, conv.join(format!("{shm_u}.db-shm"))).unwrap();
+        assert!(resolve_conversation_db_path(&cli, shm_u).is_none());
 
         // Symlinked conversations/ directory is rejected.
         let sym_cli = dir.path().join("sym_cli");
         let real_conv = dir.path().join("real_conv");
         fs::create_dir_all(&sym_cli).unwrap();
         fs::create_dir_all(&real_conv).unwrap();
-        let ok_uuid = "55555555-5555-4555-8555-555555555555";
-        fs::write(real_conv.join(format!("{ok_uuid}.db")), b"sqlite").unwrap();
+        let ok_u = "55555555-5555-4555-8555-555555555555";
+        fs::write(real_conv.join(format!("{ok_u}.db")), b"sqlite").unwrap();
         symlink(&real_conv, sym_cli.join("conversations")).unwrap();
-        assert!(resolve_conversation_db_path(&sym_cli, ok_uuid).is_none());
+        assert!(resolve_conversation_db_path(&sym_cli, ok_u).is_none());
 
         // Uppercase symlink or poisoned sidecar must never fall back to a lowercase real DB.
-        let mixed_lower = "66666666-6666-4666-8666-66666666666a";
-        let mixed_upper = mixed_lower.to_ascii_uppercase();
-        fs::write(conv_dir.join(format!("{mixed_lower}.db")), b"sqlite").unwrap();
-        symlink(&target_db, conv_dir.join(format!("{mixed_upper}.db"))).unwrap();
-        assert!(resolve_conversation_db_path(&cli_dir, &mixed_upper).is_none());
+        let m_low = "66666666-6666-4666-8666-66666666666a";
+        let m_up = m_low.to_ascii_uppercase();
+        touch(&format!("{m_low}.db"));
+        symlink(&target_db, conv.join(format!("{m_up}.db"))).unwrap();
+        assert!(resolve_conversation_db_path(&cli, &m_up).is_none());
 
-        let wal_mixed_lower = "77777777-7777-4777-8777-77777777777b";
-        let wal_mixed_upper = wal_mixed_lower.to_ascii_uppercase();
-        fs::write(conv_dir.join(format!("{wal_mixed_lower}.db")), b"sqlite").unwrap();
-        fs::write(conv_dir.join(format!("{wal_mixed_upper}.db")), b"sqlite").unwrap();
-        symlink(
-            &target_sidecar,
-            conv_dir.join(format!("{wal_mixed_upper}.db-wal")),
-        )
-        .unwrap();
-        assert!(resolve_conversation_db_path(&cli_dir, &wal_mixed_upper).is_none());
+        let wm_low = "77777777-7777-4777-8777-77777777777b";
+        let wm_up = wm_low.to_ascii_uppercase();
+        touch(&format!("{wm_low}.db"));
+        touch(&format!("{wm_up}.db"));
+        symlink(&target_sc, conv.join(format!("{wm_up}.db-wal"))).unwrap();
+        assert!(resolve_conversation_db_path(&cli, &wm_up).is_none());
 
-        // Missing DB with clean sidecars is Missing; dangling symlink and
-        // missing DB with symlinked sidecars are Unsafe.
-        let missing_db = conv_dir.join("absent.db");
-        assert!(matches!(
-            inspect_sqlite_path(&missing_db),
-            SqlitePathStatus::Missing
-        ));
-        assert!(!is_safe_sqlite_file(&missing_db));
+        // Missing DB with clean sidecars is Missing; dangling symlink & poisoned missing are Unsafe.
+        let missing = conv.join("absent.db");
+        assert!(matches!(inspect_sqlite_path(&missing), PathCheck::Missing));
+        assert!(!is_safe_sqlite_file(&missing));
 
-        let dangling_db = conv_dir.join("dangling.db");
-        symlink(external.join("does_not_exist.db"), &dangling_db).unwrap();
-        assert!(matches!(
-            inspect_sqlite_path(&dangling_db),
-            SqlitePathStatus::Unsafe
-        ));
+        let dangling = conv.join("dangling.db");
+        symlink(ext.join("does_not_exist.db"), &dangling).unwrap();
+        assert!(matches!(inspect_sqlite_path(&dangling), PathCheck::Unsafe));
 
-        let poisoned_missing = conv_dir.join("poisoned_missing.db");
-        symlink(&target_sidecar, sidecar_path(&poisoned_missing, "-wal")).unwrap();
-        assert!(matches!(
-            inspect_sqlite_path(&poisoned_missing),
-            SqlitePathStatus::Unsafe
-        ));
+        let poisoned = conv.join("poisoned_missing.db");
+        symlink(&target_sc, sidecar_path(&poisoned, "-wal")).unwrap();
+        assert!(matches!(inspect_sqlite_path(&poisoned), PathCheck::Unsafe));
     }
 
     #[test]
     fn query_conversation_metadata_skips_foreign_fork_rows_and_tracks_retry_anomaly() {
-        use crate::agy::protobuf::RetrySpec;
-
         let (dir, conn, uuid) = create_temp_conv_db();
-        let parent_uuid = "11111111-1111-4111-8111-111111111111";
+        let r1 = RetrySpec {
+            error: Some("HTTP 429 rate limit"),
+            reason_code: 429,
+            delay_secs: 1,
+            ..Default::default()
+        };
+        let r2 = RetrySpec {
+            error: Some("HTTP 503 overloaded"),
+            reason_code: 503,
+            delay_secs: 2,
+            delay_nanos: 500_000_000,
+            ..Default::default()
+        };
+        let r3 = RetrySpec {
+            error: Some("HTTP 500 internal"),
+            reason_code: 500,
+            delay_secs: 9,
+            ..Default::default()
+        };
 
-        let own_blob = encode_gen_blob(GenBlobSpec {
-            origin_cascade_id: Some(uuid),
-            output_tok: 200,
-            dur_secs: 2,
-            ttft_secs: 1,
-            max_context_tokens: 256_000,
-            estimated_context_tokens: 32_000,
-            retry_records: vec![
-                RetrySpec {
-                    error: Some("HTTP 429 rate limit"),
-                    reason_code: 429,
-                    delay_secs: 1,
-                    delay_nanos: 0,
-                    ..Default::default()
-                },
-                RetrySpec {
-                    error: Some("HTTP 503 overloaded"),
-                    reason_code: 503,
-                    delay_secs: 2,
-                    delay_nanos: 500_000_000,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        let foreign_blob = encode_gen_blob(GenBlobSpec {
-            origin_cascade_id: Some(parent_uuid),
-            output_tok: 900,
-            dur_secs: 1,
-            max_context_tokens: 999_000,
-            estimated_context_tokens: 888_000,
-            retry_records: vec![RetrySpec {
-                error: Some("HTTP 500 internal"),
-                reason_code: 500,
-                delay_secs: 9,
-                delay_nanos: 0,
+        insert_gen_spec(
+            &conn,
+            1,
+            GenBlobSpec {
+                origin_cascade_id: Some(uuid),
+                output_tok: 200,
+                dur_secs: 2,
+                ttft_secs: 1,
+                max_context_tokens: 256_000,
+                estimated_context_tokens: 32_000,
+                retry_records: vec![r1, r2],
                 ..Default::default()
-            }],
-            ..Default::default()
-        });
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [own_blob],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-            [foreign_blob],
-        )
-        .unwrap();
+            },
+        );
+        insert_gen_spec(
+            &conn,
+            2,
+            GenBlobSpec {
+                origin_cascade_id: Some(PARENT_UUID),
+                output_tok: 900,
+                dur_secs: 1,
+                max_context_tokens: 999_000,
+                estimated_context_tokens: 888_000,
+                retry_records: vec![r3],
+                ..Default::default()
+            },
+        );
         drop(conn);
 
-        let reader = SqliteConversationReader::new(dir.path());
-        let meta = reader.conversation_metrics(uuid);
-        assert_eq!(meta.speed, Some(100.0));
-        assert_eq!(meta.max_context_tokens, Some(256_000));
-        assert_eq!(meta.estimated_context_tokens, Some(32_000));
-        let anomaly = meta.retry_anomaly.unwrap();
-        assert_eq!(anomaly.retry_count, 2);
-        assert_eq!(anomaly.retries_429, 1);
-        assert_eq!(anomaly.retries_503, 1);
-        assert_eq!(anomaly.retries_other, 0);
-        assert!((anomaly.total_retry_delay_secs - 3.5).abs() < 1e-6);
-        assert_eq!(anomaly.latest_class, RetryStatusClass::Capacity503);
-        assert_eq!(anomaly.latest_status_code, Some(503));
+        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        assert_eq!(m.speed, Some(100.0));
+        assert_eq!(
+            (m.max_context_tokens, m.estimated_context_tokens),
+            (Some(256_000), Some(32_000))
+        );
+        let a = m.retry_anomaly.unwrap();
+        assert_eq!(
+            (a.retry_count, a.retries_429, a.retries_503, a.retries_other),
+            (2, 1, 1, 0)
+        );
+        assert!((a.total_retry_delay_secs - 3.5).abs() < 1e-6);
+        assert_eq!(a.latest_class, RetryStatusClass::Capacity503);
+        assert_eq!(a.latest_status_code, Some(503));
     }
 
     #[test]
     fn query_active_orchestrator_turn_tracks_planner_executor_transitions_and_ignores_tool_arg_mentions(
     ) {
-        use crate::agy::protobuf::{encode_step_system_payload, encode_step_tool_call_meta};
-
-        let (_dir, conn, uuid) = create_temp_conv_db();
-        let parent_uuid = "11111111-1111-4111-8111-111111111111";
-        conn.execute(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)",
-            [],
-        )
-        .unwrap();
+        let db = OrchDb::open(false);
+        let p_disp = Some("Gemini 4 Carbon (High)");
+        let p_resp = Some("gemini-4-carbon");
+        let e_disp = Some("Claude Sonnet 5.5 (Medium)");
+        let e_resp = Some("claude-sonnet-5-5");
+        let gen_for = |step, disp, resp| GenBlobSpec {
+            origin_cascade_id: Some(UUID),
+            step_indices: vec![step],
+            disp_name: disp,
+            resp_model: resp,
+            ..Default::default()
+        };
 
         // Missing boundary yields empty turn.
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn::default()
-        );
+        db.assert_turn(None, None, None);
 
         // User input starts Planner; Planner generation covers step 1.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (0, 14, ?1, NULL)",
-            [encode_step_tool_call_meta(None, Some(uuid))],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
-            [encode_gen_blob(GenBlobSpec {
-                origin_cascade_id: Some(uuid),
-                step_indices: vec![1],
-                disp_name: Some("Gemini 4 Carbon (High)"),
-                resp_model: Some("gemini-4-carbon"),
-                ..Default::default()
-            })],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Planner),
-                model_display_name: Some("Gemini 4 Carbon (High)".to_string()),
-                response_model: Some("gemini-4-carbon".to_string()),
-            }
-        );
+        db.user(0);
+        db.gen(0, gen_for(1, p_disp, p_resp));
+        db.assert_turn(Some(OrchestratorPhase::Planner), p_disp, p_resp);
 
-        // Transition to Executor via exit_plan_mode at step 2 + system_message at step 3,
-        // before Executor has written its first gen_metadata row: must NOT inherit Planner model.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (2, 132, ?1, NULL)",
-            [encode_step_tool_call_meta(
-                Some("exit_plan_mode"),
-                Some(uuid),
-            )],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (3, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("Plan mode is off. Execute."),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Executor),
-                model_display_name: None,
-                response_model: None,
-            }
-        );
+        // Transition to Executor before its first gen_metadata row must NOT inherit Planner model.
+        db.tool(2, "exit_plan_mode", None);
+        db.sys(3, "Plan mode is off. Execute.");
+        db.assert_turn(Some(OrchestratorPhase::Executor), None, None);
 
         // Foreign [plan review] step must be ignored; Executor gen at step 4 resolves Executor model.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (4, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(parent_uuid)),
-                encode_step_system_payload("[plan review] Plan mode is on"),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [encode_gen_blob(GenBlobSpec {
-                origin_cascade_id: Some(uuid),
-                step_indices: vec![4],
-                disp_name: Some("Claude Sonnet 5.5 (Medium)"),
-                resp_model: Some("claude-sonnet-5-5"),
-                ..Default::default()
-            })],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Executor),
-                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
-                response_model: Some("claude-sonnet-5-5".to_string()),
-            }
+        db.step_raw(
+            4,
+            101,
+            None,
+            PARENT_UUID,
+            Some("[plan review] Plan mode is on"),
         );
+        db.gen(1, gen_for(4, e_disp, e_resp));
+        db.assert_turn(Some(OrchestratorPhase::Executor), e_disp, e_resp);
 
-        // Regular step 132 run_command whose step_payload mentions enter_plan_mode, "[plan review due]"
-        // sent to Executor before enter_plan_mode, and a model-less gen row must keep Executor + its model.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (5, 132, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(Some("run_command"), Some(uuid)),
-                encode_step_system_payload("[plan review] enter_plan_mode"),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (6, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("[plan review due] 30 invocations..."),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-            [encode_gen_blob(GenBlobSpec {
-                origin_cascade_id: Some(uuid),
-                step_indices: vec![6],
-                ..Default::default()
-            })],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Executor),
-                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
-                response_model: Some("claude-sonnet-5-5".to_string()),
-            }
-        );
+        // Tool payload mentioning enter_plan_mode, "[plan review due]", and model-less gen keep Executor.
+        db.tool(5, "run_command", Some("[plan review] enter_plan_mode"));
+        db.sys(6, "[plan review due] 30 invocations...");
+        db.gen(2, gen_for(6, None, None));
+        db.assert_turn(Some(OrchestratorPhase::Executor), e_disp, e_resp);
 
         // Actual step 101 "[plan review]" returns phase to Planner without leaking stale Executor gen.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (7, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("[plan review] Plan mode is on"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Planner),
-                model_display_name: None,
-                response_model: None,
-            }
-        );
+        db.sys(7, "[plan review] Plan mode is on");
+        db.assert_turn(Some(OrchestratorPhase::Planner), None, None);
 
         // Single-pass snapshot returns BOTH session metadata and active turn cleanly.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (8, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("Plan mode is off. Resume executor."),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (3, ?1)",
-            [encode_gen_blob(GenBlobSpec {
-                origin_cascade_id: Some(uuid),
-                step_indices: vec![9],
-                disp_name: Some("Claude Sonnet 5.5 (Medium)"),
-                resp_model: Some("claude-sonnet-5-5"),
+        db.sys(8, "Plan mode is off. Resume executor.");
+        db.gen(
+            3,
+            GenBlobSpec {
                 output_tok: 120,
                 dur_secs: 2,
                 max_context_tokens: 200_000,
-                ..Default::default()
-            })],
-        )
-        .unwrap();
-        let (snap_meta, snap_turn) = query_conversation_snapshot_from_conn(&conn, true, true);
-        assert_eq!(snap_meta.speed, Some(60.0));
-        assert_eq!(snap_meta.max_context_tokens, Some(200_000));
+                ..gen_for(9, e_disp, e_resp)
+            },
+        );
+        let (snap_meta, snap_turn) = query_conversation_snapshot_from_conn(&db.0, true, true);
+        assert_eq!(
+            (snap_meta.speed, snap_meta.max_context_tokens),
+            (Some(60.0), Some(200_000))
+        );
         assert_eq!(
             snap_turn,
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Executor),
-                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
-                response_model: Some("claude-sonnet-5-5".to_string()),
-            }
+            orch_turn(Some(OrchestratorPhase::Executor), e_disp, e_resp)
         );
 
         // Executor phase stays intact even after >600 regular tool calls following step 8.
-        conn.execute(
-            "WITH RECURSIVE cnt(x) AS (VALUES(10) UNION ALL SELECT x + 1 FROM cnt WHERE x < 620)
-             INSERT INTO steps (idx, step_type, metadata, step_payload)
-             SELECT x, 132, ?1, NULL FROM cnt",
-            [encode_step_tool_call_meta(Some("run_command"), Some(uuid))],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Executor),
-                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
-                response_model: Some("claude-sonnet-5-5".to_string()),
-            }
-        );
+        db.fill(10, 620, 132, Some("run_command"), None);
+        db.assert_turn(Some(OrchestratorPhase::Executor), e_disp, e_resp);
 
         // Without step boundaries, gen_metadata-only DB surfaces the live executed model with `phase = None`.
-        conn.execute("DELETE FROM steps", []).unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: None,
-                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
-                response_model: Some("claude-sonnet-5-5".to_string()),
-            }
-        );
+        db.0.execute("DELETE FROM steps", []).unwrap();
+        db.assert_turn(None, e_disp, e_resp);
     }
 
     #[test]
     fn large_gen_metadata_and_plan_mode_on_step_resolve_active_model() {
-        use crate::agy::protobuf::{encode_step_system_payload, encode_step_tool_call_meta};
-
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
-        let uuid = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
-
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (1, 132, ?1, NULL)",
-            [encode_step_tool_call_meta(
-                Some("exit_plan_mode"),
-                Some(uuid),
-            )],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (2, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("Plan mode is on. Revise plan."),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "WITH RECURSIVE cnt(x) AS (VALUES(3) UNION ALL SELECT x + 1 FROM cnt WHERE x < 270)
-             INSERT INTO steps (idx, step_type, metadata, step_payload)
-             SELECT x, 132, ?1, NULL FROM cnt",
-            [encode_step_tool_call_meta(Some("run_command"), Some(uuid))],
-        )
-        .unwrap();
+        let db = OrchDb::open(false);
+        db.tool(1, "exit_plan_mode", None);
+        db.sys(2, "Plan mode is on. Revise plan.");
+        db.fill(3, 270, 132, Some("run_command"), None);
 
         let padding = "x".repeat(300_000);
         let large_blob = encode_gen_blob(GenBlobSpec {
-            origin_cascade_id: Some(uuid),
+            origin_cascade_id: Some(UUID),
             step_indices: vec![271],
             disp_name: Some("Gemini 4 Carbon (High)"),
             resp_model: Some("gemini-4-carbon"),
@@ -1643,38 +1391,20 @@ mod tests {
             ..Default::default()
         });
         assert!(large_blob.len() > MAX_ORCH_STEP_BLOB_BYTES as usize);
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
-            [large_blob],
-        )
-        .unwrap();
-
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Planner),
-                model_display_name: Some("Gemini 4 Carbon (High)".to_string()),
-                response_model: Some("gemini-4-carbon".to_string()),
-            }
+        insert_gen(&db.0, 0, &large_blob);
+        db.assert_turn(
+            Some(OrchestratorPhase::Planner),
+            Some("Gemini 4 Carbon (High)"),
+            Some("gemini-4-carbon"),
         );
-    }
-
-    fn explain_plan_details(conn: &Connection, sql: &str) -> Vec<String> {
-        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        rows
     }
 
     #[test]
     fn open_quiescent_or_readonly_db_leaves_no_wal_or_shm_sidecars_on_closed_wal_db() {
         let dir = tempfile::tempdir().unwrap();
-        let special_dir = dir.path().join("dir with #hash?query%20");
-        fs::create_dir_all(&special_dir).unwrap();
-        let db_path = special_dir.join("closed.db");
+        let special = dir.path().join("dir with #hash?query%20");
+        fs::create_dir_all(&special).unwrap();
+        let db_path = special.join("closed.db");
 
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -1685,128 +1415,64 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        assert!(!sidecar_path(&db_path, "-wal").exists());
-        assert!(!sidecar_path(&db_path, "-shm").exists());
-
+        assert!(
+            !sidecar_path(&db_path, "-wal").exists() && !sidecar_path(&db_path, "-shm").exists()
+        );
         let ready = inspect_ready_sqlite_db(&db_path).unwrap();
-        assert!(ready.quiescent);
-        assert!(ready.fingerprint.change_counter.is_some());
+        assert!(ready.quiescent && ready.fingerprint.change_counter.is_some());
 
-        let (ro_conn, used_immutable) = open_quiescent_or_readonly_db(&ready).unwrap();
+        let (ro, used_immutable) = open_quiescent_or_readonly_db(&ready).unwrap();
         assert!(used_immutable);
-        let count: i64 = ro_conn
-            .query_row("SELECT COUNT(*) FROM gen_metadata", [], |row| row.get(0))
+        let count: i64 = ro
+            .query_row("SELECT COUNT(*) FROM gen_metadata", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
-        drop(ro_conn);
-
-        assert!(!sidecar_path(&db_path, "-wal").exists());
-        assert!(!sidecar_path(&db_path, "-shm").exists());
+        drop(ro);
+        assert!(
+            !sidecar_path(&db_path, "-wal").exists() && !sidecar_path(&db_path, "-shm").exists()
+        );
 
         // Even a 0-byte -wal sidecar (live open connection after TRUNCATE checkpoint) must NOT use immutable=1.
         fs::write(sidecar_path(&db_path, "-wal"), []).unwrap();
         let live_ready = inspect_ready_sqlite_db(&db_path).unwrap();
         assert!(!live_ready.quiescent);
-        let (live_conn, live_used_immutable) = open_quiescent_or_readonly_db(&live_ready).unwrap();
-        assert!(!live_used_immutable);
+        let (live_conn, live_immutable) = open_quiescent_or_readonly_db(&live_ready).unwrap();
+        assert!(!live_immutable);
         drop(live_conn);
     }
 
     #[test]
     fn orchestrator_phase_survives_100_swarm_system_messages_with_zero_temp_btree() {
-        use crate::agy::protobuf::{encode_step_system_payload, encode_step_tool_call_meta};
-
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
-             CREATE INDEX idx_steps_step_type ON steps(step_type, idx);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
-        let uuid = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+        let db = OrchDb::open(true);
 
         // Verify Stage 1a and Stage 1b plans use idx_steps_step_type with zero TEMP B-TREE.
-        let plan_1a = explain_plan_details(
-            &conn,
-            "SELECT idx, step_type, metadata, NULL FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT 16",
-        )
-        .join(" | ");
-        assert!(
-            !plan_1a.contains("TEMP B-TREE"),
-            "unexpected TEMP B-TREE in Stage 1a: {plan_1a}"
-        );
-        let plan_1b = explain_plan_details(
-            &conn,
-            "SELECT idx, step_type, metadata, step_payload FROM steps WHERE step_type = 101 AND idx > 0 ORDER BY idx DESC LIMIT 256",
-        )
-        .join(" | ");
-        assert!(
-            !plan_1b.contains("TEMP B-TREE"),
-            "unexpected TEMP B-TREE in Stage 1b: {plan_1b}"
-        );
+        let p1a = explain_plan(&db.0, "SELECT idx, step_type, metadata, NULL FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT 16");
+        assert!(!p1a.contains("TEMP B-TREE"), "Stage 1a: {p1a}");
+        let p1b = explain_plan(&db.0, "SELECT idx, step_type, metadata, step_payload FROM steps WHERE step_type = 101 AND idx > 0 ORDER BY idx DESC LIMIT 256");
+        assert!(!p1b.contains("TEMP B-TREE"), "Stage 1b: {p1b}");
 
         // User input (Planner) at idx 1, followed by 100 consecutive [swarm] board messages.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (1, 14, ?1, NULL)",
-            [encode_step_tool_call_meta(None, Some(uuid))],
-        )
-        .unwrap();
-        conn.execute(
-            "WITH RECURSIVE cnt(x) AS (VALUES(2) UNION ALL SELECT x + 1 FROM cnt WHERE x < 101)
-             INSERT INTO steps (idx, step_type, metadata, step_payload)
-             SELECT x, 101, ?1, ?2 FROM cnt",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("[swarm] new board message #5"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Planner),
-                model_display_name: None,
-                response_model: None,
-            }
-        );
+        db.user(1);
+        db.fill(2, 101, 101, None, Some("[swarm] new board message #5"));
+        db.assert_turn(Some(OrchestratorPhase::Planner), None, None);
 
-        // Now transition to Executor ("Plan mode is off") at idx 102, followed by 100 more [swarm] messages.
-        conn.execute(
-            "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (102, 101, ?1, ?2)",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("Plan mode is off. Execute."),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "WITH RECURSIVE cnt(x) AS (VALUES(103) UNION ALL SELECT x + 1 FROM cnt WHERE x < 202)
-             INSERT INTO steps (idx, step_type, metadata, step_payload)
-             SELECT x, 101, ?1, ?2 FROM cnt",
-            [
-                encode_step_tool_call_meta(None, Some(uuid)),
-                encode_step_system_payload("[swarm] new board message #99"),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [encode_gen_blob(GenBlobSpec {
-                origin_cascade_id: Some(uuid),
+        // Transition to Executor ("Plan mode is off") at idx 102, followed by 100 more [swarm] messages.
+        db.sys(102, "Plan mode is off. Execute.");
+        db.fill(103, 202, 101, None, Some("[swarm] new board message #99"));
+        db.gen(
+            1,
+            GenBlobSpec {
+                origin_cascade_id: Some(UUID),
                 step_indices: vec![103],
                 disp_name: Some("Claude Sonnet 5.5 (Medium)"),
                 resp_model: Some("claude-sonnet-5-5"),
                 ..Default::default()
-            })],
-        )
-        .unwrap();
-        assert_eq!(
-            query_active_orchestrator_turn_from_conn(&conn, Some(uuid)),
-            ActiveOrchestratorTurn {
-                phase: Some(OrchestratorPhase::Executor),
-                model_display_name: Some("Claude Sonnet 5.5 (Medium)".to_string()),
-                response_model: Some("claude-sonnet-5-5".to_string()),
-            }
+            },
+        );
+        db.assert_turn(
+            Some(OrchestratorPhase::Executor),
+            Some("Claude Sonnet 5.5 (Medium)"),
+            Some("claude-sonnet-5-5"),
         );
     }
 }

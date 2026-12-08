@@ -1,216 +1,216 @@
-use rusqlite::Connection;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
+use crate::agy::protobuf::{GenBlobSpec, StepBlobSpec, UsageSpec};
 use crate::stats::metric::StatsMetric;
 use crate::stats::pricing::PricingCatalog;
 use crate::stats::scan::collect_conversation_stats_report;
-use crate::stats::scan::tests::test_pricing_catalog;
-use crate::stats::test_helpers::build_gen_blob;
+use crate::stats::test_util::{
+    gen_spec, set_file_mtime, test_pricing_catalog, ConvDbBuilder, SummariesDbBuilder,
+};
 use crate::sys::time::TimeZoneSpec;
 
-fn seed_cost_db(cli_dir: &Path, uuid: &str, idx: i64, blob: impl AsRef<[u8]>) {
-    let db_path = cli_dir.join("conversations").join(format!("{uuid}.db"));
-    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let conn = Connection::open(&db_path).unwrap();
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
-        rusqlite::params![idx, blob.as_ref()],
-    )
-    .unwrap();
+struct CostTestEnv {
+    dir: tempfile::TempDir,
+    cli_dir: PathBuf,
+    cache_dir: PathBuf,
+    pricing: PricingCatalog,
+    pricing_fp: PricingFileFingerprint,
 }
 
-fn lookup_hit_cost(lookup: &CostCacheLookup) -> Option<ConversationCost> {
-    match lookup {
-        CostCacheLookup::Hit(cost) => *cost,
-        CostCacheLookup::Miss(_) => None,
+impl CostTestEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join(".gemini/antigravity-cli");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        Self {
+            dir,
+            cli_dir,
+            cache_dir,
+            pricing: PricingCatalog::default(),
+            pricing_fp: PricingFileFingerprint::default(),
+        }
     }
-}
 
-fn set_file_mtime(path: &Path, secs: u64) {
-    fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
-        .unwrap();
+    fn with_test_pricing() -> Self {
+        let mut env = Self::new();
+        env.pricing = test_pricing_catalog(&env.cache_dir);
+        env.pricing_fp = crate::stats::pricing_cache_fingerprint(Some(&env.cache_dir));
+        env
+    }
+
+    fn seed(&self, id: &str, idx: i64, model: &str, cost: Option<f32>) {
+        ConvDbBuilder::gen_only_in(&self.cli_dir, id).cost_turn(idx, model, cost);
+    }
+
+    fn seed_spec(&self, id: &str, idx: i64, spec: GenBlobSpec<'_>) {
+        ConvDbBuilder::gen_only_in(&self.cli_dir, id).gen(idx, spec);
+    }
+
+    fn conv_dir(&self) -> PathBuf {
+        self.cli_dir.join("conversations")
+    }
+
+    fn db_path(&self, id: &str) -> PathBuf {
+        self.conv_dir().join(format!("{id}.db"))
+    }
+
+    fn summaries_path(&self) -> PathBuf {
+        self.cli_dir.join("conversation_summaries.db")
+    }
+
+    fn estimate_usd(&self, id: &str) -> Option<ConversationCost> {
+        estimate_conversation_cost_usd(&self.cli_dir, id, &self.pricing)
+    }
+
+    fn est(
+        &self,
+        id: &str,
+        now: u64,
+        subs: usize,
+        budget: ScanBudget,
+    ) -> (Option<ConversationCost>, CostScanStats) {
+        self.est_with(id, None, Some(&self.cache_dir), now, subs, budget)
+    }
+
+    fn est_with(
+        &self,
+        id: &str,
+        pre: Option<PreScannedParent>,
+        cache_dir: Option<&Path>,
+        now: u64,
+        subs: usize,
+        budget: ScanBudget,
+    ) -> (Option<ConversationCost>, CostScanStats) {
+        estimate_conversation_cost_detailed(
+            &self.cli_dir,
+            id,
+            || Cow::Borrowed(&self.pricing),
+            pre,
+            cache_dir.map(|c| (c, self.pricing_fp)),
+            None,
+            now,
+            subs,
+            budget,
+        )
+    }
+
+    fn lookup(&self, id: &str, now: u64, subs: usize) -> CostCacheLookup {
+        lookup_cached_conversation_cost(
+            &self.cache_dir,
+            &self.cli_dir,
+            id,
+            self.pricing_fp,
+            now,
+            subs,
+        )
+    }
+
+    fn lookup_hit(&self, id: &str, now: u64, subs: usize) -> Option<ConversationCost> {
+        match self.lookup(id, now, subs) {
+            CostCacheLookup::Hit(cost) => cost,
+            CostCacheLookup::Miss(_) => None,
+        }
+    }
+
+    fn read_shard(&self, id: &str) -> Option<ConvCostShard> {
+        let path = self.cache_dir.join(shard_filename(id));
+        let (bytes, _) = read_bounded_regular_file(&path, MAX_CONV_COST_SHARD_BYTES).ok()?;
+        decode_validated_shard(&bytes, &self.cli_dir, id)
+    }
+
+    fn tamper_shard(&self, id: &str, edit: impl FnOnce(&mut ConvCostShard)) {
+        let path = self.cache_dir.join(shard_filename(id));
+        let mut pb = ConvCostShard::decode(fs::read(&path).unwrap().as_slice()).unwrap();
+        edit(&mut pb);
+        fs::write(&path, pb.encode_to_vec()).unwrap();
+    }
 }
 
 fn make_dummy_shard(id: &str, usd: f64) -> ConvCostShard {
     ConvCostShard {
-        schema_version: CONV_COST_SHARD_SCHEMA_VERSION,
-        cli_dir: "/isolated/cli".to_string(),
-        conversation_id: id.to_string(),
-        complete: true,
-        conv_dir_mtime: None,
-        summaries_fp: None,
-        topology_checked_at: 100,
-        pricing_fp: PricingFileFingerprint::default(),
-        cost: Some(ConversationCost {
-            total_usd: Some(usd),
-            subagent_usd: None,
-            unpriced_turns: 0,
+        header: Some(ShardHeader {
+            schema_version: CONV_COST_SHARD_SCHEMA_VERSION,
+            cli_dir: "/isolated/cli".to_string(),
+            conversation_id: id.to_string(),
+            complete: true,
+            conv_dir_mtime_secs: None,
+            conv_dir_mtime_nanos: 0,
+            summaries_fp: None,
+            topology_checked_at: 100,
+            pricing_fp: Some(PricingFileFingerprint::default()),
+            cost: Some(ConversationCost {
+                total_usd: Some(usd),
+                subagent_usd: None,
+                unpriced_turns: 0,
+            }),
         }),
-        strings: Vec::new(),
-        tuple_rates: Vec::new(),
-        parent: DbSlotState::Absent,
-        descendants: BTreeMap::new(),
+        parent: Some(DbSlotState::Absent.to_pb(String::new())),
+        descendants: Vec::new(),
     }
 }
 
 #[test]
 fn estimate_conversation_cost_aggregates_descendant_subagents_and_guards_cycles() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
+    let env = CostTestEnv::new();
     let parent = "11111111-1111-4111-8111-111111111111";
     let child = "22222222-2222-4222-8222-222222222222";
     let grandchild = "33333333-3333-4333-8333-333333333333";
     let missing_child = "44444444-4444-4444-8444-444444444444";
     let unrelated = "55555555-5555-4555-8555-555555555555";
-    let pricing = PricingCatalog::default();
 
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-parent", "", 100, 0, 50, 0, 1, 100, Some(0.10)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        child,
-        1,
-        build_gen_blob(None, 10, "m-child", "", 100, 0, 50, 0, 1, 100, Some(0.20)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        grandchild,
-        1,
-        build_gen_blob(None, 10, "m-grand", "", 100, 0, 50, 0, 1, 100, Some(0.15)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        grandchild,
-        2,
-        build_gen_blob(None, 10, "m-unpriced", "", 100, 0, 50, 0, 1, 100, None),
-    );
-    seed_cost_db(
-        &cli_dir,
-        unrelated,
-        1,
-        build_gen_blob(None, 10, "m-other", "", 100, 0, 50, 0, 1, 100, Some(9.99)),
+    env.seed(parent, 1, "m-parent", Some(0.10));
+    env.seed(child, 1, "m-child", Some(0.20));
+    env.seed(grandchild, 1, "m-grand", Some(0.15));
+    env.seed(grandchild, 2, "m-unpriced", None);
+    env.seed(unrelated, 1, "m-other", Some(9.99));
+
+    let p = env.estimate_usd(parent).unwrap();
+    assert_eq!(
+        (p.total_usd, p.subagent_usd, p.unpriced_turns),
+        (Some(0.1), None, 0)
     );
 
-    let parent_only = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(parent_only.total_usd, Some(0.1));
-    assert_eq!(parent_only.subagent_usd, None);
-    assert_eq!(parent_only.unpriced_turns, 0);
+    SummariesDbBuilder::minimal(&env.cli_dir)
+        .link(child, Some(parent), 1)
+        .link(grandchild, Some(child), 2)
+        .link(missing_child, Some(parent), 1)
+        .link(parent, Some(parent), 1)
+        .link(parent, Some(grandchild), 3)
+        .link("not-a-uuid", Some(parent), 1)
+        .link(unrelated, None, 0);
 
-    let summaries = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
-    summaries
-        .execute(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT,
-                parent_conversation_id TEXT,
-                nesting_depth INTEGER
-            )",
-            [],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [child, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 2)",
-            [grandchild, child],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [missing_child, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [parent, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 3)",
-            [parent, grandchild],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES ('not-a-uuid', ?1, 1)",
-            [parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, NULL, 0)",
-            [unrelated],
-        )
-        .unwrap();
-    drop(summaries);
-
-    let combined = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(combined.total_usd, Some(0.45));
-    assert_eq!(combined.subagent_usd, Some(0.35));
-    assert_eq!(combined.unpriced_turns, 1);
+    let c = env.estimate_usd(parent).unwrap();
+    assert_eq!(
+        (c.total_usd, c.subagent_usd, c.unpriced_turns),
+        (Some(0.45), Some(0.35), 1)
+    );
 }
 
 #[test]
 fn estimate_conversation_cost_uses_turn_pricer_for_compaction_and_worker_inference() {
-    use crate::agy::protobuf::{
-        encode_gen_blob, encode_step_blob, GenBlobSpec, StepBlobSpec, UsageSpec,
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let pricing = test_pricing_catalog(&dir.path().join("cache"));
+    let env = CostTestEnv::with_test_pricing();
     let parent = "11111111-1111-4111-8111-111111111111";
     let child = "22222222-2222-4222-8222-222222222222";
 
-    let parent_db = cli_dir.join("conversations").join(format!("{parent}.db"));
-    fs::create_dir_all(parent_db.parent().unwrap()).unwrap();
-    let pconn = Connection::open(&parent_db).unwrap();
-    pconn
-        .execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+    ConvDbBuilder::open_in(&env.cli_dir, parent)
+        .gen(
+            1,
+            gen_spec(
+                1,
+                1669,
+                "gemini-flash-worker-agy",
+                "Gemini 4 Hydrogen (Orchestrator)",
+                (1_000_000, 0, 0),
+            ),
         )
-        .unwrap();
-    pconn
-        .execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [encode_gen_blob(GenBlobSpec {
-                step_indices: vec![1],
-                model_enum: 1669,
-                resp_model: Some("gemini-flash-worker-agy"),
-                disp_name: Some("Gemini 4 Hydrogen (Orchestrator)"),
-                input_tok: 1_000_000,
-                ..Default::default()
-            })],
-        )
-        .unwrap();
-    pconn
-        .execute(
-            "INSERT INTO steps (idx, metadata) VALUES (2, ?1)",
-            [encode_step_blob(StepBlobSpec {
+        .step_spec(
+            2,
+            0,
+            StepBlobSpec {
                 created_at_secs: Some(1_795_000_000),
                 usage: Some(UsageSpec {
                     model_enum: 1669,
@@ -218,71 +218,49 @@ fn estimate_conversation_cost_uses_turn_pricer_for_compaction_and_worker_inferen
                     ..Default::default()
                 }),
                 ..Default::default()
-            })],
-        )
-        .unwrap();
-    drop(pconn);
-
-    seed_cost_db(
-        &cli_dir,
+            },
+        );
+    env.seed_spec(
         child,
         1,
-        encode_gen_blob(GenBlobSpec {
-            step_indices: vec![1],
-            model_enum: 0,
-            resp_model: Some("gemini-flash-worker-agy"),
-            disp_name: Some("Gemini Flash"),
-            input_tok: 1_000_000,
-            ..Default::default()
-        }),
+        gen_spec(
+            1,
+            0,
+            "gemini-flash-worker-agy",
+            "Gemini Flash",
+            (1_000_000, 0, 0),
+        ),
     );
+    SummariesDbBuilder::minimal(&env.cli_dir).link(child, Some(parent), 1);
 
-    let summaries = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
-    summaries
-        .execute(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT,
-                parent_conversation_id TEXT,
-                nesting_depth INTEGER
-            )",
-            [],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [child, parent],
-        )
-        .unwrap();
-    drop(summaries);
-
-    let est = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(est.total_usd, Some(4.5));
-    assert_eq!(est.subagent_usd, Some(1.5));
-    assert_eq!(est.unpriced_turns, 0);
+    let est = env.estimate_usd(parent).unwrap();
+    assert_eq!(
+        (est.total_usd, est.subagent_usd, est.unpriced_turns),
+        (Some(4.5), Some(1.5), 0)
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn db_file_fingerprint_tracks_ctime_and_zeros_idle_wal_ctime() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("test.db");
-    let wal_path = dir.path().join("test.db-wal");
+    let (db_path, wal_path) = (dir.path().join("test.db"), dir.path().join("test.db-wal"));
     fs::write(&db_path, b"sqlite-bytes").unwrap();
 
     let fp_no_wal = db_file_fingerprint(&db_path).unwrap();
     assert!(fp_no_wal.db_ctime_secs > 0);
-    assert_eq!(fp_no_wal.wal_ctime_secs, 0);
-    assert_eq!(fp_no_wal.wal_ctime_nanos, 0);
+    assert_eq!(
+        (fp_no_wal.wal_ctime_secs, fp_no_wal.wal_ctime_nanos),
+        (0, 0)
+    );
 
     fs::write(&wal_path, b"").unwrap();
-    let fp_empty_wal = db_file_fingerprint(&db_path).unwrap();
-    assert_eq!(fp_empty_wal, fp_no_wal);
+    assert_eq!(db_file_fingerprint(&db_path).unwrap(), fp_no_wal);
 
     fs::write(&wal_path, b"wal-frame").unwrap();
-    let fp_active_wal = db_file_fingerprint(&db_path).unwrap();
-    assert!(fp_active_wal.wal_ctime_secs > 0);
-    assert_ne!(fp_active_wal, fp_no_wal);
+    let fp_active = db_file_fingerprint(&db_path).unwrap();
+    assert!(fp_active.wal_ctime_secs > 0);
+    assert_ne!(fp_active, fp_no_wal);
 
     let mut altered = fp_no_wal;
     altered.db_ctime_secs = altered.db_ctime_secs.saturating_sub(1);
@@ -292,322 +270,202 @@ fn db_file_fingerprint_tracks_ctime_and_zeros_idle_wal_ctime() {
 #[test]
 fn sharded_cost_cache_prunes_oldest_mru_shards() {
     let dir = tempfile::tempdir().unwrap();
-    let cache_dir = dir.path();
-    let id1 = "11111111-1111-4111-8111-111111111111";
-    let id2 = "22222222-2222-4222-8222-222222222222";
-    let id3 = "33333333-3333-4333-8333-333333333333";
+    let cache = dir.path();
+    let (id1, id2, id3) = (
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+    );
 
-    let mut s1 = make_dummy_shard(id1, 1.0);
-    write_cost_shard_with_limit(cache_dir, &mut s1, true, 2);
-    set_file_mtime(&cache_dir.join(shard_filename(id1)), 1_000);
+    write_cost_shard_with_limit(cache, &make_dummy_shard(id1, 1.0), true, 2);
+    set_file_mtime(&cache.join(shard_filename(id1)), 1_000);
+    write_cost_shard_with_limit(cache, &make_dummy_shard(id2, 2.0), true, 2);
+    set_file_mtime(&cache.join(shard_filename(id2)), 2_000);
+    write_cost_shard_with_limit(cache, &make_dummy_shard(id3, 3.0), true, 2);
 
-    let mut s2 = make_dummy_shard(id2, 2.0);
-    write_cost_shard_with_limit(cache_dir, &mut s2, true, 2);
-    set_file_mtime(&cache_dir.join(shard_filename(id2)), 2_000);
-
-    let mut s3 = make_dummy_shard(id3, 3.0);
-    write_cost_shard_with_limit(cache_dir, &mut s3, true, 2);
-
-    assert!(!cache_dir.join(shard_filename(id1)).exists());
-    assert!(cache_dir.join(shard_filename(id2)).exists());
-    assert!(cache_dir.join(shard_filename(id3)).exists());
+    assert!(!cache.join(shard_filename(id1)).exists());
+    assert!(cache.join(shard_filename(id2)).exists());
+    assert!(cache.join(shard_filename(id3)).exists());
 }
 
 #[test]
 fn estimate_conversation_cost_excludes_cloned_fork_turns() {
-    use crate::agy::protobuf::{encode_gen_blob, GenBlobSpec};
-
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let pricing = PricingCatalog::default();
+    let env = CostTestEnv::new();
     let parent_id = "11111111-1111-4111-8111-111111111111";
     let fork_id = "22222222-2222-4222-8222-222222222222";
 
-    seed_cost_db(
-        &cli_dir,
-        fork_id,
-        1,
-        encode_gen_blob(GenBlobSpec {
-            origin_cascade_id: Some(parent_id),
-            model_enum: 10,
-            resp_model: Some("m-parent"),
-            input_tok: 100,
-            output_tok: 50,
-            model_cost: Some(9.00),
-            ..Default::default()
-        }),
-    );
-    seed_cost_db(
-        &cli_dir,
-        fork_id,
-        2,
-        encode_gen_blob(GenBlobSpec {
-            origin_cascade_id: Some(fork_id),
-            model_enum: 10,
-            resp_model: Some("m-fork"),
-            input_tok: 100,
-            output_tok: 50,
-            model_cost: Some(0.25),
-            ..Default::default()
-        }),
-    );
+    ConvDbBuilder::gen_only_in(&env.cli_dir, fork_id)
+        .gen(
+            1,
+            GenBlobSpec {
+                origin_cascade_id: Some(parent_id),
+                model_cost: Some(9.00),
+                ..gen_spec(0, 10, "m-parent", "", (100, 0, 50))
+            },
+        )
+        .gen(
+            2,
+            GenBlobSpec {
+                origin_cascade_id: Some(fork_id),
+                model_cost: Some(0.25),
+                ..gen_spec(0, 10, "m-fork", "", (100, 0, 50))
+            },
+        );
 
-    let est = estimate_conversation_cost_usd(&cli_dir, fork_id, &pricing).unwrap();
-    assert_eq!(est.total_usd, Some(0.25));
-    assert_eq!(est.subagent_usd, None);
-    assert_eq!(est.unpriced_turns, 0);
+    let est = env.estimate_usd(fork_id).unwrap();
+    assert_eq!(
+        (est.total_usd, est.subagent_usd, est.unpriced_turns),
+        (Some(0.25), None, 0)
+    );
 }
 
 #[test]
 fn scan_budget_converges_progressively_with_exact_parity_and_incremental_rescan() {
-    use crate::agy::protobuf::{encode_gen_blob, GenBlobSpec};
-
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-    let pricing = test_pricing_catalog(&cache_dir);
-    let pricing_fp = crate::stats::pricing_cache_fingerprint(Some(&cache_dir));
+    let env = CostTestEnv::with_test_pricing();
     let now = 1_795_000_000u64;
-
     let parent = "10000000-0000-4000-8000-000000000000";
-    let d1 = "10000000-0000-4000-8000-000000000001";
-    let d2 = "10000000-0000-4000-8000-000000000002";
-    let d3 = "10000000-0000-4000-8000-000000000003";
-    let d4 = "10000000-0000-4000-8000-000000000004";
-    let d5 = "10000000-0000-4000-8000-000000000005";
+    let (d1, d2, d3, d4, d5) = (
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000002",
+        "10000000-0000-4000-8000-000000000003",
+        "10000000-0000-4000-8000-000000000004",
+        "10000000-0000-4000-8000-000000000005",
+    );
 
-    // Parent has concrete Hydrogen turn + shared-turn identity duplicated in d1.
-    seed_cost_db(
-        &cli_dir,
+    env.seed_spec(
         parent,
         1,
-        encode_gen_blob(GenBlobSpec {
-            step_indices: vec![1],
-            model_enum: 1669,
-            resp_model: Some("gemini-flash-worker-agy"),
-            disp_name: Some("Gemini 4 Hydrogen (Orchestrator)"),
-            input_tok: 1_000_000,
+        GenBlobSpec {
             response_id: Some("shared-turn"),
-            ..Default::default()
-        }),
+            ..gen_spec(
+                1,
+                1669,
+                "gemini-flash-worker-agy",
+                "Gemini 4 Hydrogen (Orchestrator)",
+                (1_000_000, 0, 0),
+            )
+        },
     );
-    // d1 duplicates shared-turn (must dedup to parent) + own generic worker turn (inferred via TurnPricer).
-    seed_cost_db(
-        &cli_dir,
-        d1,
-        1,
-        encode_gen_blob(GenBlobSpec {
-            step_indices: vec![1],
-            model_enum: 0,
-            resp_model: Some("gemini-flash-worker-agy"),
-            disp_name: Some("Gemini Flash"),
-            input_tok: 1_000_000,
-            response_id: Some("shared-turn"),
-            ..Default::default()
-        }),
-    );
-    seed_cost_db(
-        &cli_dir,
-        d1,
-        2,
-        encode_gen_blob(GenBlobSpec {
-            step_indices: vec![2],
-            model_enum: 0,
-            resp_model: Some("gemini-flash-worker-agy"),
-            disp_name: Some("Gemini Flash"),
-            input_tok: 500_000,
-            ..Default::default()
-        }),
-    );
-    seed_cost_db(
-        &cli_dir,
-        d2,
-        1,
-        build_gen_blob(None, 10, "m-d2", "", 100, 0, 50, 0, 1, 100, Some(0.111_111)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        d3,
-        1,
-        build_gen_blob(None, 10, "m-d3", "", 100, 0, 50, 0, 1, 100, Some(0.222_222)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        d4,
-        1,
-        build_gen_blob(None, 10, "m-d4", "", 100, 0, 50, 0, 1, 100, Some(0.333_333)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        d5,
-        1,
-        build_gen_blob(None, 10, "m-d5", "", 100, 0, 50, 0, 1, 100, Some(0.444_444)),
+    ConvDbBuilder::gen_only_in(&env.cli_dir, d1)
+        .gen(
+            1,
+            GenBlobSpec {
+                response_id: Some("shared-turn"),
+                ..gen_spec(
+                    1,
+                    0,
+                    "gemini-flash-worker-agy",
+                    "Gemini Flash",
+                    (1_000_000, 0, 0),
+                )
+            },
+        )
+        .gen(
+            2,
+            gen_spec(
+                2,
+                0,
+                "gemini-flash-worker-agy",
+                "Gemini Flash",
+                (500_000, 0, 0),
+            ),
+        );
+    env.seed(d2, 1, "m-d2", Some(0.111_111));
+    env.seed(d3, 1, "m-d3", Some(0.222_222));
+    env.seed(d4, 1, "m-d4", Some(0.333_333));
+    env.seed(d5, 1, "m-d5", Some(0.444_444));
+
+    SummariesDbBuilder::minimal(&env.cli_dir)
+        .link(d1, Some(parent), 1)
+        .link(d2, Some(parent), 1)
+        .link(d3, Some(parent), 1)
+        .link(d4, Some(parent), 1)
+        .link(d5, Some(parent), 1);
+
+    // Tick 1: parent + d1 -> partial; Tick 2: d2 + d3 -> partial; Tick 3: d4 + d5 -> complete.
+    let (c1, s1) = env.est(parent, now, 5, ScanBudget::MaxDbs(2));
+    assert_eq!(c1, None);
+    assert_eq!(
+        (
+            s1.complete,
+            s1.parent_opened,
+            s1.summaries_opened,
+            s1.descendants_opened
+        ),
+        (false, true, true, 1)
     );
 
-    let summaries_path = cli_dir.join("conversation_summaries.db");
-    let summaries = Connection::open(&summaries_path).unwrap();
-    summaries
-        .execute(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT,
-                parent_conversation_id TEXT,
-                nesting_depth INTEGER
-            )",
-            [],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [d1, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [d2, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [d3, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [d4, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [d5, parent],
-        )
-        .unwrap();
-    drop(summaries);
-
-    // Tick 1: MaxDbs(2) scans parent + d1 -> partial persisted, cost = None.
-    let (cost1, stats1) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now,
-        5,
-        ScanBudget::MaxDbs(2),
+    let (c2, s2) = env.est(parent, now, 5, ScanBudget::MaxDbs(2));
+    assert_eq!(c2, None);
+    assert_eq!(
+        (
+            s2.complete,
+            s2.parent_opened,
+            s2.summaries_opened,
+            s2.descendants_opened
+        ),
+        (false, false, false, 2)
     );
-    assert_eq!(cost1, None);
-    assert!(!stats1.complete);
-    assert!(stats1.parent_opened);
-    assert!(stats1.summaries_opened);
-    assert_eq!(stats1.descendants_opened, 1);
 
-    // Tick 2: MaxDbs(2) resumes at d2 + d3 -> still partial, cost = None, 0 opens on parent/summaries.
-    let (cost2, stats2) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now,
-        5,
-        ScanBudget::MaxDbs(2),
+    let (c3, s3) = env.est(parent, now, 5, ScanBudget::MaxDbs(2));
+    assert_eq!(
+        (
+            s3.complete,
+            s3.parent_opened,
+            s3.summaries_opened,
+            s3.descendants_opened
+        ),
+        (true, false, false, 2)
     );
-    assert_eq!(cost2, None);
-    assert!(!stats2.complete);
-    assert!(!stats2.parent_opened);
-    assert!(!stats2.summaries_opened);
-    assert_eq!(stats2.descendants_opened, 2);
-
-    // Tick 3: MaxDbs(2) finishes d4 + d5 -> converges to exact parity with stats report.
-    let (cost3, stats3) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now,
-        5,
-        ScanBudget::MaxDbs(2),
-    );
-    assert!(stats3.complete);
-    assert!(!stats3.parent_opened);
-    assert!(!stats3.summaries_opened);
-    assert_eq!(stats3.descendants_opened, 2);
-    let converged = cost3.unwrap();
+    let converged = c3.unwrap();
 
     let report = collect_conversation_stats_report(
-        &[("cli", cli_dir.clone())],
+        &[("cli", env.cli_dir.clone())],
         parent,
         now,
         &TimeZoneSpec::utc(),
-        &pricing,
+        &env.pricing,
         StatsMetric::Total,
     )
     .unwrap();
-    assert_eq!(converged.total_usd, Some(report.totals.priced_usd));
     assert_eq!(
-        converged.subagent_usd,
-        Some(report.subagents_summary.priced_usd)
-    );
-    assert_eq!(converged.unpriced_turns, report.totals.unpriced_requests);
-
-    // Mutating conversation_summaries.db alone (without conversations/ dir mtime change) hits cache with 0 opens.
-    let sum_conn = Connection::open(&summaries_path).unwrap();
-    sum_conn
-        .execute(
-            "INSERT INTO conversation_summaries VALUES ('99999999-9999-4999-8999-999999999999', NULL, 0)",
-            [],
+        (
+            converged.total_usd,
+            converged.subagent_usd,
+            converged.unpriced_turns
+        ),
+        (
+            Some(report.totals.priced_usd),
+            Some(report.subagents_summary.priced_usd),
+            report.totals.unpriced_requests,
         )
-        .unwrap();
-    drop(sum_conn);
-    set_file_mtime(&summaries_path, now + 100);
-    let lookup_after_sum_churn =
-        lookup_cached_conversation_cost(&cache_dir, &cli_dir, parent, pricing_fp, now + 100, 5);
-    assert_eq!(lookup_hit_cost(&lookup_after_sum_churn), Some(converged));
+    );
 
-    // Mutating 1 descendant DB in WAL mode (without changing conversations/ dir mtime)
-    // re-opens ONLY that 1 DB (0 opens on parent, summaries, and other 4 descendants).
-    let d3_path = cli_dir.join("conversations").join(format!("{d3}.db"));
-    let conv_dir_before_d3 = fs::metadata(cli_dir.join("conversations"))
+    // Mutating conversation_summaries.db alone hits cache with 0 opens.
+    SummariesDbBuilder::minimal(&env.cli_dir).link("99999999-9999-4999-8999-999999999999", None, 0);
+    set_file_mtime(&env.summaries_path(), now + 100);
+    assert_eq!(env.lookup_hit(parent, now + 100, 5), Some(converged));
+
+    // Mutating 1 descendant DB without changing conversations/ dir mtime re-opens ONLY that 1 DB.
+    let conv_mtime = fs::metadata(env.conv_dir()).unwrap().modified().unwrap();
+    env.seed(d3, 2, "m-d3", Some(1.0));
+    fs::File::open(env.conv_dir())
         .unwrap()
-        .modified()
+        .set_modified(conv_mtime)
         .unwrap();
-    seed_cost_db(
-        &cli_dir,
-        d3,
-        2,
-        build_gen_blob(None, 10, "m-d3", "", 100, 0, 50, 0, 1, 100, Some(1.0)),
-    );
-    fs::File::open(cli_dir.join("conversations"))
-        .unwrap()
-        .set_modified(conv_dir_before_d3)
-        .unwrap();
-    set_file_mtime(&d3_path, now + 200);
-    let (cost_after_d3, stats_d3) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now + 200,
-        5,
-        ScanBudget::Unlimited,
-    );
-    assert!(stats_d3.complete);
-    assert!(!stats_d3.parent_opened);
-    assert!(!stats_d3.summaries_opened);
-    assert_eq!(stats_d3.descendants_opened, 1);
+    set_file_mtime(&env.db_path(d3), now + 200);
+    let (after_d3, sd3) = env.est(parent, now + 200, 5, ScanBudget::Unlimited);
     assert_eq!(
-        cost_after_d3.unwrap().total_usd,
+        (
+            sd3.complete,
+            sd3.parent_opened,
+            sd3.summaries_opened,
+            sd3.descendants_opened
+        ),
+        (true, false, false, 1)
+    );
+    assert_eq!(
+        after_d3.unwrap().total_usd,
         Some(round_usd_6(converged.total_usd.unwrap() + 1.0))
     );
 }
@@ -624,16 +482,14 @@ fn sharded_cost_cache_skips_writes_into_symlinked_cache_dir_or_file() {
     symlink(&real_cache, &sym_cache).unwrap();
 
     let id = "11111111-1111-4111-8111-111111111111";
-    let mut shard = make_dummy_shard(id, 1.0);
-
-    write_cost_shard_with_limit(&sym_cache, &mut shard, true, 4);
+    let shard = make_dummy_shard(id, 1.0);
+    write_cost_shard_with_limit(&sym_cache, &shard, true, 4);
     assert!(!real_cache.join(shard_filename(id)).exists());
 
     let sentinel = dir.path().join("sentinel.json");
     fs::write(&sentinel, b"sentinel").unwrap();
     symlink(&sentinel, real_cache.join(shard_filename(id))).unwrap();
-
-    write_cost_shard_with_limit(&real_cache, &mut shard, true, 4);
+    write_cost_shard_with_limit(&real_cache, &shard, true, 4);
     assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
 }
 
@@ -642,218 +498,98 @@ fn sharded_cost_cache_skips_writes_into_symlinked_cache_dir_or_file() {
 fn uppercase_symlinked_db_or_wal_never_falls_back_to_lowercase_in_cost_cache() {
     use std::os::unix::fs::symlink;
 
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
+    let env = CostTestEnv::new();
     let lower = "abcdef12-3456-4789-abcd-ef1234567890";
     let upper = "ABCDEF12-3456-4789-ABCD-EF1234567890";
-    let pricing = PricingCatalog::default();
-    let pricing_fp = PricingFileFingerprint::default();
 
-    // Seed a valid lowercase DB and cache it cleanly.
-    seed_cost_db(
-        &cli_dir,
-        lower,
-        1,
-        build_gen_blob(None, 10, "m-lower", "", 100, 0, 50, 0, 1, 100, Some(0.50)),
+    env.seed(lower, 1, "m-lower", Some(0.50));
+    assert_eq!(
+        env.est(lower, 1_000, 0, ScanBudget::Unlimited)
+            .0
+            .unwrap()
+            .total_usd,
+        Some(0.50)
     );
-    let (initial, _) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        lower,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        1_000,
-        0,
-        ScanBudget::Unlimited,
-    );
-    assert_eq!(initial.unwrap().total_usd, Some(0.50));
 
-    // 1) Dangling symlink at <UPPER>.db must block fallback to <lower>.db in both lookup and estimate.
-    let conv_dir = cli_dir.join("conversations");
-    let upper_db = conv_dir.join(format!("{upper}.db"));
-    symlink(dir.path().join("nonexistent.db"), &upper_db).unwrap();
+    // 1) Dangling symlink at <UPPER>.db blocks fallback to <lower>.db.
+    let upper_db = env.db_path(upper);
+    symlink(env.dir.path().join("nonexistent.db"), &upper_db).unwrap();
     assert_eq!(
-        lookup_hit_cost(&lookup_cached_conversation_cost(
-            &cache_dir, &cli_dir, upper, pricing_fp, 1_001, 0,
-        )),
-        None
-    );
-    assert_eq!(
-        estimate_conversation_cost_usd(&cli_dir, upper, &pricing),
-        None
+        (env.lookup_hit(upper, 1_001, 0), env.estimate_usd(upper)),
+        (None, None)
     );
     fs::remove_file(&upper_db).unwrap();
 
-    // 2) Valid <UPPER>.db with a symlinked <UPPER>.db-wal sidecar must also reject without falling back.
-    seed_cost_db(
-        &cli_dir,
-        upper,
-        1,
-        build_gen_blob(None, 10, "m-upper", "", 100, 0, 50, 0, 1, 100, Some(0.99)),
-    );
-    let upper_wal = conv_dir.join(format!("{upper}.db-wal"));
-    symlink(dir.path().join("evil-wal"), &upper_wal).unwrap();
-    assert_eq!(
-        lookup_hit_cost(&lookup_cached_conversation_cost(
-            &cache_dir, &cli_dir, upper, pricing_fp, 1_002, 0,
-        )),
-        None
-    );
-    // Rejected symlink path must never persist an Absent shard under cost_<lower>.pb.
-    let fresh_cache = dir.path().join("fresh_cache");
-    fs::create_dir_all(&fresh_cache).unwrap();
-    let (unsafe_cost, _) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        upper,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&fresh_cache, pricing_fp)),
-        None,
-        1_002,
-        0,
-        ScanBudget::Unlimited,
-    );
+    // 2) Valid <UPPER>.db with symlinked -wal rejects without fallback or persisting Absent shard.
+    env.seed(upper, 1, "m-upper", Some(0.99));
+    symlink(
+        env.dir.path().join("evil-wal"),
+        env.conv_dir().join(format!("{upper}.db-wal")),
+    )
+    .unwrap();
+    assert_eq!(env.lookup_hit(upper, 1_002, 0), None);
+
+    let fresh = env.dir.path().join("fresh_cache");
+    fs::create_dir_all(&fresh).unwrap();
+    let (unsafe_cost, _) = env.est_with(upper, None, Some(&fresh), 1_002, 0, ScanBudget::Unlimited);
     assert_eq!(unsafe_cost, None);
-    assert!(!fresh_cache.join(shard_filename(lower)).exists());
-    assert_eq!(
-        estimate_conversation_cost_usd(&cli_dir, upper, &pricing),
-        None
-    );
+    assert!(!fresh.join(shard_filename(lower)).exists());
+    assert_eq!(env.estimate_usd(upper), None);
 }
 
 #[test]
 fn unreadable_or_corrupt_summaries_db_preserves_cached_descendants_without_completing() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-
+    let env = CostTestEnv::new();
     let parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let child = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    let pricing = PricingCatalog::default();
-    let pricing_fp = PricingFileFingerprint::default();
     let now = 1_760_000_000u64;
 
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(0.25)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        child,
-        1,
-        build_gen_blob(None, 10, "m-c", "", 100, 0, 50, 0, 1, 100, Some(0.75)),
-    );
-    let summaries_path = cli_dir.join("conversation_summaries.db");
-    let sum_conn = Connection::open(&summaries_path).unwrap();
-    sum_conn
-        .execute(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT,
-                parent_conversation_id TEXT,
-                nesting_depth INTEGER
-            )",
-            [],
-        )
-        .unwrap();
-    sum_conn
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, ?2, 1)",
-            [child, parent],
-        )
-        .unwrap();
-    drop(sum_conn);
+    env.seed(parent, 1, "m-p", Some(0.25));
+    env.seed(child, 1, "m-c", Some(0.75));
+    SummariesDbBuilder::minimal(&env.cli_dir).link(child, Some(parent), 1);
 
-    // Warm shard with parent + child verified.
-    let (warm, stats_warm) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now,
-        1,
-        ScanBudget::Unlimited,
-    );
-    assert!(stats_warm.complete);
+    let (warm, sw) = env.est(parent, now, 1, ScanBudget::Unlimited);
+    assert!(sw.complete);
     assert_eq!(warm.unwrap().total_usd, Some(1.0));
-    let shard_before = read_cost_shard(&cache_dir, &cli_dir, parent).unwrap();
+    let before = env.read_shard(parent).unwrap();
 
-    // Corrupt conversation_summaries.db and force a topology recheck via conv_dir mtime bump.
-    let saved_summaries = fs::read(&summaries_path).unwrap();
-    fs::write(&summaries_path, b"not-a-valid-sqlite-header").unwrap();
-    set_file_mtime(&summaries_path, now + 50);
-    fs::File::open(cli_dir.join("conversations"))
+    // Corrupt summaries DB and bump conv_dir mtime to force topology recheck.
+    let sum_path = env.summaries_path();
+    let saved = fs::read(&sum_path).unwrap();
+    fs::write(&sum_path, b"not-a-valid-sqlite-header").unwrap();
+    set_file_mtime(&sum_path, now + 50);
+    fs::File::open(env.conv_dir())
         .unwrap()
         .set_modified(UNIX_EPOCH + Duration::from_secs(now + 50))
         .unwrap();
 
-    let (during_err, stats_err) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now + 50,
-        1,
-        ScanBudget::Unlimited,
-    );
-    assert_eq!(during_err, None);
-    assert!(!stats_err.complete);
-    let shard_during = read_cost_shard(&cache_dir, &cli_dir, parent).unwrap();
-    assert!(!shard_during.complete);
-    assert!(shard_during.descendants.contains_key(child));
-    assert_eq!(shard_during.summaries_fp, shard_before.summaries_fp);
+    let (during_err, se) = env.est(parent, now + 50, 1, ScanBudget::Unlimited);
+    assert_eq!((during_err, se.complete), (None, false));
+    let during = env.read_shard(parent).unwrap();
+    let before_h = before.header.as_ref().unwrap();
+    let during_h = during.header.as_ref().unwrap();
+    assert!(!during_h.complete);
+    assert!(during.descendants.iter().any(|d| d.id == child));
     assert_eq!(
-        shard_during.topology_checked_at,
-        shard_before.topology_checked_at
+        (during_h.summaries_fp, during_h.topology_checked_at),
+        (before_h.summaries_fp, before_h.topology_checked_at)
     );
 
-    // Restore valid conversation_summaries.db -> converges without re-opening the cached child DB!
-    fs::write(&summaries_path, saved_summaries).unwrap();
-    set_file_mtime(&summaries_path, now + 100);
-    let (recovered, stats_rec) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now + 100,
-        1,
-        ScanBudget::Unlimited,
-    );
-    assert!(stats_rec.complete);
-    assert_eq!(stats_rec.descendants_opened, 0);
-    assert_eq!(recovered.unwrap().total_usd, Some(1.0));
+    // Restore valid summaries DB -> converges without re-opening cached child DB.
+    fs::write(&sum_path, saved).unwrap();
+    set_file_mtime(&sum_path, now + 100);
+    let (rec, sr) = env.est(parent, now + 100, 1, ScanBudget::Unlimited);
+    assert_eq!((sr.complete, sr.descendants_opened), (true, 0));
+    assert_eq!(rec.unwrap().total_usd, Some(1.0));
 }
 
 #[test]
 fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_or_complete() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-
+    let env = CostTestEnv::new();
     let parent = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-    let pricing = PricingCatalog::default();
-    let pricing_fp = PricingFileFingerprint::default();
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(0.42)),
-    );
+    env.seed(parent, 1, "m-p", Some(0.42));
 
-    // Simulate a concurrent write mid-read (verified_fp == None) via PreScannedParent.
-    let unverified_parent = PreScannedParent {
+    let unverified = PreScannedParent {
         turns: vec![RawTurn {
             ts_secs: None,
             ts_quality: 0,
@@ -874,458 +610,211 @@ fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_
         }],
         verified_fp: None,
     };
-    let (live_cost, stats_race) = estimate_conversation_cost_detailed(
-        &cli_dir,
+    let (live, stats) = env.est_with(
         parent,
-        || Cow::Borrowed(&pricing),
-        Some(unverified_parent),
-        Some((&cache_dir, pricing_fp)),
-        None,
+        Some(unverified),
+        Some(&env.cache_dir),
         1_000,
         0,
         ScanBudget::Unlimited,
     );
-    assert_eq!(live_cost.unwrap().total_usd, Some(0.42));
-    assert!(!stats_race.complete);
-
-    // Shard persisted on disk must be incomplete with parent left Pending, never Absent/Verified.
-    let shard = read_cost_shard(&cache_dir, &cli_dir, parent).unwrap();
-    assert!(
-        !shard.complete,
-        "shard with unverified parent must be incomplete"
-    );
-    assert_eq!(shard.cost, None, "incomplete shard must not persist cost");
     assert_eq!(
-        shard.parent,
-        DbSlotState::Pending,
-        "unverified parent must serialize as Pending"
+        (live.unwrap().total_usd, stats.complete),
+        (Some(0.42), false)
     );
 
-    // If the DB is deleted next, lookup must miss (never serve phantom turns via Absent match).
-    fs::remove_file(cli_dir.join("conversations").join(format!("{parent}.db"))).unwrap();
+    let shard = env.read_shard(parent).unwrap();
+    let header = shard.header.as_ref().unwrap();
     assert_eq!(
-        lookup_hit_cost(&lookup_cached_conversation_cost(
-            &cache_dir, &cli_dir, parent, pricing_fp, 1_001, 0,
-        )),
-        None
+        (header.complete, header.cost, shard.parent),
+        (false, None, None)
     );
+
+    fs::remove_file(env.db_path(parent)).unwrap();
+    assert_eq!(env.lookup_hit(parent, 1_001, 0), None);
 }
 
 #[test]
 fn rejects_path_traversal_descendant_id_in_cost_shard() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-
+    let env = CostTestEnv::new();
     let parent = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-    let pricing = PricingCatalog::default();
-    let pricing_fp = PricingFileFingerprint::default();
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(1.00)),
-    );
-    // Place a valid SQLite DB outside `conversations/` that `../outside_secret` would reach.
-    let outside_db = cli_dir.join("outside_secret.db");
-    let outside_conn = Connection::open(&outside_db).unwrap();
-    outside_conn
-        .execute(
-            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
-            [],
-        )
-        .unwrap();
-    outside_conn
-        .execute(
-            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-            [build_gen_blob(
-                None,
-                10,
-                "m-s",
-                "",
-                100,
-                0,
-                50,
-                0,
-                1,
-                100,
-                Some(7.00),
-            )],
-        )
-        .unwrap();
-    drop(outside_conn);
+    env.seed(parent, 1, "m-p", Some(1.00));
+    ConvDbBuilder::gen_only(&env.cli_dir.join("outside_secret.db")).cost_turn(1, "m-s", Some(7.00));
 
-    // Seed a valid shard, then tamper its descendants list with a traversal ID.
-    let (clean, _) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        1_000,
-        0,
-        ScanBudget::Unlimited,
+    assert_eq!(
+        env.est(parent, 1_000, 0, ScanBudget::Unlimited)
+            .0
+            .unwrap()
+            .total_usd,
+        Some(1.00)
     );
-    assert_eq!(clean.unwrap().total_usd, Some(1.00));
 
-    let shard_path = cache_dir.join(shard_filename(parent));
-    let mut pb = PbConvCostShard::decode(fs::read(&shard_path).unwrap().as_slice()).unwrap();
-    pb.complete = false;
-    pb.descendants.push(PbDbEntry {
-        id: "../outside_secret".to_string(),
-        state: PB_DB_STATE_PENDING,
-        fp: None,
-        turns_pb: Vec::new(),
+    env.tamper_shard(parent, |pb| {
+        pb.header.as_mut().unwrap().complete = false;
+        pb.descendants.push(PbDbEntry {
+            id: "../outside_secret".to_string(),
+            state: PB_DB_STATE_PENDING,
+            fp: None,
+            turns_pb: Vec::new(),
+        });
     });
-    fs::write(&shard_path, pb.encode_to_vec()).unwrap();
 
-    // Lookup must reject the tampered shard (Miss(None)), never carrying tampered bytes.
     assert!(matches!(
-        lookup_cached_conversation_cost(&cache_dir, &cli_dir, parent, pricing_fp, 1_001, 0),
+        env.lookup(parent, 1_001, 0),
         CostCacheLookup::Miss(None)
     ));
-    assert!(read_cost_shard(&cache_dir, &cli_dir, parent).is_none());
+    assert!(env.read_shard(parent).is_none());
 
-    // Full estimation must ignore the tampered shard and compute parent-only $1.00.
-    let (rebuilt, stats) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        1_001,
-        0,
-        ScanBudget::Unlimited,
+    let (rebuilt, stats) = env.est(parent, 1_001, 0, ScanBudget::Unlimited);
+    assert_eq!((stats.complete, stats.descendants_opened), (true, 0));
+    assert_eq!(
+        (rebuilt.unwrap().total_usd, rebuilt.unwrap().subagent_usd),
+        (Some(1.00), None)
     );
-    assert!(stats.complete);
-    assert_eq!(stats.descendants_opened, 0);
-    assert_eq!(rebuilt.unwrap().total_usd, Some(1.00));
-    assert_eq!(rebuilt.unwrap().subagent_usd, None);
 }
 
 #[test]
 fn self_heals_corrupt_nested_turns_pb_in_incomplete_shard() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-
+    let env = CostTestEnv::new();
     let parent = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-    let pricing = PricingCatalog::default();
-    let pricing_fp = PricingFileFingerprint::default();
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(1.25)),
-    );
+    env.seed(parent, 1, "m-p", Some(1.25));
 
-    let (clean, _) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        1_000,
-        0,
-        ScanBudget::Unlimited,
-    );
-    assert_eq!(clean.unwrap().total_usd, Some(1.25));
-
-    // Corrupt nested `parent.turns_pb` while marking the shard incomplete.
-    let shard_path = cache_dir.join(shard_filename(parent));
-    let mut pb = PbConvCostShard::decode(fs::read(&shard_path).unwrap().as_slice()).unwrap();
-    pb.complete = false;
-    pb.parent.as_mut().unwrap().turns_pb = vec![0xff, 0xff, 0xff, 0xff, 0xff];
-    fs::write(&shard_path, pb.encode_to_vec()).unwrap();
-
-    assert!(read_cost_shard(&cache_dir, &cli_dir, parent).is_none());
-
-    let (healed, stats) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        1_001,
-        0,
-        ScanBudget::Unlimited,
-    );
-    assert!(stats.complete);
-    assert!(stats.parent_opened);
-    assert_eq!(healed.unwrap().total_usd, Some(1.25));
-    assert!(
-        read_cost_shard(&cache_dir, &cli_dir, parent)
+    assert_eq!(
+        env.est(parent, 1_000, 0, ScanBudget::Unlimited)
+            .0
             .unwrap()
-            .complete,
-        "rebuilt shard should be complete after self-healing"
+            .total_usd,
+        Some(1.25)
     );
+
+    env.tamper_shard(parent, |pb| {
+        pb.header.as_mut().unwrap().complete = false;
+        pb.parent.as_mut().unwrap().turns_pb = vec![0xff, 0xff, 0xff, 0xff, 0xff];
+    });
+    assert!(env.read_shard(parent).is_none());
+
+    let (healed, stats) = env.est(parent, 1_001, 0, ScanBudget::Unlimited);
+    assert_eq!(
+        (
+            stats.complete,
+            stats.parent_opened,
+            healed.unwrap().total_usd
+        ),
+        (true, true, Some(1.25))
+    );
+    assert!(env.read_shard(parent).unwrap().header.unwrap().complete);
 }
 
 #[test]
 fn conversation_parents_table_resolves_descendants_in_cost_and_conversation_report() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
+    let env = CostTestEnv::new();
     let parent = "11111111-1111-4111-8111-aaaaaaaaaaaa";
     let child = "22222222-2222-4222-8222-bbbbbbbbbbbb";
     let grandchild = "33333333-3333-4333-8333-cccccccccccc";
-    let pricing = PricingCatalog::default();
 
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(0.20)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        child,
-        1,
-        build_gen_blob(None, 10, "m-c", "", 100, 0, 50, 0, 1, 100, Some(0.30)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        grandchild,
-        1,
-        build_gen_blob(None, 10, "m-g", "", 100, 0, 50, 0, 1, 100, Some(0.50)),
-    );
+    env.seed(parent, 1, "m-p", Some(0.20));
+    env.seed(child, 1, "m-c", Some(0.30));
+    env.seed(grandchild, 1, "m-g", Some(0.50));
 
-    // Parent->child is only in `conversation_parents` (no parent_conversation_id in summaries);
-    // child->grandchild is also in `conversation_parents`.
-    let summaries = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
-    summaries
-        .execute_batch(
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
-             CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;",
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_summaries VALUES (?1, 'Swarm Coordinator')",
-            [parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_parents VALUES (?1, ?2)",
-            [child, parent],
-        )
-        .unwrap();
-    summaries
-        .execute(
-            "INSERT INTO conversation_parents VALUES (?1, ?2)",
-            [grandchild, child],
-        )
-        .unwrap();
-    drop(summaries);
+    SummariesDbBuilder::open(
+        &env.cli_dir,
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
+    )
+    .with_parents_table()
+    .exec(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Swarm Coordinator')",
+        [parent],
+    )
+    .parent_link(child, parent)
+    .parent_link(grandchild, child);
 
-    let est = estimate_conversation_cost_usd(&cli_dir, parent, &pricing).unwrap();
-    assert_eq!(
-        est.total_usd,
-        Some(1.0),
-        "cost estimate must include descendants linked via conversation_parents"
-    );
-    assert_eq!(
-        est.subagent_usd,
-        Some(0.8),
-        "subagent subtotal must sum child + grandchild from conversation_parents"
-    );
+    let est = env.estimate_usd(parent).unwrap();
+    assert_eq!((est.total_usd, est.subagent_usd), (Some(1.0), Some(0.8)));
 
     let report = collect_conversation_stats_report(
-        &[("cli", cli_dir)],
+        &[("cli", env.cli_dir.clone())],
         parent,
         1_795_000_000,
         &TimeZoneSpec::utc(),
-        &pricing,
+        &env.pricing,
         StatsMetric::Total,
     )
     .unwrap();
-    assert_eq!(
-        report.totals.priced_usd, 1.0,
-        "conversation report must include descendants linked via conversation_parents"
-    );
-    assert_eq!(
-        report.subagents.len(),
-        2,
-        "conversation report must list both descendants from conversation_parents"
-    );
+    assert_eq!((report.totals.priced_usd, report.subagents.len()), (1.0, 2));
 }
 
 #[test]
 fn empty_payload_subagents_still_rechecks_topology_for_swarm_children_after_interval() {
-    let dir = tempfile::tempdir().unwrap();
-    let cli_dir = dir.path().join(".gemini/antigravity-cli");
-    let cache_dir = dir.path().join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-
+    let env = CostTestEnv::new();
     let parent = "11111111-1111-4111-8111-dddddddddddd";
     let swarm_worker = "22222222-2222-4222-8222-eeeeeeeeeeee";
-    let pricing = PricingCatalog::default();
-    let pricing_fp = PricingFileFingerprint::default();
     let now = 1_795_000_000u64;
 
-    // Both DB files already exist before the parent-child link lands in conversation_summaries.db,
-    // so conversations/ dir mtime does NOT change when the link is written later.
-    seed_cost_db(
-        &cli_dir,
-        parent,
-        1,
-        build_gen_blob(None, 10, "m-p", "", 100, 0, 50, 0, 1, 100, Some(0.25)),
-    );
-    seed_cost_db(
-        &cli_dir,
-        swarm_worker,
-        1,
-        build_gen_blob(None, 10, "m-w", "", 100, 0, 50, 0, 1, 100, Some(0.75)),
-    );
-    let summaries_path = cli_dir.join("conversation_summaries.db");
-    let sum_conn = Connection::open(&summaries_path).unwrap();
-    sum_conn
-        .execute_batch(
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT);
-             CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;",
-        )
-        .unwrap();
-    drop(sum_conn);
+    env.seed(parent, 1, "m-p", Some(0.25));
+    env.seed(swarm_worker, 1, "m-w", Some(0.75));
+    SummariesDbBuilder::open(
+        &env.cli_dir,
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT);",
+    )
+    .with_parents_table();
 
-    // Tick 1: payload_total_subagents == 0 (swarm workers are omitted from payload.subagents).
-    let (initial, stats1) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
-        now,
-        0,
-        ScanBudget::Unlimited,
-    );
-    assert!(stats1.complete, "initial parent-only scan should complete");
+    let (initial, s1) = env.est(parent, now, 0, ScanBudget::Unlimited);
     assert_eq!(
-        initial.unwrap().total_usd,
-        Some(0.25),
-        "initial cost should reflect parent only before swarm link lands"
+        (s1.complete, initial.unwrap().total_usd),
+        (true, Some(0.25))
     );
 
-    // Swarm worker parent link is written to conversation_summaries.db while conversations/ mtime stays unchanged.
-    let conv_dir_mtime = fs::metadata(cli_dir.join("conversations"))
+    let conv_mtime = fs::metadata(env.conv_dir()).unwrap().modified().unwrap();
+    SummariesDbBuilder::open(&env.cli_dir, "").parent_link(swarm_worker, parent);
+    set_file_mtime(&env.summaries_path(), now + 10);
+    fs::File::open(env.conv_dir())
         .unwrap()
-        .modified()
-        .unwrap();
-    let sum_conn = Connection::open(&summaries_path).unwrap();
-    sum_conn
-        .execute(
-            "INSERT INTO conversation_parents VALUES (?1, ?2)",
-            [swarm_worker, parent],
-        )
-        .unwrap();
-    drop(sum_conn);
-    set_file_mtime(&summaries_path, now + 10);
-    fs::File::open(cli_dir.join("conversations"))
-        .unwrap()
-        .set_modified(conv_dir_mtime)
+        .set_modified(conv_mtime)
         .unwrap();
 
-    // Within throttle window (< 5s), lookup still hits cache to avoid hammering summaries DB.
-    let within_throttle = lookup_cached_conversation_cost(
-        &cache_dir,
-        &cli_dir,
-        parent,
-        pricing_fp,
-        now + TOPOLOGY_RECHECK_INTERVAL_SECS - 1,
-        0,
-    );
+    // Within throttle window (< 5s), hits cache; after throttle window (>= 5s), triggers recheck.
     assert_eq!(
-        lookup_hit_cost(&within_throttle),
-        initial,
-        "within throttle interval lookup should still reuse cached cost"
+        env.lookup_hit(parent, now + TOPOLOGY_RECHECK_INTERVAL_SECS - 1, 0),
+        initial
     );
+    assert!(matches!(
+        env.lookup(parent, now + TOPOLOGY_RECHECK_INTERVAL_SECS, 0),
+        CostCacheLookup::Miss(Some(_))
+    ));
 
-    // After throttle window (>= 5s) with payload_total_subagents == 0, lookup MUST NOT short-circuit
-    // on `0 >= 0`; it must miss so the swarm worker child is discovered and attributed.
-    let after_throttle = lookup_cached_conversation_cost(
-        &cache_dir,
-        &cli_dir,
+    let (updated, s2) = env.est(
         parent,
-        pricing_fp,
-        now + TOPOLOGY_RECHECK_INTERVAL_SECS,
-        0,
-    );
-    assert!(
-        matches!(after_throttle, CostCacheLookup::Miss(Some(_))),
-        "after throttle interval with 0 payload subagents, mutated summaries DB must trigger topology recheck"
-    );
-
-    let (updated, stats2) = estimate_conversation_cost_detailed(
-        &cli_dir,
-        parent,
-        || Cow::Borrowed(&pricing),
-        None,
-        Some((&cache_dir, pricing_fp)),
-        None,
         now + TOPOLOGY_RECHECK_INTERVAL_SECS,
         0,
         ScanBudget::Unlimited,
     );
-    assert!(stats2.complete, "rechecked scan should complete");
-    assert!(
-        stats2.summaries_opened,
-        "topology recheck must open conversation_summaries.db"
+    assert_eq!(
+        (s2.complete, s2.summaries_opened, s2.descendants_opened),
+        (true, true, 1)
     );
     assert_eq!(
-        stats2.descendants_opened, 1,
-        "newly discovered swarm worker DB should be scanned"
-    );
-    assert_eq!(
-        updated.unwrap().total_usd,
-        Some(1.0),
-        "updated cost must include swarm worker attributed via conversation_parents"
-    );
-    assert_eq!(
-        updated.unwrap().subagent_usd,
-        Some(0.75),
-        "subagent cost must reflect swarm worker spend"
+        (updated.unwrap().total_usd, updated.unwrap().subagent_usd),
+        (Some(1.0), Some(0.75))
     );
 }
 
 #[test]
 fn db_slot_state_unverified_is_available_for_live_render_and_serializes_as_pending() {
-    let slot = DbSlotState::Unverified(vec![CostTurn {
+    let slot = DbSlotState::Unverified(vec![RawTurn {
         input_tokens: 100,
         output_tokens: 50,
         native_cost_usd: Some(0.15),
         ..Default::default()
     }]);
-    assert!(
-        slot.is_available(),
-        "Unverified slot should be available for live cost calculation"
-    );
-    assert!(
-        !slot.is_persisted_complete(),
-        "Unverified slot must not count as persisted-complete"
-    );
-    assert!(
-        !slot.matches_stat(None),
-        "Unverified slot must never match an Absent DB stat"
-    );
+    assert!(slot.is_available());
+    assert!(!slot.is_persisted_complete());
+    assert!(!slot.matches_stat(None));
 
     let pb = slot.to_pb("child-id".to_string());
-    assert_eq!(
-        pb.state, PB_DB_STATE_PENDING,
-        "Unverified slot must serialize to PB_DB_STATE_PENDING"
-    );
+    assert_eq!(pb.state, PB_DB_STATE_PENDING);
     assert!(
         pb.turns_pb.is_empty(),
-        "Unverified slot must not serialize turn payloads to disk"
+        "unverified slot must not serialize turn payloads"
     );
-    assert_eq!(
-        DbSlotState::from_pb(pb),
-        DbSlotState::Pending,
-        "serialized Unverified slot must decode back as Pending"
-    );
+    assert_eq!(DbSlotState::from_pb(pb), DbSlotState::Pending);
 }

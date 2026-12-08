@@ -13,27 +13,23 @@ fn home_dir_from(home: Option<OsString>, userprofile: Option<OsString>) -> Optio
     non_empty_path(home).or_else(|| non_empty_path(userprofile))
 }
 
-fn xdg_config_dir_from(
-    xdg_config_home: Option<OsString>,
+fn xdg_dir_from(
+    xdg_home: Option<OsString>,
     home: Option<PathBuf>,
-) -> io::Result<PathBuf> {
-    if let Some(xdg) = non_empty_path(xdg_config_home) {
-        return Ok(xdg.join("agy-statusline"));
-    }
-    let home = home.ok_or_else(|| {
+    fallback: &str,
+) -> Option<PathBuf> {
+    non_empty_path(xdg_home)
+        .or_else(|| home.map(|h| h.join(fallback)))
+        .map(|base| base.join("agy-statusline"))
+}
+
+fn xdg_config_dir_from(xdg: Option<OsString>, home: Option<PathBuf>) -> io::Result<PathBuf> {
+    xdg_dir_from(xdg, home, ".config").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "neither XDG_CONFIG_HOME nor HOME/USERPROFILE is set",
         )
-    })?;
-    Ok(home.join(".config").join("agy-statusline"))
-}
-
-fn xdg_cache_dir_from(xdg_cache_home: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(xdg) = non_empty_path(xdg_cache_home) {
-        return Some(xdg.join("agy-statusline"));
-    }
-    home.map(|h| h.join(".cache").join("agy-statusline"))
+    })
 }
 
 /// Resolves the user's home directory from `HOME` or `USERPROFILE`.
@@ -48,7 +44,7 @@ pub fn xdg_config_dir() -> io::Result<PathBuf> {
 
 /// Resolves `$XDG_CACHE_HOME/agy-statusline` or `<home>/.cache/agy-statusline`.
 pub fn xdg_cache_dir() -> Option<PathBuf> {
-    xdg_cache_dir_from(env::var_os("XDG_CACHE_HOME"), home_dir())
+    xdg_dir_from(env::var_os("XDG_CACHE_HOME"), home_dir(), ".cache")
 }
 
 #[cfg(test)]
@@ -63,59 +59,41 @@ mod tests {
     fn resolves_home_with_fallback_and_ignores_empty() {
         assert_eq!(
             home_dir_from(Some(os("/home/alice")), Some(os("/Users/alice"))),
-            Some(PathBuf::from("/home/alice")),
-            "HOME takes precedence over USERPROFILE"
+            Some("/home/alice".into())
         );
         assert_eq!(
             home_dir_from(Some(os("")), Some(os("/Users/alice"))),
-            Some(PathBuf::from("/Users/alice")),
-            "empty HOME falls back to USERPROFILE"
+            Some("/Users/alice".into())
         );
-        assert_eq!(
-            home_dir_from(Some(os("")), Some(os(""))),
-            None,
-            "empty HOME and USERPROFILE resolve to None"
-        );
-        assert_eq!(
-            home_dir_from(None, None),
-            None,
-            "unset HOME and USERPROFILE resolve to None"
-        );
+        assert_eq!(home_dir_from(Some(os("")), Some(os(""))), None);
+        assert_eq!(home_dir_from(None, None), None);
     }
 
     #[test]
     fn resolves_xdg_config_and_cache_dirs() {
         let home = Some(PathBuf::from("/home/alice"));
+        let cfg = |v, h| xdg_config_dir_from(v, h).unwrap();
         assert_eq!(
-            xdg_config_dir_from(Some(os("/xdg/cfg")), home.clone()).unwrap(),
-            PathBuf::from("/xdg/cfg/agy-statusline"),
-            "explicit XDG_CONFIG_HOME should be honored"
+            cfg(Some(os("/xdg/cfg")), home.clone()),
+            PathBuf::from("/xdg/cfg/agy-statusline")
         );
         assert_eq!(
-            xdg_config_dir_from(Some(os("")), home.clone()).unwrap(),
-            PathBuf::from("/home/alice/.config/agy-statusline"),
-            "empty XDG_CONFIG_HOME falls back to <home>/.config"
+            cfg(Some(os("")), home.clone()),
+            PathBuf::from("/home/alice/.config/agy-statusline")
         );
         assert_eq!(
             xdg_config_dir_from(None, None).unwrap_err().kind(),
-            io::ErrorKind::NotFound,
-            "missing both XDG_CONFIG_HOME and HOME returns NotFound"
+            io::ErrorKind::NotFound
         );
 
         assert_eq!(
-            xdg_cache_dir_from(Some(os("/xdg/cache")), home.clone()),
-            Some(PathBuf::from("/xdg/cache/agy-statusline")),
-            "explicit XDG_CACHE_HOME should be honored"
+            xdg_dir_from(Some(os("/xdg/cache")), home.clone(), ".cache"),
+            Some("/xdg/cache/agy-statusline".into())
         );
         assert_eq!(
-            xdg_cache_dir_from(Some(os("")), home),
-            Some(PathBuf::from("/home/alice/.cache/agy-statusline")),
-            "empty XDG_CACHE_HOME falls back to <home>/.cache"
+            xdg_dir_from(Some(os("")), home, ".cache"),
+            Some("/home/alice/.cache/agy-statusline".into())
         );
-        assert_eq!(
-            xdg_cache_dir_from(None, None),
-            None,
-            "missing both XDG_CACHE_HOME and HOME returns None"
-        );
+        assert_eq!(xdg_dir_from(None, None, ".cache"), None);
     }
 }

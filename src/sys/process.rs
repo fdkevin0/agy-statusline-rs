@@ -25,35 +25,25 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn read_bounded<R: Read>(reader: R, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
-    let mut buf = Vec::new();
-    let limit = max_bytes.saturating_add(1);
-    reader.take(limit).read_to_end(&mut buf)?;
-    let truncated = (buf.len() as u64) > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes as usize);
-    }
-    Ok((buf, truncated))
-}
-
-fn wait_child_bounded(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+fn wait_child_bounded(
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<ExitStatus, BoundedCommandError> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    kill_and_reap(child);
-                    return None;
+                    break;
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(5)));
             }
-            Err(_) => {
-                kill_and_reap(child);
-                return None;
-            }
+            Err(_) => break,
         }
     }
+    kill_and_reap(child);
+    Err(BoundedCommandError::TimedOut)
 }
 
 /// Spawns `cmd` with null stdin/stderr and a bounded stdout pipe, enforcing a strict
@@ -84,11 +74,21 @@ pub(crate) fn run_command_stdout_bounded(
 
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let _ = tx.send(read_bounded(stdout, max_bytes));
+        let mut buf = Vec::new();
+        let res = stdout
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map(|_| {
+                let truncated = (buf.len() as u64) > max_bytes;
+                if truncated {
+                    buf.truncate(max_bytes as usize);
+                }
+                (buf, truncated)
+            });
+        let _ = tx.send(res);
     });
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok((stdout, true))) => {
             // Kill and reap immediately to avoid SIGPIPE false-failures or slow
             // draining of unbounded output after hitting the byte cap.
@@ -99,14 +99,11 @@ pub(crate) fn run_command_stdout_bounded(
                 truncated: true,
             })
         }
-        Ok(Ok((stdout, false))) => match wait_child_bounded(&mut child, deadline) {
-            Some(status) => Ok(BoundedStdout {
-                stdout,
-                status: Some(status),
-                truncated: false,
-            }),
-            None => Err(BoundedCommandError::TimedOut),
-        },
+        Ok(Ok((stdout, false))) => Ok(BoundedStdout {
+            stdout,
+            status: Some(wait_child_bounded(&mut child, deadline)?),
+            truncated: false,
+        }),
         Ok(Err(err)) => {
             kill_and_reap(&mut child);
             Err(BoundedCommandError::Io(err))
@@ -143,37 +140,33 @@ pub(crate) fn run_command_stdin_bounded(
         }
     }
 
-    match wait_child_bounded(&mut child, deadline) {
-        Some(status) => Ok(status),
-        None => Err(BoundedCommandError::TimedOut),
-    }
+    wait_child_bounded(&mut child, deadline)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    fn sh_command(script: &str) -> Command {
+    fn run_sh(
+        script: &str,
+        timeout: Duration,
+        max: u64,
+    ) -> Result<BoundedStdout, BoundedCommandError> {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
-        cmd
+        run_command_stdout_bounded(&mut cmd, timeout, max)
     }
 
     #[test]
     fn captures_stdout_on_normal_exit() {
-        let mut cmd = sh_command("printf 'hello bounded'");
-        let out = run_command_stdout_bounded(&mut cmd, Duration::from_secs(5), 1024).unwrap();
-
+        let out = run_sh("printf 'hello bounded'", Duration::from_secs(5), 1024).unwrap();
         assert_eq!(out.stdout, b"hello bounded");
-        assert!(!out.truncated);
-        assert!(out.status.unwrap().success());
+        assert!(!out.truncated && out.status.unwrap().success());
     }
 
     #[test]
     fn returns_nonzero_exit_status() {
-        let mut cmd = sh_command("printf 'out-body'; exit 7");
-        let out = run_command_stdout_bounded(&mut cmd, Duration::from_secs(5), 1024).unwrap();
-
+        let out = run_sh("printf 'out-body'; exit 7", Duration::from_secs(5), 1024).unwrap();
         assert_eq!(out.stdout, b"out-body");
         assert!(!out.truncated);
         assert_eq!(out.status.unwrap().code(), Some(7));
@@ -181,25 +174,19 @@ mod tests {
 
     #[test]
     fn truncates_stdout_without_sigpipe_error_and_allows_exact_cap() {
-        let mut exact_cmd = sh_command("printf '12345'");
-        let exact = run_command_stdout_bounded(&mut exact_cmd, Duration::from_secs(5), 5).unwrap();
+        let exact = run_sh("printf '12345'", Duration::from_secs(5), 5).unwrap();
         assert_eq!(exact.stdout, b"12345");
-        assert!(!exact.truncated);
-        assert!(exact.status.unwrap().success());
+        assert!(!exact.truncated && exact.status.unwrap().success());
 
-        let mut flood_cmd = sh_command("while printf '0123456789abcdef'; do :; done");
-        let truncated =
-            run_command_stdout_bounded(&mut flood_cmd, Duration::from_secs(5), 32).unwrap();
-        assert_eq!(truncated.stdout, b"0123456789abcdef0123456789abcdef");
-        assert!(truncated.truncated);
-        assert!(truncated.status.is_none());
+        let flood = "while printf '0123456789abcdef'; do :; done";
+        let trunc = run_sh(flood, Duration::from_secs(5), 32).unwrap();
+        assert_eq!(trunc.stdout, b"0123456789abcdef0123456789abcdef");
+        assert!(trunc.truncated && trunc.status.is_none());
     }
 
     #[test]
     fn kills_and_times_out_stalled_command() {
-        let mut cmd = sh_command("exec sleep 30");
-        let err = run_command_stdout_bounded(&mut cmd, Duration::from_millis(50), 64).unwrap_err();
-
+        let err = run_sh("exec sleep 30", Duration::from_millis(50), 64).unwrap_err();
         assert!(matches!(err, BoundedCommandError::TimedOut));
     }
 
@@ -209,21 +196,16 @@ mod tests {
         let out_path = dir.path().join("captured.txt");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "cat > \"$1\"", "_", out_path.to_str().unwrap()]);
-        let status = run_command_stdin_bounded(
-            &mut cmd,
-            b"8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let id = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
+        let status =
+            run_command_stdin_bounded(&mut cmd, id.as_bytes(), Duration::from_secs(5)).unwrap();
         assert!(status.success());
-        assert_eq!(
-            std::fs::read_to_string(&out_path).unwrap(),
-            "8d0371e1-5a05-423b-a8bc-ed75995f9a8b"
-        );
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), id);
 
-        let mut slow_cmd = sh_command("exec sleep 30");
-        let err = run_command_stdin_bounded(&mut slow_cmd, b"hello", Duration::from_millis(50))
-            .unwrap_err();
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "exec sleep 30"]);
+        let err =
+            run_command_stdin_bounded(&mut slow, b"hello", Duration::from_millis(50)).unwrap_err();
         assert!(matches!(err, BoundedCommandError::TimedOut));
     }
 }

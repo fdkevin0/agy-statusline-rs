@@ -3,18 +3,26 @@
 mod common;
 
 use std::fs;
-use std::process::Output;
+use std::path::Path;
 
 #[cfg(unix)]
 use serde_json::Value;
 
-use common::{isolated_agy_cmd, run_statusline_stdin};
+#[cfg(target_os = "linux")]
+use common::run_pty_shell;
+use common::{assert_stdout, isolated_agy_cmd, run_agy, run_statusline_stdin};
 #[cfg(unix)]
 use common::{isolated_cmd, BIN};
 
-fn stdout(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
+fn run_agy_with_cli_home(root: &Path, cli_home: &Path, args: &[&str]) -> String {
+    assert_stdout(
+        isolated_agy_cmd(root)
+            .env("ANTIGRAVITY_CLI_HOME", cli_home)
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap(),
+    )
 }
 
 #[cfg(unix)]
@@ -28,24 +36,15 @@ fn tier2_settings_updates_preserve_permissions() {
     let settings = agy.join("settings.json");
     let mode = || fs::metadata(&settings).unwrap().permissions().mode() & 0o777;
 
-    let mut cmd = isolated_agy_cmd(root.path());
-    cmd.env("ANTIGRAVITY_CLI_HOME", &agy).env("NO_COLOR", "1");
-    stdout(cmd.args(["apply", "--yes"]).output().unwrap());
+    run_agy_with_cli_home(root.path(), &agy, &["apply", "--yes"]);
     assert_eq!(mode() & 0o077, 0);
 
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
-    stdout(cmd.output().unwrap());
+    run_agy_with_cli_home(root.path(), &agy, &["apply", "--yes"]);
     assert_eq!(mode(), 0o600);
 
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o640)).unwrap();
-    stdout(
-        isolated_agy_cmd(root.path())
-            .env("ANTIGRAVITY_CLI_HOME", &agy)
-            .env("NO_COLOR", "1")
-            .args(["apply", "--disable"])
-            .output()
-            .unwrap(),
-    );
+    run_agy_with_cli_home(root.path(), &agy, &["apply", "--disable"]);
     assert_eq!(mode(), 0o640);
 }
 
@@ -66,7 +65,7 @@ fn tier2_apply_preserves_path_and_explicit_relative_launchers() {
     let settings = agy.join("settings.json");
     let read = || serde_json::from_slice::<Value>(&fs::read(&settings).unwrap()).unwrap();
 
-    stdout(
+    assert_stdout(
         isolated_cmd(&path_launcher, root.path())
             .env("ANTIGRAVITY_CLI_HOME", &agy)
             .env("NO_COLOR", "1")
@@ -81,7 +80,7 @@ fn tier2_apply_preserves_path_and_explicit_relative_launchers() {
         path_launcher.to_str().unwrap()
     );
 
-    stdout(
+    assert_stdout(
         isolated_cmd(&relative_launcher, root.path())
             .env("ANTIGRAVITY_CLI_HOME", &agy)
             .env("NO_COLOR", "1")
@@ -99,9 +98,7 @@ fn tier2_apply_preserves_path_and_explicit_relative_launchers() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tier2_tui_save_preserves_launcher_across_upgrade() {
-    use std::io::{Read, Write};
     use std::os::unix::fs::symlink;
-    use std::process::Stdio;
 
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().canonicalize().unwrap();
@@ -111,30 +108,18 @@ fn tier2_tui_save_preserves_launcher_across_upgrade() {
     fs::copy(BIN, &old).unwrap();
     symlink(&old, &launcher).unwrap();
 
-    let mut tui = isolated_cmd("script", &dir)
-        .env("ANTIGRAVITY_CLI_HOME", &agy)
-        .env("NO_COLOR", "1")
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("TERM", "xterm-256color")
-        .env("SHELL", "/bin/sh")
-        .args([
-            "-qec",
-            "stty rows 24 cols 100 && exec ./launcher config",
-            "/dev/null",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The first terminal write signals that the editor has entered raw mode.
-    tui.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
-    let next = dir.join("next");
-    symlink(BIN, &next).unwrap();
-    fs::rename(next, &launcher).unwrap();
-    fs::remove_file(old).unwrap();
-    tui.stdin.as_mut().unwrap().write_all(b"s").unwrap();
-    let output = tui.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    run_pty_shell(
+        &dir,
+        "stty rows 24 cols 100 && exec ./launcher config",
+        &[("ANTIGRAVITY_CLI_HOME", agy.as_os_str())],
+        b"s",
+        || {
+            let next = dir.join("next");
+            symlink(BIN, &next).unwrap();
+            fs::rename(next, &launcher).unwrap();
+            fs::remove_file(&old).unwrap();
+        },
+    );
     let settings: Value =
         serde_json::from_slice(&fs::read(agy.join("settings.json")).unwrap()).unwrap();
     assert_eq!(
@@ -147,15 +132,7 @@ fn tier2_tui_save_preserves_launcher_across_upgrade() {
 fn tier2_doctor_reports_config_states_and_render_uses_defaults_on_error() {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config/agy-statusline/config.json");
-    let doctor = || {
-        stdout(
-            isolated_agy_cmd(root.path())
-                .env("NO_COLOR", "1")
-                .arg("doctor")
-                .output()
-                .unwrap(),
-        )
-    };
+    let doctor = || run_agy(root.path(), &["doctor"]);
     let render = || run_statusline_stdin(root.path(), &[], r#"{"cost":{"total_usd":1.0}}"#);
 
     assert!(doctor().contains("[not found (using built-in defaults)]"));
@@ -188,25 +165,11 @@ fn tier2_apply_and_doctor_honor_antigravity_cli_home() {
     let cli_home = base.join("custom_cli_home");
 
     // ANTIGRAVITY_CLI_HOME takes precedence over HOME.
-    stdout(
-        isolated_agy_cmd(base)
-            .env("ANTIGRAVITY_CLI_HOME", &cli_home)
-            .env("NO_COLOR", "1")
-            .args(["apply", "--yes"])
-            .output()
-            .unwrap(),
-    );
+    run_agy_with_cli_home(base, &cli_home, &["apply", "--yes"]);
     assert!(cli_home.join("settings.json").is_file());
     assert!(!base.join(".gemini/antigravity-cli/settings.json").exists());
 
-    let doctor_text = stdout(
-        isolated_agy_cmd(base)
-            .env("ANTIGRAVITY_CLI_HOME", &cli_home)
-            .env("NO_COLOR", "1")
-            .args(["doctor"])
-            .output()
-            .unwrap(),
-    );
+    let doctor_text = run_agy_with_cli_home(base, &cli_home, &["doctor"]);
     assert!(
         doctor_text.contains(&cli_home.join("settings.json").display().to_string()),
         "doctor stdout: {doctor_text}"
@@ -219,21 +182,9 @@ fn tier2_doctor_reports_conversations_and_agy_cli_status() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
-    let empty = stdout(
-        isolated_agy_cmd(root)
-            .env("NO_COLOR", "1")
-            .arg("doctor")
-            .output()
-            .unwrap(),
-    );
-    assert!(
-        empty.contains("AGY CLI:  not found"),
-        "doctor stdout:\n{empty}"
-    );
-    assert!(
-        empty.contains("conversations [not found]"),
-        "doctor stdout:\n{empty}"
-    );
+    let empty = run_agy(root, &["doctor"]);
+    assert!(empty.contains("AGY CLI:  not found"), "{empty}");
+    assert!(empty.contains("conversations [not found]"), "{empty}");
 
     let conv_dir = root.join(".gemini/antigravity-cli/conversations");
     fs::create_dir_all(&conv_dir).unwrap();
@@ -249,16 +200,10 @@ fn tier2_doctor_reports_conversations_and_agy_cli_status() {
     .unwrap();
     fs::write(conv_dir.join("not-a-uuid.db"), b"junk").unwrap();
 
-    let populated = stdout(
-        isolated_agy_cmd(root)
-            .env("NO_COLOR", "1")
-            .arg("doctor")
-            .output()
-            .unwrap(),
-    );
+    let populated = run_agy(root, &["doctor"]);
     assert!(
         populated.contains("conversations [found, 1 conversation .db file]"),
-        "doctor stdout:\n{populated}"
+        "{populated}"
     );
 }
 
@@ -272,39 +217,32 @@ fn tier2_doctor_probes_agy_version_and_handles_nonzero_exit() {
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let agy_bin = bin_dir.join("agy");
+    let run_doctor_with_path = || {
+        assert_stdout(
+            isolated_agy_cmd(root)
+                .env("NO_COLOR", "1")
+                .env("PATH", &bin_dir)
+                .arg("doctor")
+                .output()
+                .unwrap(),
+        )
+    };
 
     // Symlink the real compiled binary (supports `--version`) instead of a shell stub.
     symlink(BIN, &agy_bin).unwrap();
-    let ok_out = stdout(
-        isolated_agy_cmd(root)
-            .env("NO_COLOR", "1")
-            .env("PATH", &bin_dir)
-            .arg("doctor")
-            .output()
-            .unwrap(),
-    );
+    let ok_out = run_doctor_with_path();
     assert!(
         ok_out.contains(&format!(
             "AGY CLI:  agy-statusline {}",
             env!("CARGO_PKG_VERSION")
         )),
-        "doctor stdout:\n{ok_out}"
+        "{ok_out}"
     );
 
     // Symlink the real system `false` utility to verify non-zero exit never fails `doctor`.
     fs::remove_file(&agy_bin).unwrap();
     symlink(which::which("false").unwrap(), &agy_bin).unwrap();
-    let err_out = stdout(
-        isolated_agy_cmd(root)
-            .env("NO_COLOR", "1")
-            .env("PATH", &bin_dir)
-            .arg("doctor")
-            .output()
-            .unwrap(),
-    );
-    assert!(
-        err_out.contains("AGY CLI:  unavailable (exit"),
-        "doctor stdout:\n{err_out}"
-    );
-    assert!(err_out.contains("Preview:"), "doctor stdout:\n{err_out}");
+    let err_out = run_doctor_with_path();
+    assert!(err_out.contains("AGY CLI:  unavailable (exit"), "{err_out}");
+    assert!(err_out.contains("Preview:"), "{err_out}");
 }

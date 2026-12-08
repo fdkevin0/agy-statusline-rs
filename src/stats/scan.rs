@@ -24,7 +24,6 @@ pub(crate) use global_cache::STATS_SCAN_CACHE_FILE;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hash};
 use std::path::{Path, PathBuf};
 
 use super::pricing::{normalize_model_key, round_usd_6, PricingCatalog};
@@ -58,7 +57,7 @@ pub(super) struct ScannedDbData {
 
 /// Shared protobuf wire representation of [`DbFileFingerprint`] used by `stats_scan_cache.pb`
 /// and `cost_<uuid>.pb`.
-#[derive(Clone, Copy, prost::Message)]
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub(super) struct PbDbFingerprint {
     #[prost(int64, tag = "1")]
     pub(super) db_mtime_secs: i64,
@@ -128,16 +127,6 @@ pub(super) struct StringInterner {
 }
 
 impl StringInterner {
-    pub(super) fn from_existing(strings: Vec<String>) -> Self {
-        let mut index = HashMap::with_capacity(strings.len());
-        for (idx, s) in strings.iter().enumerate() {
-            if let Ok(id) = u32::try_from(idx) {
-                index.entry(s.clone()).or_insert(id);
-            }
-        }
-        Self { strings, index }
-    }
-
     pub(super) fn intern(&mut self, value: &str) -> u32 {
         if let Some(&id) = self.index.get(value) {
             return id;
@@ -151,6 +140,103 @@ impl StringInterner {
     pub(super) fn intern_opt(&mut self, value: Option<&str>) -> Option<u32> {
         value.filter(|s| !s.is_empty()).map(|s| self.intern(s))
     }
+}
+
+/// Shared protobuf wire representation of [`RawTurn`] with interned model strings.
+#[derive(Clone, prost::Message)]
+pub(super) struct PbRawTurn {
+    #[prost(int64, optional, tag = "1")]
+    pub(super) ts_secs: Option<i64>,
+    #[prost(uint32, tag = "2")]
+    pub(super) ts_quality: u32,
+    #[prost(uint64, tag = "3")]
+    pub(super) model_enum: u64,
+    #[prost(uint32, optional, tag = "4")]
+    pub(super) resp_idx: Option<u32>,
+    #[prost(uint32, optional, tag = "5")]
+    pub(super) disp_idx: Option<u32>,
+    #[prost(uint64, tag = "6")]
+    pub(super) input_tokens: u64,
+    #[prost(uint64, tag = "7")]
+    pub(super) cache_read_tokens: u64,
+    #[prost(uint64, tag = "8")]
+    pub(super) cache_write_tokens: u64,
+    #[prost(uint64, tag = "9")]
+    pub(super) output_tokens: u64,
+    #[prost(uint64, tag = "10")]
+    pub(super) thinking_tokens: u64,
+    #[prost(double, optional, tag = "11")]
+    pub(super) native_cost_usd: Option<f64>,
+    #[prost(double, optional, tag = "12")]
+    pub(super) decode_speed: Option<f64>,
+    #[prost(double, optional, tag = "13")]
+    pub(super) ttft_secs: Option<f64>,
+    #[prost(string, tag = "14")]
+    pub(super) response_id: String,
+    #[prost(string, tag = "15")]
+    pub(super) message_id: String,
+    #[prost(string, tag = "16")]
+    pub(super) request_id: String,
+}
+
+impl PbRawTurn {
+    pub(super) fn from_domain(turn: &RawTurn, interner: &mut StringInterner) -> Self {
+        Self {
+            ts_secs: turn.ts_secs,
+            ts_quality: u32::from(turn.ts_quality),
+            model_enum: turn.model_enum,
+            resp_idx: interner.intern_opt(turn.response_model.as_deref()),
+            disp_idx: interner.intern_opt(turn.model_display_name.as_deref()),
+            input_tokens: turn.input_tokens,
+            cache_read_tokens: turn.cache_read_tokens,
+            cache_write_tokens: turn.cache_write_tokens,
+            output_tokens: turn.output_tokens,
+            thinking_tokens: turn.thinking_tokens,
+            native_cost_usd: turn.native_cost_usd,
+            decode_speed: turn.decode_speed,
+            ttft_secs: turn.ttft_secs,
+            response_id: turn.response_id.clone().unwrap_or_default(),
+            message_id: turn.message_id.clone().unwrap_or_default(),
+            request_id: turn.request_id.clone().unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn into_domain(self, strings: &[String]) -> Option<RawTurn> {
+        let resolve = |idx_opt: Option<u32>| -> Option<Option<String>> {
+            match idx_opt {
+                None => Some(None),
+                Some(idx) => strings.get(idx as usize).cloned().map(Some),
+            }
+        };
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        Some(RawTurn {
+            ts_secs: self.ts_secs,
+            ts_quality: u8::try_from(self.ts_quality).ok()?,
+            model_enum: self.model_enum,
+            response_model: resolve(self.resp_idx)?,
+            model_display_name: resolve(self.disp_idx)?,
+            input_tokens: self.input_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            thinking_tokens: self.thinking_tokens,
+            native_cost_usd: self.native_cost_usd,
+            decode_speed: self.decode_speed,
+            ttft_secs: self.ttft_secs,
+            response_id: non_empty(self.response_id),
+            message_id: non_empty(self.message_id),
+            request_id: non_empty(self.request_id),
+        })
+    }
+}
+
+/// Formats a positive Unix timestamp in local `YYYY-MM-DD HH:MM` form (or empty when `<= 0`).
+pub(super) fn format_local_minute(tz: &TimeZoneSpec, unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return String::new();
+    }
+    let dt = tz.local_datetime_string(unix_secs);
+    dt.get(..16).unwrap_or(&dt).to_string()
 }
 
 /// Full output of a global SQLite scan including diagnostics and per-DB cache stats.
@@ -245,7 +331,7 @@ const TS_QUALITY_SECONDARY: u8 = 3;
 const TS_QUALITY_STEP_PRIMARY: u8 = 4;
 
 /// Timezone- and pricing-independent turn record extracted from a SQLite conversation DB.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct RawTurn {
     pub(super) ts_secs: Option<i64>,
     pub(super) ts_quality: u8,
@@ -265,29 +351,13 @@ pub(super) struct RawTurn {
     pub(super) request_id: Option<String>,
 }
 
-pub(super) fn has_billable_tokens(
-    input_tokens: u64,
-    cache_read_tokens: u64,
-    cache_write_tokens: u64,
-    output_tokens: u64,
-    native_cost_usd: Option<f64>,
-) -> bool {
-    input_tokens > 0
-        || output_tokens > 0
-        || cache_read_tokens > 0
-        || cache_write_tokens > 0
-        || native_cost_usd.is_some()
-}
-
 impl RawTurn {
-    fn has_billable_usage(&self) -> bool {
-        has_billable_tokens(
-            self.input_tokens,
-            self.cache_read_tokens,
-            self.cache_write_tokens,
-            self.output_tokens,
-            self.native_cost_usd,
-        )
+    pub(super) fn has_billable_usage(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_write_tokens > 0
+            || self.native_cost_usd.is_some()
     }
 
     fn has_signal(&self) -> bool {
@@ -297,23 +367,8 @@ impl RawTurn {
     fn has_any_identity(&self) -> bool {
         self.response_id.is_some() || self.message_id.is_some() || self.request_id.is_some()
     }
-}
 
-/// Identity-key extraction contract shared by Union-Find turn deduplication (`RawTurn` and `CostTurn`).
-pub(super) trait TurnIdentities {
-    type Key<'a>: Eq + Hash
-    where
-        Self: 'a;
-    type Hasher: BuildHasher + Default;
-
-    fn identity_keys(&self) -> [Option<Self::Key<'_>>; 3];
-}
-
-impl TurnIdentities for RawTurn {
-    type Key<'a> = (u8, &'a str);
-    type Hasher = std::collections::hash_map::RandomState;
-
-    fn identity_keys(&self) -> [Option<Self::Key<'_>>; 3] {
+    fn identity_keys(&self) -> [Option<(u8, &str)>; 3] {
         [
             trimmed_non_empty(self.response_id.as_deref()).map(|s| (11, s)),
             trimmed_non_empty(self.message_id.as_deref()).map(|s| (12, s)),
@@ -384,85 +439,30 @@ fn valid_native_cost(cost: Option<f64>) -> Option<f64> {
     cost.filter(|c| c.is_finite() && *c > 0.0)
 }
 
-/// Mutable view of the common billable/model/identity fields shared by [`RawTurn`] and `CostTurn`.
-pub(super) struct TurnMergeTarget<'a, S, I> {
-    pub(super) input_tokens: &'a mut u64,
-    pub(super) cache_read_tokens: &'a mut u64,
-    pub(super) cache_write_tokens: &'a mut u64,
-    pub(super) output_tokens: &'a mut u64,
-    pub(super) model_enum: &'a mut u64,
-    pub(super) response_model: &'a mut S,
-    pub(super) model_display_name: &'a mut S,
-    pub(super) native_cost_usd: &'a mut Option<f64>,
-    pub(super) response_id: &'a mut I,
-    pub(super) message_id: &'a mut I,
-    pub(super) request_id: &'a mut I,
-}
+pub(super) fn merge_raw_turn(dst: &mut RawTurn, other: RawTurn) {
+    dst.input_tokens = dst.input_tokens.max(other.input_tokens);
+    dst.cache_read_tokens = dst.cache_read_tokens.max(other.cache_read_tokens);
+    dst.cache_write_tokens = dst.cache_write_tokens.max(other.cache_write_tokens);
+    dst.output_tokens = dst.output_tokens.max(other.output_tokens);
+    dst.thinking_tokens = dst
+        .output_tokens
+        .min(dst.thinking_tokens.max(other.thinking_tokens));
 
-/// Owned source values of the common billable/model/identity fields merged into [`TurnMergeTarget`].
-pub(super) struct TurnMergeSource<S, I> {
-    pub(super) input_tokens: u64,
-    pub(super) cache_read_tokens: u64,
-    pub(super) cache_write_tokens: u64,
-    pub(super) output_tokens: u64,
-    pub(super) model_enum: u64,
-    pub(super) response_model: S,
-    pub(super) model_display_name: S,
-    pub(super) native_cost_usd: Option<f64>,
-    pub(super) response_id: I,
-    pub(super) message_id: I,
-    pub(super) request_id: I,
-}
-
-/// Model-string slot abstraction shared by [`RawTurn`] (`Option<String>`) and `CostTurn`
-/// (interned `Option<u32>`).
-pub(super) trait ModelNameSlot {
-    type Context: ?Sized;
-    fn as_model_str<'a>(&'a self, ctx: &'a Self::Context) -> Option<&'a str>;
-}
-
-impl ModelNameSlot for Option<String> {
-    type Context = ();
-    fn as_model_str<'a>(&'a self, _ctx: &'a ()) -> Option<&'a str> {
-        self.as_deref()
-    }
-}
-
-impl ModelNameSlot for Option<u32> {
-    type Context = [String];
-    fn as_model_str<'a>(&'a self, strings: &'a [String]) -> Option<&'a str> {
-        self.and_then(|idx| strings.get(idx as usize).map(String::as_str))
-    }
-}
-
-/// Merges token maxima, highest-ranked model names, native cost, and missing turn identities
-/// across any turn representation (`RawTurn` or `CostTurn`).
-pub(super) fn merge_turn_core<S: ModelNameSlot, I>(
-    dst: &mut TurnMergeTarget<'_, S, I>,
-    other: TurnMergeSource<S, I>,
-    ctx: &S::Context,
-    is_absent_id: impl Fn(&I) -> bool,
-) {
-    *dst.input_tokens = (*dst.input_tokens).max(other.input_tokens);
-    *dst.cache_read_tokens = (*dst.cache_read_tokens).max(other.cache_read_tokens);
-    *dst.cache_write_tokens = (*dst.cache_write_tokens).max(other.cache_write_tokens);
-    *dst.output_tokens = (*dst.output_tokens).max(other.output_tokens);
-
-    if response_model_rank(other.response_model.as_model_str(ctx))
-        > response_model_rank(dst.response_model.as_model_str(ctx))
+    if response_model_rank(other.response_model.as_deref())
+        > response_model_rank(dst.response_model.as_deref())
     {
-        *dst.response_model = other.response_model;
+        dst.response_model = other.response_model;
     }
-    if display_name_rank(other.model_display_name.as_model_str(ctx))
-        > display_name_rank(dst.model_display_name.as_model_str(ctx))
+    if display_name_rank(other.model_display_name.as_deref())
+        > display_name_rank(dst.model_display_name.as_deref())
     {
-        *dst.model_display_name = other.model_display_name;
+        dst.model_display_name = other.model_display_name;
     }
-    if *dst.model_enum == 0 && other.model_enum != 0 {
-        *dst.model_enum = other.model_enum;
+    if dst.model_enum == 0 && other.model_enum != 0 {
+        dst.model_enum = other.model_enum;
     }
-    *dst.native_cost_usd = match (
-        valid_native_cost(*dst.native_cost_usd),
+    dst.native_cost_usd = match (
+        valid_native_cost(dst.native_cost_usd),
         valid_native_cost(other.native_cost_usd),
     ) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -470,51 +470,15 @@ pub(super) fn merge_turn_core<S: ModelNameSlot, I>(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    if is_absent_id(dst.response_id) {
-        *dst.response_id = other.response_id;
+    if dst.response_id.is_none() {
+        dst.response_id = other.response_id;
     }
-    if is_absent_id(dst.message_id) {
-        *dst.message_id = other.message_id;
+    if dst.message_id.is_none() {
+        dst.message_id = other.message_id;
     }
-    if is_absent_id(dst.request_id) {
-        *dst.request_id = other.request_id;
+    if dst.request_id.is_none() {
+        dst.request_id = other.request_id;
     }
-}
-
-fn merge_raw_turn(dst: &mut RawTurn, other: RawTurn) {
-    merge_turn_core(
-        &mut TurnMergeTarget {
-            input_tokens: &mut dst.input_tokens,
-            cache_read_tokens: &mut dst.cache_read_tokens,
-            cache_write_tokens: &mut dst.cache_write_tokens,
-            output_tokens: &mut dst.output_tokens,
-            model_enum: &mut dst.model_enum,
-            response_model: &mut dst.response_model,
-            model_display_name: &mut dst.model_display_name,
-            native_cost_usd: &mut dst.native_cost_usd,
-            response_id: &mut dst.response_id,
-            message_id: &mut dst.message_id,
-            request_id: &mut dst.request_id,
-        },
-        TurnMergeSource {
-            input_tokens: other.input_tokens,
-            cache_read_tokens: other.cache_read_tokens,
-            cache_write_tokens: other.cache_write_tokens,
-            output_tokens: other.output_tokens,
-            model_enum: other.model_enum,
-            response_model: other.response_model,
-            model_display_name: other.model_display_name,
-            native_cost_usd: other.native_cost_usd,
-            response_id: other.response_id,
-            message_id: other.message_id,
-            request_id: other.request_id,
-        },
-        &(),
-        Option::is_none,
-    );
-    dst.thinking_tokens = dst
-        .output_tokens
-        .min(dst.thinking_tokens.max(other.thinking_tokens));
 
     match (dst.ts_secs, other.ts_secs) {
         (None, Some(ts)) => {
@@ -542,9 +506,9 @@ fn merge_raw_turn(dst: &mut RawTurn, other: RawTurn) {
 /// unchanged when all turns have unique identities. When `should_replace(existing, incoming)` is
 /// true, `incoming` becomes the primary entry and the prior primary is merged into it; otherwise
 /// `incoming` is merged into `existing`.
-pub(super) fn deduplicate_turns_by<T, U: TurnIdentities>(
+pub(super) fn deduplicate_turns_by<T>(
     items: Vec<T>,
-    turn_ref: impl Fn(&T) -> &U,
+    turn_ref: impl Fn(&T) -> &RawTurn,
     should_replace: impl Fn(&T, &T) -> bool,
     mut merge_into: impl FnMut(&mut T, T),
 ) -> Vec<T> {
@@ -553,8 +517,8 @@ pub(super) fn deduplicate_turns_by<T, U: TurnIdentities>(
     }
     let uf = {
         let mut uf: Option<UnionFind> = None;
-        let mut key_owner: HashMap<U::Key<'_>, usize, U::Hasher> =
-            HashMap::with_capacity_and_hasher(items.len().saturating_mul(3), U::Hasher::default());
+        let mut key_owner: HashMap<(u8, &str), usize> =
+            HashMap::with_capacity(items.len().saturating_mul(3));
         for (idx, item) in items.iter().enumerate() {
             for key in turn_ref(item).identity_keys().into_iter().flatten() {
                 if let Some(&prev) = key_owner.get(&key) {
@@ -629,12 +593,10 @@ impl RawTurn {
             cache_write_tokens: attempt.cache_write_tokens,
             output_tokens: attempt.output_tokens,
             thinking_tokens: attempt.thinking_tokens,
-            native_cost_usd: None,
-            decode_speed: None,
-            ttft_secs: None,
             response_id: attempt.identity.response_id,
             message_id: attempt.identity.message_id,
             request_id: attempt.identity.request_id,
+            ..Default::default()
         }
     }
 }
@@ -1088,18 +1050,15 @@ enum ModelEnumIdentity {
     NormalizedName(String),
 }
 
+struct LearnedEntry<'b> {
+    identity: Option<ModelEnumIdentity>,
+    response_model: Option<&'b str>,
+    model_display_name: Option<&'b str>,
+    quality: (u8, u8),
+}
+
 enum LearnedModelEnum<'b> {
-    Generic {
-        response_model: Option<&'b str>,
-        model_display_name: Option<&'b str>,
-        quality: (u8, u8),
-    },
-    Concrete {
-        identity: ModelEnumIdentity,
-        response_model: Option<&'b str>,
-        model_display_name: Option<&'b str>,
-        quality: (u8, u8),
-    },
+    Active(LearnedEntry<'b>),
     Poisoned,
 }
 
@@ -1120,34 +1079,6 @@ struct ResolvedTurnPricing {
 
 type ModelLookupKey<'b> = (Option<&'b str>, Option<&'b str>, u64);
 type ResolvedModelInfo = (String, Option<usize>, bool);
-
-/// Zero-allocation borrowed view of turn fields needed by [`TurnPricer`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct TurnPricingView<'b> {
-    pub(super) model_enum: u64,
-    pub(super) response_model: Option<&'b str>,
-    pub(super) model_display_name: Option<&'b str>,
-    pub(super) input_tokens: u64,
-    pub(super) cache_read_tokens: u64,
-    pub(super) cache_write_tokens: u64,
-    pub(super) output_tokens: u64,
-    pub(super) native_cost_usd: Option<f64>,
-}
-
-impl RawTurn {
-    pub(super) fn pricing_view(&self) -> TurnPricingView<'_> {
-        TurnPricingView {
-            model_enum: self.model_enum,
-            response_model: self.response_model.as_deref(),
-            model_display_name: self.model_display_name.as_deref(),
-            input_tokens: self.input_tokens,
-            cache_read_tokens: self.cache_read_tokens,
-            cache_write_tokens: self.cache_write_tokens,
-            output_tokens: self.output_tokens,
-            native_cost_usd: self.native_cost_usd,
-        }
-    }
-}
 
 /// Shared scan-time model-enum learner, memoized catalog resolver, and dynamic
 /// `response_model` pricing inferrer used by both `stats` projection and statusline cost.
@@ -1198,78 +1129,55 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
             None => ModelEnumIdentity::NormalizedName(normalized_fallback_model_identity(group)),
         });
 
-        match enum_states.get_mut(&model_enum) {
-            None => {
-                let state = match new_identity {
-                    Some(identity) => LearnedModelEnum::Concrete {
-                        identity,
-                        response_model: resp,
-                        model_display_name: disp,
-                        quality,
-                    },
-                    None => LearnedModelEnum::Generic {
-                        response_model: resp,
-                        model_display_name: disp,
-                        quality,
-                    },
+        let Some(slot) = enum_states.get_mut(&model_enum) else {
+            enum_states.insert(
+                model_enum,
+                LearnedModelEnum::Active(LearnedEntry {
+                    identity: new_identity,
+                    response_model: resp,
+                    model_display_name: disp,
+                    quality,
+                }),
+            );
+            return;
+        };
+        let LearnedModelEnum::Active(entry) = slot else {
+            return;
+        };
+
+        match (&entry.identity, new_identity) {
+            (None, Some(id)) => {
+                *entry = LearnedEntry {
+                    identity: Some(id),
+                    response_model: resp,
+                    model_display_name: disp,
+                    quality,
                 };
-                enum_states.insert(model_enum, state);
             }
-            Some(LearnedModelEnum::Poisoned) => {}
-            Some(slot @ LearnedModelEnum::Generic { .. }) => {
-                if let Some(identity) = new_identity {
-                    *slot = LearnedModelEnum::Concrete {
-                        identity,
-                        response_model: resp,
-                        model_display_name: disp,
-                        quality,
-                    };
-                } else if let LearnedModelEnum::Generic {
-                    response_model,
-                    model_display_name,
-                    quality: prev_q,
-                } = slot
-                {
-                    if quality > *prev_q {
-                        *response_model = resp;
-                        *model_display_name = disp;
-                        *prev_q = quality;
-                    }
+            (None, None) => {
+                if quality > entry.quality {
+                    entry.response_model = resp;
+                    entry.model_display_name = disp;
+                    entry.quality = quality;
                 }
             }
-            Some(slot @ LearnedModelEnum::Concrete { .. }) => {
-                // Generic-only observations (e.g. legacy "Gemini Flash") never poison a concrete enum.
-                let Some(identity) = new_identity else {
-                    return;
-                };
-                let same_identity = matches!(
-                    slot,
-                    LearnedModelEnum::Concrete {
-                        identity: prev_id,
-                        ..
-                    } if *prev_id == identity
-                );
-                if !same_identity {
-                    *slot = LearnedModelEnum::Poisoned;
-                } else if let LearnedModelEnum::Concrete {
-                    response_model,
-                    model_display_name,
-                    quality: prev_q,
-                    ..
-                } = slot
-                {
-                    if quality > *prev_q {
-                        if resp.is_some() {
-                            *response_model = resp;
-                        }
-                        if disp_rank >= display_name_rank(*model_display_name) && disp.is_some() {
-                            *model_display_name = disp;
-                        }
-                        *prev_q = (
-                            display_name_rank(*model_display_name),
-                            response_model_rank(*response_model),
-                        );
+            // Generic-only observations (e.g. legacy "Gemini Flash") never poison a concrete enum.
+            (Some(_), None) => {}
+            (Some(prev_id), Some(id)) if *prev_id != id => {
+                *slot = LearnedModelEnum::Poisoned;
+            }
+            (Some(_), Some(_)) => {
+                if quality > entry.quality {
+                    if resp.is_some() {
+                        entry.response_model = resp;
                     }
+                    if disp_rank >= display_name_rank(entry.model_display_name) && disp.is_some() {
+                        entry.model_display_name = disp;
+                    }
+                    entry.quality = (
+                        display_name_rank(entry.model_display_name),
+                        response_model_rank(entry.response_model),
+                    );
                 }
             }
         }
@@ -1306,19 +1214,12 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
     }
 
     fn build(pricing: &'a PricingCatalog, turns: impl IntoIterator<Item = &'b RawTurn>) -> Self {
-        Self::build_from_views(pricing, turns.into_iter().map(RawTurn::pricing_view))
-    }
-
-    fn build_from_views(
-        pricing: &'a PricingCatalog,
-        turns: impl IntoIterator<Item = TurnPricingView<'b>>,
-    ) -> Self {
         let mut resolution_cache: HashMap<ModelLookupKey<'b>, ResolvedModelInfo> = HashMap::new();
         let mut enum_states: HashMap<u64, LearnedModelEnum<'b>> = HashMap::new();
 
         for turn in turns {
-            let resp = trimmed_non_empty(turn.response_model);
-            let disp = trimmed_non_empty(turn.model_display_name);
+            let resp = trimmed_non_empty(turn.response_model.as_deref());
+            let disp = trimmed_non_empty(turn.model_display_name.as_deref());
             let (group, entry_idx, _) = resolution_cache
                 .entry((resp, disp, turn.model_enum))
                 .or_insert_with(|| Self::resolve_uncached(pricing, resp, disp, turn.model_enum));
@@ -1334,30 +1235,18 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
 
         let mut learned_enums = HashMap::new();
         for (model_enum, state) in enum_states {
-            match state {
-                LearnedModelEnum::Concrete {
-                    response_model,
-                    model_display_name,
-                    ..
-                }
-                | LearnedModelEnum::Generic {
-                    response_model,
-                    model_display_name,
-                    ..
-                } => {
-                    learned_enums.insert(model_enum, (response_model, model_display_name));
-                    resolution_cache
-                        .entry((response_model, model_display_name, model_enum))
-                        .or_insert_with(|| {
-                            Self::resolve_uncached(
-                                pricing,
-                                response_model,
-                                model_display_name,
-                                model_enum,
-                            )
-                        });
-                }
-                LearnedModelEnum::Poisoned => {}
+            if let LearnedModelEnum::Active(entry) = state {
+                learned_enums.insert(model_enum, (entry.response_model, entry.model_display_name));
+                resolution_cache
+                    .entry((entry.response_model, entry.model_display_name, model_enum))
+                    .or_insert_with(|| {
+                        Self::resolve_uncached(
+                            pricing,
+                            entry.response_model,
+                            entry.model_display_name,
+                            model_enum,
+                        )
+                    });
             }
         }
 
@@ -1370,32 +1259,31 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
         }
     }
 
-    fn resolve_entry<'r>(
-        &'r self,
-        response_model: Option<&'r str>,
-        model_display_name: Option<&'r str>,
-        model_enum: u64,
-    ) -> (Cow<'r, str>, Option<usize>) {
-        let raw_resp = trimmed_non_empty(response_model);
-        let raw_disp = trimmed_non_empty(model_display_name);
-        let (eff_resp, eff_disp) = if raw_resp.is_none() && raw_disp.is_none() && model_enum > 0 {
-            self.learned_enums
-                .get(&model_enum)
-                .copied()
-                .unwrap_or((None, None))
-        } else {
-            (raw_resp, raw_disp)
-        };
-
-        let (model_group, direct_entry_idx, has_specific_qualifier) =
-            if let Some(entry) = self.resolution_cache.get(&(eff_resp, eff_disp, model_enum)) {
-                (Cow::Borrowed(entry.0.as_str()), entry.1, entry.2)
+    fn price_turn(&self, turn: &RawTurn) -> ResolvedTurnPricing {
+        let raw_resp = trimmed_non_empty(turn.response_model.as_deref());
+        let raw_disp = trimmed_non_empty(turn.model_display_name.as_deref());
+        let (eff_resp, eff_disp) =
+            if raw_resp.is_none() && raw_disp.is_none() && turn.model_enum > 0 {
+                self.learned_enums
+                    .get(&turn.model_enum)
+                    .copied()
+                    .unwrap_or((None, None))
             } else {
-                let fallback = Self::resolve_uncached(self.pricing, eff_resp, eff_disp, model_enum);
-                (Cow::Owned(fallback.0), fallback.1, fallback.2)
+                (raw_resp, raw_disp)
             };
 
-        let entry_idx = direct_entry_idx.or_else(|| {
+        let (model_group, direct_entry_idx, has_specific_qualifier) = if let Some(entry) = self
+            .resolution_cache
+            .get(&(eff_resp, eff_disp, turn.model_enum))
+        {
+            (Cow::Borrowed(entry.0.as_str()), entry.1, entry.2)
+        } else {
+            let fallback =
+                Self::resolve_uncached(self.pricing, eff_resp, eff_disp, turn.model_enum);
+            (Cow::Owned(fallback.0), fallback.1, fallback.2)
+        };
+
+        let resolved_idx = direct_entry_idx.or_else(|| {
             (!has_specific_qualifier)
                 .then(|| {
                     eff_resp
@@ -1404,30 +1292,6 @@ impl<'a, 'b> TurnPricer<'a, 'b> {
                 })
                 .flatten()
         });
-        (model_group, entry_idx)
-    }
-
-    /// Resolves the catalog [`ModelPricingRate`] for a single `(response_model, display_name, enum)` tuple.
-    fn resolve_rate_for_tuple(
-        &self,
-        response_model: Option<&str>,
-        model_display_name: Option<&str>,
-        model_enum: u64,
-    ) -> Option<super::pricing::ModelPricingRate> {
-        let (_, entry_idx) = self.resolve_entry(response_model, model_display_name, model_enum);
-        self.pricing.entry_rate(entry_idx?).cloned()
-    }
-
-    fn price_turn(&self, turn: &RawTurn) -> ResolvedTurnPricing {
-        self.price_view(turn.pricing_view())
-    }
-
-    fn price_view(&self, turn: TurnPricingView<'_>) -> ResolvedTurnPricing {
-        let (model_group, resolved_idx) = self.resolve_entry(
-            turn.response_model,
-            turn.model_display_name,
-            turn.model_enum,
-        );
 
         let (pricing_key, cost_usd) = if let Some(usd) = valid_native_cost(turn.native_cost_usd) {
             (Some("native".to_string()), Some(round_usd_6(usd)))
@@ -1608,9 +1472,9 @@ pub(super) fn bfs_descendant_ids<'a>(
 
 /// Deduplicates tagged turns across parent + descendant DBs via Union-Find, preferring
 /// parent (`is_subagent == false`) attribution when the same turn appears in both.
-pub(super) fn deduplicate_parent_priority_turns<T, U: TurnIdentities>(
+pub(super) fn deduplicate_parent_priority_turns<T>(
     items: Vec<T>,
-    turn_ref: impl Fn(&T) -> &U,
+    turn_ref: impl Fn(&T) -> &RawTurn,
     is_sub: impl Fn(&T) -> bool,
     merge_into: impl FnMut(&mut T, T),
 ) -> Vec<T> {

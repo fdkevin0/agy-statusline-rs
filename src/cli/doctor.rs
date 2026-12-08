@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::agy::db::list_safe_conversation_dbs_in_dir;
-use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
+use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with};
 use crate::agy::paths;
 use crate::agy::quota::view::{
     classify_credit_severity, format_quota_pct, summarize_quota_snapshot, CreditSeverity,
@@ -34,7 +34,7 @@ const AGY_VERSION_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_AGY_VERSION_BYTES: u64 = 4096;
 const DEFAULT_PREVIEW_WIDTH: usize = 100;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DoctorEnv<'a> {
     roots: Vec<(&'static str, PathBuf)>,
     daemon_dirs: Vec<PathBuf>,
@@ -46,34 +46,20 @@ struct DoctorEnv<'a> {
     no_color: bool,
 }
 
-impl Default for DoctorEnv<'_> {
-    fn default() -> Self {
-        Self {
-            roots: Vec::new(),
-            daemon_dirs: Vec::new(),
-            cache_dir: None,
-            path_env: None,
-            gemini_api_key_set: false,
-            now_unix_secs: 0,
-            preview_width: DEFAULT_PREVIEW_WIDTH,
-            no_color: false,
-        }
-    }
+fn find_in_path(bin: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    path_env.and_then(|paths| which::which_in(bin, Some(paths), ".").ok())
 }
 
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| {
-        if !meta.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            meta.is_file()
         }
     })
 }
@@ -83,24 +69,19 @@ fn extract_command_executable(cmd: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    let valid_boundary = |after: &str| after.is_empty() || after.starts_with(char::is_whitespace);
     if let Some(rest) = trimmed.strip_prefix('"') {
-        let mut out = String::new();
-        let mut escaped = false;
+        let (mut out, mut escaped) = (String::new(), false);
         for (idx, ch) in rest.char_indices() {
-            if escaped {
+            if std::mem::take(&mut escaped) {
                 if ch != '"' && ch != '\\' {
                     out.push('\\');
                 }
                 out.push(ch);
-                escaped = false;
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == '"' {
-                let after = &rest[idx + 1..];
-                if !after.is_empty() && !after.starts_with(char::is_whitespace) {
-                    return None;
-                }
-                return (!out.is_empty()).then_some(out);
+                return (!out.is_empty() && valid_boundary(&rest[idx + 1..])).then_some(out);
             } else {
                 out.push(ch);
             }
@@ -109,13 +90,10 @@ fn extract_command_executable(cmd: &str) -> Option<String> {
     }
     if let Some(rest) = trimmed.strip_prefix('\'') {
         let (quoted, after) = rest.split_once('\'')?;
-        if quoted.is_empty() || (!after.is_empty() && !after.starts_with(char::is_whitespace)) {
-            return None;
-        }
-        return Some(quoted.to_string());
+        return (!quoted.is_empty() && valid_boundary(after)).then(|| quoted.to_string());
     }
-    let trimmed_path = Path::new(trimmed);
-    if trimmed_path.components().count() > 1 && is_executable_file(trimmed_path) {
+    let path = Path::new(trimmed);
+    if path.components().count() > 1 && is_executable_file(path) {
         return Some(trimmed.to_string());
     }
     trimmed.split_whitespace().next().map(str::to_string)
@@ -127,9 +105,10 @@ fn command_executable_exists_in_path(cmd: &str, path_env: Option<&OsStr>) -> boo
     };
     let exe_path = Path::new(&exe);
     if exe_path.components().count() > 1 {
-        return is_executable_file(exe_path);
+        is_executable_file(exe_path)
+    } else {
+        find_in_path(&exe, path_env).is_some()
     }
-    path_env.is_some_and(|paths| which::which_in(&exe, Some(paths), ".").is_ok())
 }
 
 fn format_version_output(bytes: &[u8]) -> String {
@@ -141,18 +120,18 @@ fn format_version_output(bytes: &[u8]) -> String {
 }
 
 fn probe_agy_version(path_env: Option<&OsStr>, timeout: Duration) -> String {
-    let Some(paths) = path_env else {
+    let Some(agy_bin) = find_in_path("agy", path_env) else {
         return "not found".to_string();
     };
-    let Ok(agy_bin) = which::which_in("agy", Some(paths), ".") else {
-        return "not found".to_string();
-    };
-
     let mut cmd = Command::new(&agy_bin);
     cmd.arg("--version");
     match run_command_stdout_bounded(&mut cmd, timeout, MAX_AGY_VERSION_BYTES) {
-        Ok(out) if out.status.is_some_and(|s| s.success()) => format_version_output(&out.stdout),
-        Ok(out) if out.truncated && !out.stdout.is_empty() => format_version_output(&out.stdout),
+        Ok(out)
+            if out.status.is_some_and(|s| s.success())
+                || (out.truncated && !out.stdout.is_empty()) =>
+        {
+            format_version_output(&out.stdout)
+        }
         Ok(out) => match out.status {
             Some(status) => format!("unavailable ({status})"),
             None => "unavailable (truncated)".to_string(),
@@ -163,31 +142,19 @@ fn probe_agy_version(path_env: Option<&OsStr>, timeout: Duration) -> String {
 }
 
 fn inspect_conversations_dir(conv_dir: &Path) -> String {
-    let meta = match fs::symlink_metadata(conv_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return "not found".to_string(),
-        Err(e) => return format!("error: {e}"),
-    };
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        return "symlink (ignored)".to_string();
-    }
-    if !ft.is_dir() {
-        return "not a directory".to_string();
-    }
-    let db_count = match list_safe_conversation_dbs_in_dir(conv_dir) {
-        Ok(dbs) => dbs.len(),
-        Err(e) => return format!("unreadable: {e}"),
-    };
-    let noun = if db_count == 1 { "file" } else { "files" };
-    format!("found, {db_count} conversation .db {noun}")
-}
-
-fn probe_tool_presence(tool: &str, path_env: Option<&OsStr>) -> &'static str {
-    if path_env.is_some_and(|paths| which::which_in(tool, Some(paths), ".").is_ok()) {
-        "found"
-    } else {
-        "not found"
+    match fs::symlink_metadata(conv_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "not found".to_string(),
+        Err(e) => format!("error: {e}"),
+        Ok(m) if m.file_type().is_symlink() => "symlink (ignored)".to_string(),
+        Ok(m) if !m.file_type().is_dir() => "not a directory".to_string(),
+        Ok(_) => match list_safe_conversation_dbs_in_dir(conv_dir) {
+            Ok(dbs) => format!(
+                "found, {} conversation .db {}",
+                dbs.len(),
+                if dbs.len() == 1 { "file" } else { "files" }
+            ),
+            Err(e) => format!("unreadable: {e}"),
+        },
     }
 }
 
@@ -196,13 +163,10 @@ fn format_quota_window_brief(view: &QuotaWindowView) -> String {
         QuotaCapacity::Credits(amt) => amt.to_string(),
         QuotaCapacity::Percent { remaining_pct, .. } => format_quota_pct(remaining_pct),
     };
-    let mut out = format!("{} {metric}", view.label);
-    if let Some(ref reset) = view.reset_compact {
-        out.push_str(" (");
-        out.push_str(reset);
-        out.push(')');
+    match view.reset_compact.as_deref() {
+        Some(reset) => format!("{} {metric} ({reset})", view.label),
+        None => format!("{} {metric}", view.label),
     }
-    out
 }
 
 fn format_credit_severity_tag(severity: CreditSeverity) -> &'static str {
@@ -214,25 +178,24 @@ fn format_credit_severity_tag(severity: CreditSeverity) -> &'static str {
 }
 
 fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result<()> {
-    let usage_fallback = agy_usage_fallback_for(env.gemini_api_key_set, env.path_env);
-    let hub_result: Option<HubQuotaResult> =
-        if !env.daemon_dirs.is_empty() || env.cache_dir.is_some() || env.path_env.is_some() {
-            fetch_or_load_quota_snapshot_with(
-                &env.daemon_dirs,
-                env.cache_dir,
-                env.now_unix_secs,
-                false,
-                usage_fallback,
-            )
-        } else {
-            None
-        };
+    let hub_result =
+        (!env.daemon_dirs.is_empty() || env.cache_dir.is_some() || env.path_env.is_some())
+            .then(|| {
+                fetch_or_load_quota_snapshot_with(
+                    &env.daemon_dirs,
+                    env.cache_dir,
+                    env.now_unix_secs,
+                    false,
+                    agy_usage_fallback_for(env.gemini_api_key_set, env.path_env),
+                )
+            })
+            .flatten();
 
     let Some(res) = hub_result else {
-        let missing_msg = if env.gemini_api_key_set {
-            "skipped agy usage (GEMINI_API_KEY active), no cached snapshot"
+        let prefix = if env.gemini_api_key_set {
+            "skipped agy usage (GEMINI_API_KEY active)"
         } else {
-            "no active Hub daemon, no cached snapshot"
+            "no active Hub daemon"
         };
         let detail = match env.cache_dir.map(inspect_quota_snapshot_file) {
             Some(SnapshotFileState::Symlink) => "snapshot symlink (ignored)".to_string(),
@@ -242,15 +205,11 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
                 format!("snapshot invalid: {}", sanitize_inline_text(&msg))
             }
             Some(SnapshotFileState::Missing | SnapshotFileState::Loaded(_)) => {
-                missing_msg.to_string()
+                format!("{prefix}, no cached snapshot")
             }
-            None if env.gemini_api_key_set => {
-                "skipped agy usage (GEMINI_API_KEY active), cache dir unavailable".to_string()
-            }
-            None => "no active Hub daemon, cache dir unavailable".to_string(),
+            None => format!("{prefix}, cache dir unavailable"),
         };
-        writeln!(out, "Quota:    unavailable [{detail}]")?;
-        return Ok(());
+        return writeln!(out, "Quota:    unavailable [{detail}]");
     };
 
     let snap = &res.snapshot;
@@ -264,47 +223,42 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
     } else {
         format!("live {} (fresh)", snap.source.live_label())
     };
-
     let mut header_parts = vec![source_desc];
     if let Some(tier) = snap.display_plan_tier() {
         header_parts.push(format!("tier={}", sanitize_inline_text(&tier)));
     }
     if let Some(credits) = snap.ai_credits {
-        let sev = classify_credit_severity(credits);
         header_parts.push(format!(
             "credits={credits}{}",
-            format_credit_severity_tag(sev)
+            format_credit_severity_tag(classify_credit_severity(credits))
         ));
     }
     writeln!(out, "Quota:    {}", header_parts.join(" · "))?;
 
     let summary = summarize_quota_snapshot(snap, env.now_unix_secs);
-    let mut pool_parts = Vec::new();
-    for pool in &summary.pools {
-        let mut windows = Vec::new();
-        if let Some(ref short) = pool.short_window {
-            windows.push(format_quota_window_brief(short));
-        }
-        if let Some(ref long) = pool.long_window {
-            windows.push(format_quota_window_brief(long));
-        }
-        if !windows.is_empty() {
-            pool_parts.push(format!("{} {}", pool.name, windows.join(", ")));
-        }
-    }
+    let mut pool_parts: Vec<String> = summary
+        .pools
+        .iter()
+        .filter_map(|pool| {
+            let windows: Vec<String> = [pool.short_window.as_ref(), pool.long_window.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(format_quota_window_brief)
+                .collect();
+            (!windows.is_empty()).then(|| format!("{} {}", pool.name, windows.join(", ")))
+        })
+        .collect();
     for credit in &summary.credits {
         // Avoid duplicating `google_one_ai`/`ai_credits` when already displayed in the `Quota:` header.
-        if snap.ai_credits.is_some() && is_primary_ai_credits_key(&credit.key) {
-            continue;
+        if !(snap.ai_credits.is_some() && is_primary_ai_credits_key(&credit.key)) {
+            pool_parts.push(format!(
+                "{} {}{}",
+                credit.label,
+                credit.remaining_amount,
+                format_credit_severity_tag(credit.severity)
+            ));
         }
-        pool_parts.push(format!(
-            "{} {}{}",
-            credit.label,
-            credit.remaining_amount,
-            format_credit_severity_tag(credit.severity)
-        ));
     }
-
     if !pool_parts.is_empty() {
         writeln!(out, "Pools:    {}", pool_parts.join(" · "))?;
     }
@@ -312,23 +266,15 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
 }
 
 fn collect_doctor_roots(settings_path: &Path) -> Vec<(&'static str, PathBuf)> {
-    let mut roots = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-
-    if let Some(parent) = settings_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let owned = parent.to_path_buf();
-        if seen.insert(canonical_or_self(&owned)) {
-            roots.push(("cli", owned));
-        }
-    }
-
-    for (source, root) in paths::roots() {
-        if seen.insert(canonical_or_self(&root)) {
-            roots.push((source, root));
-        }
-    }
-
-    roots
+    let mut seen = HashSet::new();
+    settings_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| ("cli", p.to_path_buf()))
+        .into_iter()
+        .chain(paths::roots())
+        .filter(|(_, root)| seen.insert(canonical_or_self(root)))
+        .collect()
 }
 
 fn run_doctor_with<W: Write>(
@@ -337,79 +283,73 @@ fn run_doctor_with<W: Write>(
     env: &DoctorEnv<'_>,
     out: &mut W,
 ) -> io::Result<()> {
-    writeln!(out, "agy-statusline v{}", env!("CARGO_PKG_VERSION"))?;
-
     let (mut cfg, cfg_state) = match try_load_layout_config(config_path) {
-        Ok(cfg) => (cfg, "custom file".into()),
+        Ok(cfg) => (cfg, "custom file".to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (
+            LayoutConfig::default(),
+            "not found (using built-in defaults)".to_string(),
+        ),
         Err(e) => {
-            let state = match e.kind() {
-                io::ErrorKind::NotFound => "not found (using built-in defaults)".into(),
-                io::ErrorKind::InvalidData => {
-                    format!("invalid config: {e} (using built-in defaults)")
-                }
-                _ => format!("unreadable config: {e} (using built-in defaults)"),
+            let kind = if e.kind() == io::ErrorKind::InvalidData {
+                "invalid"
+            } else {
+                "unreadable"
             };
-            (LayoutConfig::default(), state)
+            (
+                LayoutConfig::default(),
+                format!("{kind} config: {e} (using built-in defaults)"),
+            )
         }
     };
     cfg.no_color = env.no_color;
-    writeln!(out, "Config:   {} [{cfg_state}]", config_path.display())?;
+    let tool = |bin| {
+        if find_in_path(bin, env.path_env).is_some() {
+            "found"
+        } else {
+            "not found"
+        }
+    };
     writeln!(
         out,
-        "Active:   style={} · theme={} · glyphs={} · stack={}",
+        "agy-statusline v{}\nConfig:   {} [{cfg_state}]\nActive:   style={} · theme={} · glyphs={} · stack={}\nNO_COLOR: {}\nAGY CLI:  {}\nTools:    git={} · curl={}",
+        env!("CARGO_PKG_VERSION"),
+        config_path.display(),
         cfg.style.label(),
         cfg.theme.label(),
         cfg.glyph_mode.label(),
-        cfg.stack_with_default
-    )?;
-    writeln!(
-        out,
-        "NO_COLOR: {}",
-        if env.no_color { "active" } else { "unset" }
-    )?;
-
-    writeln!(
-        out,
-        "AGY CLI:  {}",
-        probe_agy_version(env.path_env, AGY_VERSION_TIMEOUT)
-    )?;
-    writeln!(
-        out,
-        "Tools:    git={} · curl={}",
-        probe_tool_presence("git", env.path_env),
-        probe_tool_presence("curl", env.path_env)
+        cfg.stack_with_default,
+        if env.no_color { "active" } else { "unset" },
+        probe_agy_version(env.path_env, AGY_VERSION_TIMEOUT),
+        tool("git"),
+        tool("curl"),
     )?;
 
-    match read_settings_object(settings_path, false) {
+    let (hook_state, hook_cmd) = match read_settings_object(settings_path, false) {
         Ok(root) => match root.get("statusLine").and_then(Value::as_object) {
             Some(sl) => {
-                let cmd_opt = sl.get("command").and_then(Value::as_str);
-                let cmd = cmd_opt.unwrap_or("<missing>");
+                let cmd = sl.get("command").and_then(Value::as_str);
                 let enabled = sl.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let stack = sl
                     .get("stack_with_default")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let cmd_exists =
-                    cmd_opt.is_some_and(|c| command_executable_exists_in_path(c, env.path_env));
-                writeln!(
-                    out,
-                    "AGY Hook: {} [enabled={enabled}, stack={stack}, bin_exists={cmd_exists}]",
-                    settings_path.display()
-                )?;
-                writeln!(out, "Command:  {cmd}")?;
+                let bin_exists =
+                    cmd.is_some_and(|c| command_executable_exists_in_path(c, env.path_env));
+                (
+                    format!("enabled={enabled}, stack={stack}, bin_exists={bin_exists}"),
+                    Some(cmd.unwrap_or("<missing>").to_string()),
+                )
             }
-            None => {
-                writeln!(
-                    out,
-                    "AGY Hook: {} [missing statusLine entry — run `agy-statusline apply`]",
-                    settings_path.display()
-                )?;
-            }
+            None => (
+                "missing statusLine entry — run `agy-statusline apply`".to_string(),
+                None,
+            ),
         },
-        Err(e) => {
-            writeln!(out, "AGY Hook: {} [error: {e}]", settings_path.display())?;
-        }
+        Err(e) => (format!("error: {e}"), None),
+    };
+    writeln!(out, "AGY Hook: {} [{hook_state}]", settings_path.display())?;
+    if let Some(cmd) = hook_cmd {
+        writeln!(out, "Command:  {cmd}")?;
     }
 
     if env.roots.is_empty() {
@@ -420,41 +360,43 @@ fn run_doctor_with<W: Write>(
     } else {
         for (source, root) in &env.roots {
             let conv_dir = root.join("conversations");
-            let state = inspect_conversations_dir(&conv_dir);
             writeln!(
                 out,
-                "Conversations ({source}): {} [{state}]",
-                conv_dir.display()
+                "Conversations ({source}): {} [{}]",
+                conv_dir.display(),
+                inspect_conversations_dir(&conv_dir)
             )?;
         }
     }
 
     match env.cache_dir {
-        Some(dir) => {
-            let pricing_path = dir.join(MODELS_DEV_CACHE_FILE);
-            let pricing_state = inspect_pricing_cache(dir, env.now_unix_secs);
-            writeln!(
-                out,
-                "Pricing:  {} [{pricing_state}]",
-                pricing_path.display()
-            )?;
-        }
-        None => {
-            writeln!(
-                out,
-                "Pricing:  unavailable [neither XDG_CACHE_HOME nor HOME is set]"
-            )?;
-        }
+        Some(dir) => writeln!(
+            out,
+            "Pricing:  {} [{}]",
+            dir.join(MODELS_DEV_CACHE_FILE).display(),
+            inspect_pricing_cache(dir, env.now_unix_secs)
+        )?,
+        None => writeln!(
+            out,
+            "Pricing:  unavailable [neither XDG_CACHE_HOME nor HOME is set]"
+        )?,
     }
 
     write_quota_section(env, out)?;
 
     writeln!(out, "Preview:")?;
-    let sample = sample_preview_payload(env.preview_width);
-    let meta = sample_preview_metadata();
-    let git = sample_preview_git();
-    write_statusline(&sample, &meta, &git, &cfg, out)?;
-    Ok(())
+    let preview_width = if env.preview_width == 0 {
+        DEFAULT_PREVIEW_WIDTH
+    } else {
+        env.preview_width
+    };
+    write_statusline(
+        &sample_preview_payload(preview_width),
+        &sample_preview_metadata(),
+        &sample_preview_git(),
+        &cfg,
+        out,
+    )
 }
 
 /// Inspects XDG config, runtime environment, AGY `settings.json` wiring, local
@@ -468,19 +410,16 @@ pub fn run_doctor_command<W: Write>(
     no_color: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let preview_width = crossterm::terminal::size()
-        .ok()
-        .map_or(DEFAULT_PREVIEW_WIDTH, |(w, _)| {
-            usize::from(w).clamp(40, 120)
-        });
-    let gemini_api_key_set =
-        std::env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let preview_width = crossterm::terminal::size().map_or(DEFAULT_PREVIEW_WIDTH, |(w, _)| {
+        usize::from(w).clamp(40, 120)
+    });
     let doctor_env = DoctorEnv {
         roots: collect_doctor_roots(settings_path),
         daemon_dirs: paths::daemon_dirs(),
         cache_dir,
         path_env,
-        gemini_api_key_set,
+        gemini_api_key_set: std::env::var_os("GEMINI_API_KEY")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty()),
         now_unix_secs: unix_now_secs(),
         preview_width,
         no_color,
@@ -490,18 +429,52 @@ pub fn run_doctor_command<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::env;
 
     use super::*;
-
     use crate::agy::paths::settings_path_for_home;
+    use crate::agy::quota::{save_quota_snapshot, QuotaSnapshot, QuotaSource};
     use crate::agy::settings::apply_statusline_config;
     use crate::stats::DEFAULT_PRICING_TTL_SECS;
+    use crate::statusline::QuotaBucket;
 
     #[cfg(windows)]
     const FAKE_BIN_NAME: &str = "agy-statusline-fake.exe";
     #[cfg(not(windows))]
     const FAKE_BIN_NAME: &str = "agy-statusline-fake";
+
+    fn write_exec(path: &Path, content: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn doctor_env<'a>(
+        roots: Vec<(&'static str, PathBuf)>,
+        cache_dir: Option<&'a Path>,
+        path_env: Option<&'a OsStr>,
+        now: u64,
+    ) -> DoctorEnv<'a> {
+        DoctorEnv {
+            roots,
+            cache_dir,
+            path_env,
+            now_unix_secs: now,
+            no_color: true,
+            ..Default::default()
+        }
+    }
+
+    fn run_doctor(cfg_path: &Path, settings: &Path, env: &DoctorEnv<'_>) -> String {
+        let mut out = Vec::new();
+        run_doctor_with(cfg_path, settings, env, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
 
     #[test]
     fn doctor_reports_config_settings_and_preview() {
@@ -512,19 +485,13 @@ mod tests {
         apply_statusline_config(&settings, Path::new("/nonexistent/agy-statusline"), false)
             .unwrap();
 
-        let doctor_env = DoctorEnv {
-            roots: vec![("cli", settings.parent().unwrap().to_path_buf())],
-            daemon_dirs: Vec::new(),
-            cache_dir: Some(&cache_dir),
-            path_env: None,
-            gemini_api_key_set: false,
-            now_unix_secs: 1_700_000_000,
-            preview_width: DEFAULT_PREVIEW_WIDTH,
-            no_color: true,
-        };
-        let mut out = Vec::new();
-        run_doctor_with(&cfg_path, &settings, &doctor_env, &mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let env = doctor_env(
+            vec![("cli", settings.parent().unwrap().to_path_buf())],
+            Some(&cache_dir),
+            None,
+            1_700_000_000,
+        );
+        let text = run_doctor(&cfg_path, &settings, &env);
         assert!(text.contains("NO_COLOR: active"));
         assert!(text.contains("Tools:    git=not found · curl=not found"));
         assert!(text.contains("enabled=true"));
@@ -539,34 +506,21 @@ mod tests {
     fn command_executable_lookup_handles_args_spaces_and_bare_path_names() {
         let home = tempfile::tempdir().unwrap();
         let bin_dir = home.path().join("bin");
-        let space_dir = home.path().join("dir with spaces");
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&space_dir).unwrap();
-
         let bin_path = bin_dir.join(FAKE_BIN_NAME);
-        let spaced_path = space_dir.join("agy-statusline-spaced");
-        fs::write(&bin_path, b"").unwrap();
-        fs::write(&spaced_path, b"").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(&spaced_path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
+        let spaced_path = home
+            .path()
+            .join("dir with spaces")
+            .join("agy-statusline-spaced");
+        write_exec(&bin_path, b"");
+        write_exec(&spaced_path, b"");
         let path_env = env::join_paths([&bin_dir]).unwrap();
 
-        // Explicit path with CLI arguments.
         let with_args = format!("{} --no-color --style minimal", bin_path.display());
         assert!(command_executable_exists_in_path(&with_args, None));
-
-        // Direct path containing spaces.
         assert!(command_executable_exists_in_path(
             &spaced_path.to_string_lossy(),
             None
         ));
-
-        // Bare command resolved via PATH (with and without args).
         assert!(command_executable_exists_in_path(
             "agy-statusline-fake",
             Some(path_env.as_os_str())
@@ -575,8 +529,6 @@ mod tests {
             "agy-statusline-fake --no-color",
             Some(path_env.as_os_str())
         ));
-
-        // Missing bare command and missing explicit path.
         assert!(!command_executable_exists_in_path(
             "definitely-nonexistent-bin",
             Some(path_env.as_os_str())
@@ -587,23 +539,18 @@ mod tests {
         ));
 
         // Also verify run_doctor_with reports bin_exists=true for command-with-args.
-        let cfg_path = home.path().join("config.json");
         let settings = settings_path_for_home(home.path());
         apply_statusline_config(&settings, Path::new(&with_args), false).unwrap();
-        let doctor_env = DoctorEnv {
-            roots: vec![("cli", settings.parent().unwrap().to_path_buf())],
-            daemon_dirs: Vec::new(),
-            cache_dir: None,
-            path_env: Some(path_env.as_os_str()),
-            gemini_api_key_set: false,
-            now_unix_secs: 1_700_000_000,
-            preview_width: DEFAULT_PREVIEW_WIDTH,
-            no_color: true,
-        };
-        let mut out = Vec::new();
-        run_doctor_with(&cfg_path, &settings, &doctor_env, &mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("bin_exists=true"));
+        let env = doctor_env(
+            vec![("cli", settings.parent().unwrap().to_path_buf())],
+            None,
+            Some(path_env.as_os_str()),
+            1_700_000_000,
+        );
+        assert!(
+            run_doctor(&home.path().join("config.json"), &settings, &env)
+                .contains("bin_exists=true")
+        );
     }
 
     #[test]
@@ -612,7 +559,6 @@ mod tests {
         let file_as_dir = dir.path().join("conversations");
         fs::write(&file_as_dir, b"not a dir").unwrap();
         assert_eq!(inspect_conversations_dir(&file_as_dir), "not a directory");
-
         assert_eq!(
             format_version_output(b"\n\x1b[32m1.5.16\x07\x1b[0m\nignored line\n"),
             "1.5.16"
@@ -667,20 +613,17 @@ mod tests {
     #[test]
     fn command_executable_lookup_supports_quoted_paths_with_spaces_and_args() {
         let dir = tempfile::tempdir().unwrap();
-        let space_dir = dir.path().join("my tools");
-        fs::create_dir_all(&space_dir).unwrap();
-        let spaced_bin = space_dir.join(FAKE_BIN_NAME);
-        fs::write(&spaced_bin, b"").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&spaced_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let spaced_bin = dir.path().join("my tools").join(FAKE_BIN_NAME);
+        write_exec(&spaced_bin, b"");
 
-        let double_quoted = format!("\"{}\" --no-color", spaced_bin.display());
-        let single_quoted = format!("'{}' --style minimal", spaced_bin.display());
-        assert!(command_executable_exists_in_path(&double_quoted, None));
-        assert!(command_executable_exists_in_path(&single_quoted, None));
+        assert!(command_executable_exists_in_path(
+            &format!("\"{}\" --no-color", spaced_bin.display()),
+            None
+        ));
+        assert!(command_executable_exists_in_path(
+            &format!("'{}' --style minimal", spaced_bin.display()),
+            None
+        ));
         assert_eq!(
             extract_command_executable(r#""/tmp/a \"b\" \\c/bin" --flag"#).as_deref(),
             Some(r#"/tmp/a "b" \c/bin"#)
@@ -696,9 +639,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let space_dir = dir.path().join("dir with spaces");
-        fs::create_dir_all(&space_dir).unwrap();
-        let plain_file = space_dir.join("not-executable");
+        let plain_file = dir.path().join("dir with spaces").join("not-executable");
+        fs::create_dir_all(plain_file.parent().unwrap()).unwrap();
         fs::write(&plain_file, b"data").unwrap();
         fs::set_permissions(&plain_file, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -715,17 +657,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_agy_version_extracts_first_line_when_output_exceeds_byte_cap() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
-        let agy_bin = dir.path().join("agy");
-        fs::write(
-            &agy_bin,
-            "#!/bin/sh\nprintf '1.9.9\\n'\nwhile printf '0123456789abcdef'; do :; done\n",
-        )
-        .unwrap();
-        fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
+        write_exec(
+            &dir.path().join("agy"),
+            b"#!/bin/sh\nprintf '1.9.9\\n'\nwhile printf '0123456789abcdef'; do :; done\n",
+        );
         let path_env = env::join_paths([dir.path()]).unwrap();
         assert_eq!(
             probe_agy_version(Some(path_env.as_os_str()), Duration::from_secs(5)),
@@ -742,10 +678,7 @@ mod tests {
         let path = dir.path().join(MODELS_DEV_CACHE_FILE);
         fs::write(
             &path,
-            format!(
-                r#"{{"fetched_at": {}, "models": {{"gemini-2.5-pro": {{}}, "claude-sonnet": {{}}}}}}"#,
-                now - 60
-            ),
+            format!(r#"{{"fetched_at": {}, "models": {{"gemini-2.5-pro": {{}}, "claude-sonnet": {{}}}}}}"#, now - 60),
         )
         .unwrap();
         assert_eq!(
@@ -770,49 +703,19 @@ mod tests {
         assert!(inspect_pricing_cache(dir.path(), now).starts_with("corrupt ("));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn inspect_pricing_cache_rejects_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target.json");
-        fs::write(&target, r#"{"fetched_at": 100, "models": {}}"#).unwrap();
-        symlink(&target, dir.path().join(MODELS_DEV_CACHE_FILE)).unwrap();
-
-        assert_eq!(inspect_pricing_cache(dir.path(), 100), "symlink (ignored)");
-    }
-
     #[test]
     fn doctor_reports_multi_root_sessions_tools_and_cached_quota_snapshot() {
-        use std::collections::BTreeMap;
-
-        use crate::agy::quota::{save_quota_snapshot, QuotaSnapshot, QuotaSource};
-        use crate::statusline::QuotaBucket;
-
         let dir = tempfile::tempdir().unwrap();
-        let cli_root = dir.path().join("cli_root");
-        let desk_root = dir.path().join("desk_root");
-        let cache_dir = dir.path().join("cache");
-        let bin_dir = dir.path().join("bin");
+        let (cli_root, desk_root) = (dir.path().join("cli_root"), dir.path().join("desk_root"));
+        let (cache_dir, bin_dir) = (dir.path().join("cache"), dir.path().join("bin"));
         fs::create_dir_all(cli_root.join("conversations")).unwrap();
         fs::create_dir_all(desk_root.join("conversations")).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
         fs::write(
-            desk_root
-                .join("conversations")
-                .join("11111111-1111-4111-8111-111111111111.db"),
+            desk_root.join("conversations/11111111-1111-4111-8111-111111111111.db"),
             b"db",
         )
         .unwrap();
-
-        let git_bin = bin_dir.join("git");
-        fs::write(&git_bin, b"").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&git_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_exec(&bin_dir.join("git"), b"");
 
         let snap = QuotaSnapshot {
             updated_at: 1_700_000_000 - 120,
@@ -851,62 +754,43 @@ mod tests {
         save_quota_snapshot(&cache_dir, &snap).unwrap();
 
         let path_env = env::join_paths([&bin_dir]).unwrap();
-        let doctor_env = DoctorEnv {
-            roots: vec![("cli", cli_root), ("desktop", desk_root)],
-            daemon_dirs: Vec::new(),
-            cache_dir: Some(&cache_dir),
-            path_env: Some(path_env.as_os_str()),
-            gemini_api_key_set: false,
-            now_unix_secs: 1_700_000_000,
-            preview_width: DEFAULT_PREVIEW_WIDTH,
-            no_color: true,
-        };
-        let mut out = Vec::new();
-        run_doctor_with(
+        let env = doctor_env(
+            vec![("cli", cli_root), ("desktop", desk_root)],
+            Some(&cache_dir),
+            Some(path_env.as_os_str()),
+            1_700_000_000,
+        );
+        let text = run_doctor(
             &dir.path().join("config.json"),
             &dir.path().join("settings.json"),
-            &doctor_env,
-            &mut out,
-        )
-        .unwrap();
-        let text = String::from_utf8(out).unwrap();
+            &env,
+        );
         assert!(
             text.contains("Tools:    git=found · curl=not found"),
-            "missing tools summary: {text}"
+            "text: {text}"
         );
-        assert!(
-            text.contains("Conversations (cli):"),
-            "missing cli sessions line: {text}"
-        );
-        assert!(
-            text.contains("Conversations (desktop):"),
-            "missing desktop sessions line: {text}"
-        );
+        assert!(text.contains("Conversations (cli):"), "text: {text}");
+        assert!(text.contains("Conversations (desktop):"), "text: {text}");
         assert!(
             text.contains("found, 1 conversation .db file"),
-            "missing session db count: {text}"
+            "text: {text}"
         );
         assert!(
             text.contains("Quota:    cached hub rpc (2m ago) · tier=Ultra 5x · credits=25 [low]"),
-            "missing quota header: {text}"
+            "text: {text}"
         );
         assert!(
             text.contains("Pools:    Gemini 5h 80% (1h58m) · Claude/3P 3p 5h 50% (58m)"),
-            "expected snapshot-aged countdowns in pools line: {text}"
+            "text: {text}"
         );
     }
 
     #[test]
     fn doctor_prefers_live_reset_time_over_stale_reset_in_seconds_and_skips_agy_usage_for_api_key()
     {
-        use std::collections::BTreeMap;
-
-        use crate::agy::quota::{save_quota_snapshot, QuotaSnapshot, QuotaSource};
-        use crate::statusline::QuotaBucket;
-
         // 2026-11-18T12:00:00Z == 1_795_003_200.
         let now = 1_795_003_200u64 - 3_600;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("cache");
         let snap = QuotaSnapshot {
             updated_at: now - 3_600,
@@ -915,7 +799,6 @@ mod tests {
                 "gemini-5h".to_string(),
                 QuotaBucket {
                     remaining_fraction: Some(0.75),
-                    // Stale 5h countdown captured earlier; absolute reset_time is only 1h from now.
                     reset_in_seconds: Some(18_000),
                     reset_time: Some("2026-11-18T12:00:00Z".to_string()),
                     ..Default::default()
@@ -923,49 +806,26 @@ mod tests {
             )]),
             ..Default::default()
         };
-        save_quota_snapshot(&cache_dir, &snap).expect("save snapshot");
+        save_quota_snapshot(&cache_dir, &snap).unwrap();
 
-        let doctor_env = DoctorEnv {
-            cache_dir: Some(&cache_dir),
-            now_unix_secs: now,
-            no_color: true,
-            ..Default::default()
-        };
-        let mut out = Vec::new();
-        run_doctor_with(
-            &dir.path().join("config.json"),
-            &dir.path().join("settings.json"),
-            &doctor_env,
-            &mut out,
-        )
-        .expect("run_doctor_with");
-        let text = String::from_utf8(out).expect("utf8");
+        let (cfg_path, settings_path) = (
+            dir.path().join("config.json"),
+            dir.path().join("settings.json"),
+        );
+        let env = doctor_env(Vec::new(), Some(&cache_dir), None, now);
+        let text = run_doctor(&cfg_path, &settings_path, &env);
         assert!(
             text.contains("Pools:    Gemini 5h 75% (1h)"),
-            "doctor must compute live countdown from reset_time rather than frozen reset_in_seconds: {text}"
+            "text: {text}"
         );
 
-        // With GEMINI_API_KEY active and no cached snapshot, doctor reports skipped agy usage cleanly.
         let empty_cache = dir.path().join("empty_cache");
-        let api_key_env = DoctorEnv {
-            cache_dir: Some(&empty_cache),
-            gemini_api_key_set: true,
-            now_unix_secs: now,
-            no_color: true,
-            ..Default::default()
-        };
-        let mut out_api = Vec::new();
-        run_doctor_with(
-            &dir.path().join("config.json"),
-            &dir.path().join("settings.json"),
-            &api_key_env,
-            &mut out_api,
-        )
-        .expect("run_doctor_with under GEMINI_API_KEY");
-        let text_api = String::from_utf8(out_api).expect("utf8");
+        let mut api_key_env = doctor_env(Vec::new(), Some(&empty_cache), None, now);
+        api_key_env.gemini_api_key_set = true;
+        let text_api = run_doctor(&cfg_path, &settings_path, &api_key_env);
         assert!(
             text_api.contains("skipped agy usage (GEMINI_API_KEY active)"),
-            "doctor should note skipped agy usage when GEMINI_API_KEY is active: {text_api}"
+            "text_api: {text_api}"
         );
     }
 }

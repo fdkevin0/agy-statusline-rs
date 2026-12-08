@@ -161,9 +161,9 @@ impl ModelUsage {
             cache_read_tokens: self.cache_read_tokens,
             thinking_tokens,
             identity: UsageIdentity {
-                response_id: trim_non_empty(self.response_id),
-                message_id: trim_non_empty(self.message_id),
-                request_id: trim_non_empty(self.request_id),
+                response_id: trim_opt(self.response_id.as_deref()),
+                message_id: trim_opt(self.message_id.as_deref()),
+                request_id: trim_opt(self.request_id.as_deref()),
             },
         }
     }
@@ -371,118 +371,95 @@ pub(crate) fn is_foreign_cascade_id(
     ascii_values_conflict(origin_cascade_id, expected_conversation_id)
 }
 
-fn has_ascii_word(haystack_lower: &str, needle: &str) -> bool {
-    let h = haystack_lower.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(pos) = haystack_lower[start..].find(needle) {
-        let abs = start + pos;
-        let left_ok = abs == 0 || !h[abs - 1].is_ascii_alphanumeric();
-        let right_idx = abs + n.len();
-        let right_ok = right_idx == h.len() || !h[right_idx].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
-}
+type RetryRule = (
+    RetryStatusClass,
+    Option<u16>,
+    Option<u32>,
+    &'static [&'static str],
+    &'static [&'static str],
+);
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
-}
-
-/// Classifies a `RetryAttempt`'s `error` text and `reason_code` into a [`RetryStatusClass`]
-/// and optional HTTP status code (`429`, `503`, `500`, `502`, `504`, etc.).
-pub fn classify_retry_attempt(
-    error: Option<&str>,
-    reason_code: u32,
-) -> (RetryStatusClass, Option<u16>) {
-    let lower = error.map_or("", str::trim).to_ascii_lowercase();
-
-    if lower.contains("context canceled by user")
-        || (lower.contains("stream reading error:") && lower.contains("context canceled"))
-    {
-        return (RetryStatusClass::Canceled, None);
-    }
-
-    if reason_code == 2
-        || contains_any(
-            &lower,
-            &[
-                "model output error",
-                "model produced invalid output",
-                "invalid tool call",
-            ],
-        )
-    {
-        return (RetryStatusClass::ModelOutput, None);
-    }
-
-    if reason_code == 429
-        || has_ascii_word(&lower, "429")
-        || contains_any(
-            &lower,
-            &[
-                "resource_exhausted",
-                "quota reached",
-                "usage limit reached",
-                "prepaid ai credits are empty",
-                "prepaid balance is insufficient",
-                "rate limit",
-                "rate-limit",
-                "rate_limit",
-                "ratelimit",
-            ],
-        )
-    {
-        return (RetryStatusClass::RateLimit429, Some(429));
-    }
-
-    if reason_code == 503
-        || has_ascii_word(&lower, "503")
-        || contains_any(
-            &lower,
-            &[
-                "unavailable",
-                "no capacity available",
-                "overloaded",
-                "high demand",
-            ],
-        )
-    {
-        return (RetryStatusClass::Capacity503, Some(503));
-    }
-
-    for (code, word) in [(500u16, "500"), (502, "502"), (504, "504")] {
-        if reason_code == u32::from(code) || has_ascii_word(&lower, word) {
-            return (RetryStatusClass::Upstream5xx, Some(code));
-        }
-    }
-
-    if has_ascii_word(&lower, "timeout")
-        || contains_any(
-            &lower,
-            &[
-                "stream idle timeout",
-                "tls handshake timeout",
-                "i/o timeout",
-                "context deadline exceeded",
-            ],
-        )
-    {
-        return (RetryStatusClass::Timeout, None);
-    }
-
-    if lower.contains("bad_gateway") || has_ascii_word(&lower, "internal") {
-        return (RetryStatusClass::Upstream5xx, None);
-    }
-
-    if contains_any(
-        &lower,
+const RETRY_CLASS_RULES: &[RetryRule] = &[
+    (
+        RetryStatusClass::ModelOutput,
+        None,
+        Some(2),
+        &[],
+        &[
+            "model output error",
+            "model produced invalid output",
+            "invalid tool call",
+        ],
+    ),
+    (
+        RetryStatusClass::RateLimit429,
+        Some(429),
+        Some(429),
+        &["429"],
+        &[
+            "resource_exhausted",
+            "quota reached",
+            "usage limit reached",
+            "prepaid ai credits are empty",
+            "prepaid balance is insufficient",
+            "rate limit",
+            "rate-limit",
+            "rate_limit",
+            "ratelimit",
+        ],
+    ),
+    (
+        RetryStatusClass::Capacity503,
+        Some(503),
+        Some(503),
+        &["503"],
+        &[
+            "unavailable",
+            "no capacity available",
+            "overloaded",
+            "high demand",
+        ],
+    ),
+    (
+        RetryStatusClass::Upstream5xx,
+        Some(500),
+        Some(500),
+        &["500"],
+        &[],
+    ),
+    (
+        RetryStatusClass::Upstream5xx,
+        Some(502),
+        Some(502),
+        &["502"],
+        &[],
+    ),
+    (
+        RetryStatusClass::Upstream5xx,
+        Some(504),
+        Some(504),
+        &["504"],
+        &[],
+    ),
+    (
+        RetryStatusClass::Timeout,
+        None,
+        None,
+        &["timeout"],
+        &["context deadline exceeded"],
+    ),
+    (
+        RetryStatusClass::Upstream5xx,
+        None,
+        None,
+        &["internal"],
+        &["bad_gateway"],
+    ),
+    (
+        RetryStatusClass::Disconnect,
+        None,
+        None,
+        &[],
         &[
             "wsarecv",
             "wsasend",
@@ -495,34 +472,61 @@ pub fn classify_retry_attempt(
             "no such host",
             "dial tcp",
         ],
-    ) {
-        return (RetryStatusClass::Disconnect, None);
-    }
+    ),
+];
 
+/// Classifies a `RetryAttempt`'s `error` text and `reason_code` into a [`RetryStatusClass`]
+/// and optional HTTP status code (`429`, `503`, `500`, `502`, `504`, etc.).
+pub fn classify_retry_attempt(
+    error: Option<&str>,
+    reason_code: u32,
+) -> (RetryStatusClass, Option<u16>) {
+    let lower = error.map_or("", str::trim).to_ascii_lowercase();
+    if lower.contains("context canceled by user")
+        || (lower.contains("stream reading error:") && lower.contains("context canceled"))
+    {
+        return (RetryStatusClass::Canceled, None);
+    }
+    let has_word = |needle: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == needle)
+    };
+    for &(class, status_code, rule_reason, words, substrings) in RETRY_CLASS_RULES {
+        if rule_reason == Some(reason_code)
+            || words.iter().any(|w| has_word(w))
+            || substrings.iter().any(|s| lower.contains(s))
+        {
+            return (class, status_code);
+        }
+    }
     let explicit_http = (400..=599)
         .contains(&reason_code)
         .then_some(reason_code as u16);
     (RetryStatusClass::Other, explicit_http)
 }
 
-fn truncate_error_excerpt(value: Option<String>) -> Option<String> {
-    let trimmed = trim_non_empty(value)?;
+fn trim_opt(value: Option<&str>) -> Option<String> {
+    trimmed_non_empty(value).map(str::to_string)
+}
+
+fn truncate_error_excerpt(value: Option<&str>) -> Option<String> {
+    let trimmed = trim_opt(value)?;
     if trimmed.chars().count() <= MAX_RETRY_ERROR_CHARS {
-        Some(trimmed)
-    } else {
-        let mut out: String = trimmed.chars().take(MAX_RETRY_ERROR_CHARS - 1).collect();
-        out.push('…');
-        Some(out)
+        return Some(trimmed);
     }
+    let mut out: String = trimmed.chars().take(MAX_RETRY_ERROR_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
 }
 
 fn extract_origin_cascade_id(entries: &[ProtoStringMapEntry]) -> Option<String> {
     entries
         .iter()
         .rev()
-        .find_map(|entry| {
-            (entry.key == "cascade_id")
-                .then(|| trimmed_non_empty(Some(&entry.value)))
+        .find_map(|e| {
+            (e.key == "cascade_id")
+                .then(|| trimmed_non_empty(Some(&e.value)))
                 .flatten()
         })
         .map(str::to_string)
@@ -531,25 +535,23 @@ fn extract_origin_cascade_id(entries: &[ProtoStringMapEntry]) -> Option<String> 
 fn decode_retry_attempts(
     retries: Vec<RetryAttempt>,
 ) -> (Vec<UsageAttemptRecord>, Vec<RetryAttemptRecord>) {
-    let mut usages = Vec::new();
-    let mut attempts = Vec::with_capacity(retries.len());
+    let (mut usages, mut attempts) = (Vec::new(), Vec::with_capacity(retries.len()));
     for retry in retries {
         if let Some(usage) = retry.usage {
             usages.push(usage.into_attempt_record());
         }
-        let error = truncate_error_excerpt(retry.error);
+        let error = truncate_error_excerpt(retry.error.as_deref());
         let (status_class, status_code) =
             classify_retry_attempt(error.as_deref(), retry.reason_code);
-        let retry_delay_secs = retry
-            .retry_delay
-            .and_then(|d| d.to_secs())
-            .filter(|d| d.is_finite() && *d >= 0.0);
         attempts.push(RetryAttemptRecord {
             error,
             reason_code: retry.reason_code,
             status_code,
             status_class,
-            retry_delay_secs,
+            retry_delay_secs: retry
+                .retry_delay
+                .and_then(|d| d.to_secs())
+                .filter(|d| d.is_finite() && *d >= 0.0),
         });
     }
     (usages, attempts)
@@ -558,35 +560,10 @@ fn decode_retry_attempts(
 /// Timing and output token metrics extracted from one `gen_metadata` turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct TurnMetrics {
-    /// Resolved total output tokens (`max(f3, f9 + f10)`).
     pub(crate) output_tokens: u64,
-    /// Optional thinking output tokens (`min(output_tokens, f9)`).
     pub(crate) thinking_tokens: Option<u64>,
-    /// Streaming decode duration in seconds (`chat(1).streaming_duration(12)`).
     pub(crate) decode_secs: f64,
-    /// Optional time-to-first-token in seconds (`chat(1).time_to_first_token(11)`).
     pub(crate) ttft_secs: Option<f64>,
-}
-
-/// Single-pass summary extracted from one `gen_metadata.data` Protobuf blob.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct GenMetadataSummary {
-    /// Completed turn timing/output metrics when sanity bounds are satisfied.
-    pub(crate) turn: Option<TurnMetrics>,
-    /// Server-issued `max_context_tokens` when `> 0`.
-    pub(crate) max_context_tokens: Option<u64>,
-    /// Server-estimated `estimated_tokens_used` when `> 0`.
-    pub(crate) estimated_context_tokens: Option<u64>,
-    /// Originating conversation UUID (`chat(1).extra_meta(20)["cascade_id"]`), if present.
-    pub(crate) origin_cascade_id: Option<String>,
-    /// Decoded retry attempts (`chat(1).retries(17)`).
-    pub(crate) retry_attempts: Vec<RetryAttemptRecord>,
-    /// All step indices covered by this generation (`step_indices`, field `2`).
-    pub(crate) step_indices: Vec<u64>,
-    /// Server-reported response model slug (`chat(1).response_model(19)`).
-    pub(crate) response_model: Option<String>,
-    /// Server-reported model display name (`chat(1).model_display_name(21)`).
-    pub(crate) model_display_name: Option<String>,
 }
 
 /// Full generation record decoded from `CortexStepGeneratorMetadata` (`gen_metadata.data`).
@@ -610,6 +587,10 @@ pub struct GenMetadataRecord {
     pub model_cost_usd: Option<f64>,
     /// Optional chat start timestamp seconds (`chat(1).chat_start_metadata(9).created_at(4).seconds(1)`).
     pub chat_start_created_at_secs: Option<i64>,
+    /// Server-issued `max_context_tokens` when `> 0`.
+    pub max_context_tokens: Option<u64>,
+    /// Server-estimated `estimated_tokens_used` when `> 0`.
+    pub estimated_context_tokens: Option<u64>,
     /// Time-to-first-token in seconds (`chat(1).time_to_first_token(11)`), if in `(0, MAX_TTFT_SECS)`.
     pub ttft_secs: Option<f64>,
     /// Streaming decode duration in seconds (`chat(1).streaming_duration(12)`).
@@ -633,10 +614,18 @@ impl GenMetadataRecord {
     /// satisfy the minimum decode duration and [`MAX_TURN_SPEED_TPS`] bounds.
     pub fn decode_speed_tps(&self) -> Option<f64> {
         let secs = self.decode_secs?;
-        if !is_sane_decode_speed(self.output_tokens, secs) {
-            return None;
-        }
-        Some((self.output_tokens as f64) / secs)
+        is_sane_decode_speed(self.output_tokens, secs).then(|| (self.output_tokens as f64) / secs)
+    }
+
+    /// Returns completed turn timing/output metrics when speed sanity bounds are satisfied.
+    pub(crate) fn turn_metrics(&self) -> Option<TurnMetrics> {
+        let decode_secs = self.decode_secs?;
+        is_sane_decode_speed(self.output_tokens, decode_secs).then(|| TurnMetrics {
+            output_tokens: self.output_tokens,
+            thinking_tokens: (self.thinking_tokens > 0).then_some(self.thinking_tokens),
+            decode_secs,
+            ttft_secs: self.ttft_secs,
+        })
     }
 }
 
@@ -671,73 +660,6 @@ pub(crate) fn is_sane_decode_speed(output_tokens: u64, decode_secs: f64) -> bool
     speed.is_finite() && speed > 0.0 && speed < MAX_TURN_SPEED_TPS
 }
 
-fn trim_non_empty(value: Option<String>) -> Option<String> {
-    let raw = value?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else if trimmed.len() == raw.len() {
-        Some(raw)
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Decodes a `gen_metadata.data` Protobuf blob once to extract turn speed/TTFT metrics
-/// and server-reported context window metadata.
-///
-/// Enforces unified speed sanity bounds: `decode_secs >= 0.01`, `output_tokens > 0`,
-/// and `0.0 < output_tokens / decode_secs < 10_000.0`.
-pub(crate) fn extract_gen_metadata_summary(data: &[u8]) -> Option<GenMetadataSummary> {
-    let blob = GenMetadataBlob::decode(data).ok()?;
-    let step_indices = blob.step_indices;
-    let chat = blob.chat_model?;
-    let origin_cascade_id = extract_origin_cascade_id(&chat.extra_meta);
-    let response_model = trim_non_empty(chat.response_model);
-    let model_display_name = trim_non_empty(chat.model_display_name);
-    let (_, retry_attempts) = decode_retry_attempts(chat.retries);
-    let turn = match (
-        chat.usage,
-        chat.streaming_duration.and_then(|d| d.to_secs()),
-    ) {
-        (Some(usage), Some(decode_secs)) => {
-            let (output_tokens, thinking_tokens) = usage.resolved_tokens();
-            is_sane_decode_speed(output_tokens, decode_secs).then(|| TurnMetrics {
-                output_tokens,
-                thinking_tokens: (thinking_tokens > 0).then_some(thinking_tokens),
-                decode_secs,
-                ttft_secs: chat
-                    .time_to_first_token
-                    .and_then(|d| d.to_secs())
-                    .filter(|&t| t > 0.0 && t < MAX_TTFT_SECS),
-            })
-        }
-        _ => None,
-    };
-    let ctx_window = chat
-        .chat_start_metadata
-        .and_then(|start| start.context_window_metadata);
-    let max_context_tokens = ctx_window
-        .as_ref()
-        .map(|cw| cw.max_context_tokens)
-        .filter(|&v| v > 0)
-        .map(|v| v as u64);
-    let estimated_context_tokens = ctx_window
-        .map(|cw| cw.estimated_tokens_used)
-        .filter(|&v| v > 0)
-        .map(|v| v as u64);
-    Some(GenMetadataSummary {
-        turn,
-        max_context_tokens,
-        estimated_context_tokens,
-        origin_cascade_id,
-        retry_attempts,
-        step_indices,
-        response_model,
-        model_display_name,
-    })
-}
-
 /// Minimal step metadata needed for live Orchestrator phase detection (`steps.metadata`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StepPhaseMetadata {
@@ -751,15 +673,17 @@ pub(crate) fn extract_step_phase_metadata(data: &[u8]) -> Option<StepPhaseMetada
     Some(StepPhaseMetadata {
         origin_cascade_id: blob
             .source_trajectory_step_info
-            .and_then(|info| trim_non_empty(info.cascade_id)),
-        tool_name: blob.tool_call.and_then(|tc| trim_non_empty(tc.name)),
+            .and_then(|info| trim_opt(info.cascade_id.as_deref())),
+        tool_name: blob.tool_call.and_then(|tc| trim_opt(tc.name.as_deref())),
     })
 }
 
 /// Extracts `system_message.text` (`114.1`) from `steps.step_payload` for `step_type = 101`.
 pub(crate) fn extract_step_payload_system_text(data: &[u8]) -> Option<String> {
-    let blob = StepPayloadBlob::decode(data).ok()?;
-    blob.system_message.and_then(|sm| trim_non_empty(sm.text))
+    StepPayloadBlob::decode(data)
+        .ok()?
+        .system_message
+        .and_then(|sm| trim_opt(sm.text.as_deref()))
 }
 
 /// Extracts a complete [`GenMetadataRecord`] from `CortexStepGeneratorMetadata` (`gen_metadata.data`).
@@ -781,7 +705,6 @@ pub(crate) fn extract_step_payload_system_text(data: &[u8]) -> Option<String> {
 /// ```
 pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
     let blob = GenMetadataBlob::decode(data).ok()?;
-    let step_indices = blob.step_indices;
     let chat = blob.chat_model?;
     let origin_cascade_id = extract_origin_cascade_id(&chat.extra_meta);
     let usage = chat.usage.map_or_default(ModelUsage::into_attempt_record);
@@ -791,41 +714,40 @@ pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
         chat.model
     };
     let (retry_usages, retry_attempts) = decode_retry_attempts(chat.retries);
-
-    let model_cost_usd = chat
-        .model_cost
-        .map(f64::from)
-        .filter(|&cost| cost.is_finite() && cost > 0.0);
-
-    let chat_start_created_at_secs = chat
-        .chat_start_metadata
-        .and_then(|start| start.created_at)
-        .and_then(|ts| ts.valid_secs());
-
-    let ttft_secs = chat
-        .time_to_first_token
-        .and_then(|d| d.to_secs())
-        .filter(|&t| t > 0.0 && t < MAX_TTFT_SECS);
-
-    let decode_secs = chat
-        .streaming_duration
-        .and_then(|d| d.to_secs())
-        .filter(|&d| d > 0.0);
+    let pos_u64 = |v: i64| u64::try_from(v).ok().filter(|&n| n > 0);
+    let start = chat.chat_start_metadata;
+    let cw = start
+        .as_ref()
+        .and_then(|s| s.context_window_metadata.as_ref());
 
     Some(GenMetadataRecord {
-        step_indices,
+        step_indices: blob.step_indices,
         model_enum,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         cache_write_tokens: usage.cache_write_tokens,
         cache_read_tokens: usage.cache_read_tokens,
         thinking_tokens: usage.thinking_tokens,
-        model_cost_usd,
-        chat_start_created_at_secs,
-        ttft_secs,
-        decode_secs,
-        response_model: trim_non_empty(chat.response_model),
-        model_display_name: trim_non_empty(chat.model_display_name),
+        model_cost_usd: chat
+            .model_cost
+            .map(f64::from)
+            .filter(|&c| c.is_finite() && c > 0.0),
+        chat_start_created_at_secs: start
+            .as_ref()
+            .and_then(|s| s.created_at.as_ref())
+            .and_then(ProtoTimestamp::valid_secs),
+        max_context_tokens: cw.and_then(|c| pos_u64(c.max_context_tokens)),
+        estimated_context_tokens: cw.and_then(|c| pos_u64(c.estimated_tokens_used)),
+        ttft_secs: chat
+            .time_to_first_token
+            .and_then(|d| d.to_secs())
+            .filter(|&t| t > 0.0 && t < MAX_TTFT_SECS),
+        decode_secs: chat
+            .streaming_duration
+            .and_then(|d| d.to_secs())
+            .filter(|&d| d > 0.0),
+        response_model: trim_opt(chat.response_model.as_deref()),
+        model_display_name: trim_opt(chat.model_display_name.as_deref()),
         origin_cascade_id,
         identity: usage.identity,
         retry_usages,
@@ -836,34 +758,30 @@ pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
 /// Extracts [`StepMetadataRecord`] from `CortexStepMetadata` (`steps.metadata`).
 pub fn extract_step_metadata_record(data: &[u8]) -> Option<StepMetadataRecord> {
     let blob = StepMetadataBlob::decode(data).ok()?;
-    let created_at_secs = blob.created_at.and_then(|ts| ts.valid_secs());
-    let secondary_created_at_secs = blob.secondary_created_at.and_then(|ts| ts.valid_secs());
-    let origin_cascade_id = blob
-        .source_trajectory_step_info
-        .and_then(|info| trim_non_empty(info.cascade_id));
     let usage = blob.usage.map(ModelUsage::into_attempt_record);
     let (retry_usages, retry_attempts) = decode_retry_attempts(blob.retries);
-    let (info_model_enum, response_model, model_display_name) = match blob.model_info {
-        Some(info) => (
-            info.model_enum,
-            trim_non_empty(info.response_model),
-            trim_non_empty(info.model_display_name),
-        ),
-        None => (0, None, None),
-    };
-    let usage_model_enum = usage.as_ref().map_or(0, |u| u.model_enum);
-    let model_enum = if info_model_enum != 0 {
-        info_model_enum
+    let (info_enum, response_model, model_display_name) =
+        blob.model_info.map_or((0, None, None), |info| {
+            (
+                info.model_enum,
+                trim_opt(info.response_model.as_deref()),
+                trim_opt(info.model_display_name.as_deref()),
+            )
+        });
+    let model_enum = if info_enum != 0 {
+        info_enum
     } else {
-        usage_model_enum
+        usage.as_ref().map_or(0, |u| u.model_enum)
     };
     Some(StepMetadataRecord {
-        created_at_secs,
-        secondary_created_at_secs,
+        created_at_secs: blob.created_at.and_then(|ts| ts.valid_secs()),
+        secondary_created_at_secs: blob.secondary_created_at.and_then(|ts| ts.valid_secs()),
         model_enum,
         response_model,
         model_display_name,
-        origin_cascade_id,
+        origin_cascade_id: blob
+            .source_trajectory_step_info
+            .and_then(|info| trim_opt(info.cascade_id.as_deref())),
         usage,
         retry_usages,
         retry_attempts,
@@ -1136,182 +1054,210 @@ pub(crate) fn encode_speed_1s_blob(output_tokens: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use RetryStatusClass::*;
+
+    fn id(r: Option<&str>, m: Option<&str>, q: Option<&str>) -> UsageIdentity {
+        UsageIdentity {
+            response_id: r.map(str::to_string),
+            message_id: m.map(str::to_string),
+            request_id: q.map(str::to_string),
+        }
+    }
+
+    fn rspec(err: &str, code: u32, s: i64, ns: i64) -> RetrySpec<'_> {
+        RetrySpec {
+            error: Some(err),
+            reason_code: code,
+            delay_secs: s,
+            delay_nanos: ns,
+            ..Default::default()
+        }
+    }
+
+    fn rrec(
+        err: &str,
+        r: u32,
+        sc: Option<u16>,
+        cls: RetryStatusClass,
+        d: Option<f64>,
+    ) -> RetryAttemptRecord {
+        RetryAttemptRecord {
+            error: Some(err.into()),
+            reason_code: r,
+            status_code: sc,
+            status_class: cls,
+            retry_delay_secs: d,
+        }
+    }
+
+    fn gen_rec(spec: GenBlobSpec<'_>) -> GenMetadataRecord {
+        extract_gen_metadata_record(&encode_gen_blob(spec)).unwrap()
+    }
+
+    fn decode_dur(seconds: i64, nanos: i64) -> Option<f64> {
+        let bytes = ProtoDuration { seconds, nanos }.encode_to_vec();
+        ProtoDuration::decode(&bytes[..]).unwrap().to_secs()
+    }
+
+    fn step_ts(secs: i64) -> Option<i64> {
+        extract_step_metadata_record(&encode_step_meta_blob(secs)).and_then(|r| r.created_at_secs)
+    }
+
+    fn chat_ts(secs: i64) -> Option<i64> {
+        gen_rec(GenBlobSpec {
+            created_at_secs: Some(secs),
+            ..Default::default()
+        })
+        .chat_start_created_at_secs
+    }
+
+    fn assert_cls(msg: &str, cls: RetryStatusClass, code: Option<u16>) {
+        assert_eq!(classify_retry_attempt(Some(msg), 0), (cls, code), "{msg}");
+    }
 
     #[test]
     fn metadata_speed_valid_and_invalid() {
-        let valid = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             output_tok: 100,
             dur_secs: 2,
             ..Default::default()
-        });
-        assert_eq!(
-            extract_gen_metadata_record(&valid).and_then(|r| r.decode_speed_tps()),
-            Some(50.0)
-        );
+        };
+        assert_eq!(gen_rec(spec).decode_speed_tps(), Some(50.0));
         assert_eq!(extract_gen_metadata_record(&[0x0a, 0xff]), None);
         assert_eq!(extract_gen_metadata_record(&[]), None);
     }
 
     #[test]
     fn max_context_tokens_valid_and_invalid() {
-        let valid = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             max_context_tokens: 512_000,
             ..Default::default()
-        });
-        assert_eq!(
-            extract_gen_metadata_summary(&valid).and_then(|s| s.max_context_tokens),
-            Some(512_000)
-        );
-        let zero = encode_gen_blob(GenBlobSpec {
-            max_context_tokens: 0,
-            ..Default::default()
-        });
-        assert_eq!(
-            extract_gen_metadata_summary(&zero).and_then(|s| s.max_context_tokens),
-            None
-        );
-        assert_eq!(extract_gen_metadata_summary(&[]), None);
+        };
+        assert_eq!(gen_rec(spec).max_context_tokens, Some(512_000));
+        assert_eq!(gen_rec(GenBlobSpec::default()).max_context_tokens, None);
+        assert_eq!(extract_gen_metadata_record(&[]), None);
     }
 
     #[test]
     fn turn_metrics_extracts_ttft_and_short_decode() {
-        let blob = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             output_tok: 100,
             ttft_secs: 1,
             dur_secs: 2,
             ..Default::default()
-        });
-        let m = extract_gen_metadata_summary(&blob).unwrap().turn.unwrap();
-        assert_eq!(m.output_tokens, 100);
-        assert_eq!(m.thinking_tokens, None);
-        assert!((m.decode_secs - 2.0).abs() < 1e-9);
-        assert!((m.ttft_secs.unwrap() - 1.0).abs() < 1e-9);
+        };
+        assert_eq!(
+            gen_rec(spec).turn_metrics(),
+            Some(TurnMetrics {
+                output_tokens: 100,
+                thinking_tokens: None,
+                decode_secs: 2.0,
+                ttft_secs: Some(1.0)
+            })
+        );
     }
 
     #[test]
     fn turn_metrics_extracts_thinking_tokens() {
-        let blob = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             output_tok: 350,
             thinking_tok: 250,
             dur_secs: 2,
             ..Default::default()
-        });
-        let m = extract_gen_metadata_summary(&blob).unwrap().turn.unwrap();
-        assert_eq!(m.output_tokens, 350);
-        assert_eq!(m.thinking_tokens, Some(250));
-        assert!((m.decode_secs - 2.0).abs() < 1e-9);
+        };
+        assert_eq!(
+            gen_rec(spec).turn_metrics(),
+            Some(TurnMetrics {
+                output_tokens: 350,
+                thinking_tokens: Some(250),
+                decode_secs: 2.0,
+                ttft_secs: None
+            })
+        );
     }
 
     #[test]
     fn resolved_output_uses_max_of_f3_and_f9_plus_f10() {
-        let split_only = encode_gen_blob(GenBlobSpec {
-            output_tok: 0,
+        let split = encode_gen_blob(GenBlobSpec {
             thinking_tok: 40,
             resp_out_tok: 60,
             dur_secs: 2,
             ..Default::default()
         });
-        let summary = extract_gen_metadata_summary(&split_only)
-            .unwrap()
-            .turn
-            .unwrap();
-        assert_eq!(summary.output_tokens, 100);
-        assert_eq!(summary.thinking_tokens, Some(40));
+        let r = extract_gen_metadata_record(&split).unwrap();
+        let t = r.turn_metrics().unwrap();
+        assert_eq!((t.output_tokens, t.thinking_tokens), (100, Some(40)));
+        assert_eq!(
+            (r.output_tokens, r.thinking_tokens, r.decode_speed_tps()),
+            (100, 40, Some(50.0))
+        );
 
-        let rec = extract_gen_metadata_record(&split_only).unwrap();
-        assert_eq!(rec.output_tokens, 100);
-        assert_eq!(rec.thinking_tokens, 40);
-        assert_eq!(rec.decode_speed_tps(), Some(50.0));
-
-        let larger_f3 = encode_gen_blob(GenBlobSpec {
+        let r2 = gen_rec(GenBlobSpec {
             output_tok: 150,
             thinking_tok: 40,
             resp_out_tok: 60,
             dur_secs: 2,
             ..Default::default()
         });
-        let rec_larger = extract_gen_metadata_record(&larger_f3).unwrap();
-        assert_eq!(rec_larger.output_tokens, 150);
-        assert_eq!(rec_larger.thinking_tokens, 40);
+        assert_eq!((r2.output_tokens, r2.thinking_tokens), (150, 40));
     }
 
     #[test]
     fn estimated_context_tokens_valid_and_invalid() {
-        let valid = encode_gen_blob(GenBlobSpec {
+        let spec = GenBlobSpec {
             estimated_context_tokens: 64_000,
             max_context_tokens: 512_000,
             ..Default::default()
-        });
-        let summary = extract_gen_metadata_summary(&valid).unwrap();
-        assert_eq!(summary.estimated_context_tokens, Some(64_000));
-        assert_eq!(summary.max_context_tokens, Some(512_000));
-        assert_eq!(summary.turn, None);
-
-        let zero = encode_gen_blob(GenBlobSpec {
-            estimated_context_tokens: 0,
-            ..Default::default()
-        });
+        };
+        let rec = gen_rec(spec);
         assert_eq!(
-            extract_gen_metadata_summary(&zero).and_then(|s| s.estimated_context_tokens),
+            (rec.estimated_context_tokens, rec.max_context_tokens),
+            (Some(64_000), Some(512_000))
+        );
+        assert_eq!(
+            gen_rec(GenBlobSpec::default()).estimated_context_tokens,
             None
         );
-        assert_eq!(extract_gen_metadata_summary(&[]), None);
+        assert_eq!(extract_gen_metadata_record(&[]), None);
     }
 
     #[test]
     fn unified_speed_sanity_bounds() {
-        // decode_secs = 0.005s (5_000_000 nanos) -> rejected (< 0.01s)
-        let too_short = encode_gen_blob(GenBlobSpec {
+        // decode_secs = 0.005s -> rejected (< 0.01s)
+        let short = encode_gen_blob(GenBlobSpec {
             output_tok: 10,
             dur_nanos: 5_000_000,
             ..Default::default()
         });
-        assert_eq!(
-            extract_gen_metadata_summary(&too_short).and_then(|s| s.turn),
-            None
-        );
-        assert_eq!(
-            extract_gen_metadata_record(&too_short).and_then(|r| r.decode_speed_tps()),
-            None
-        );
+        let short_rec = extract_gen_metadata_record(&short).unwrap();
+        assert_eq!(short_rec.turn_metrics(), None);
+        assert_eq!(short_rec.decode_speed_tps(), None);
 
-        // decode_secs = 0.05s (50_000_000 nanos) -> accepted (10 / 0.05 = 200.0 tok/s)
-        let fast_50ms = encode_gen_blob(GenBlobSpec {
+        // decode_secs = 0.05s -> accepted (10 / 0.05 = 200.0 tok/s)
+        let sp50 = gen_rec(GenBlobSpec {
             output_tok: 10,
             dur_nanos: 50_000_000,
             ..Default::default()
-        });
-        assert!(
-            (extract_gen_metadata_record(&fast_50ms)
-                .and_then(|r| r.decode_speed_tps())
-                .unwrap()
-                - 200.0)
-                .abs()
-                < 1e-6
-        );
+        })
+        .decode_speed_tps()
+        .unwrap();
+        assert!((sp50 - 200.0).abs() < 1e-6);
 
-        // output = 1000, decode_secs = 1s -> 1000.0 tok/s -> accepted (< 10_000.0)
-        let fast_1000 = encode_speed_1s_blob(1_000);
+        // 1000 in 1s -> accepted (< 10_000.0); 10_000 in 1s -> rejected (>= 10_000.0)
         assert_eq!(
-            extract_gen_metadata_record(&fast_1000).and_then(|r| r.decode_speed_tps()),
+            extract_gen_metadata_record(&encode_speed_1s_blob(1_000))
+                .unwrap()
+                .decode_speed_tps(),
             Some(1000.0)
         );
-
-        // output = 10_000, decode_secs = 1s -> 10_000.0 tok/s -> rejected (>= 10_000.0)
-        let too_fast = encode_speed_1s_blob(10_000);
-        assert_eq!(
-            extract_gen_metadata_summary(&too_fast).and_then(|s| s.turn),
-            None
-        );
-        assert_eq!(
-            extract_gen_metadata_record(&too_fast).and_then(|r| r.decode_speed_tps()),
-            None
-        );
+        let fast = extract_gen_metadata_record(&encode_speed_1s_blob(10_000)).unwrap();
+        assert_eq!(fast.turn_metrics(), None);
+        assert_eq!(fast.decode_speed_tps(), None);
     }
 
     #[test]
     fn gen_metadata_record_decodes_full_schema_and_packed_or_unpacked_steps() {
-        let root_packed = encode_gen_blob(GenBlobSpec {
+        let rec = gen_rec(GenBlobSpec {
             step_indices: vec![7, 8],
             model_enum: 1526,
             resp_model: Some("model-alpha-v1"),
@@ -1326,38 +1272,36 @@ mod tests {
             dur_secs: 2,
             ..Default::default()
         });
-
-        let rec = extract_gen_metadata_record(&root_packed).unwrap();
-        assert_eq!(rec.step_indices, vec![7, 8]);
-        assert_eq!(rec.model_enum, 1526);
-        assert_eq!(rec.input_tokens, 12_000);
-        assert_eq!(rec.output_tokens, 600);
-        assert_eq!(rec.cache_write_tokens, 250);
-        assert_eq!(rec.cache_read_tokens, 48_000);
-        assert_eq!(rec.thinking_tokens, 400);
-        assert!((rec.model_cost_usd.unwrap() - 0.0425).abs() < 1e-6);
-        assert!((rec.ttft_secs.unwrap() - 0.5).abs() < 1e-6);
-        assert!((rec.decode_secs.unwrap() - 2.0).abs() < 1e-6);
-        assert!((rec.decode_speed_tps().unwrap() - 300.0).abs() < 1e-6);
-        assert_eq!(rec.response_model.as_deref(), Some("model-alpha-v1"));
         assert_eq!(
-            rec.model_display_name.as_deref(),
-            Some("Model Alpha (Medium)")
+            rec,
+            GenMetadataRecord {
+                step_indices: vec![7, 8],
+                model_enum: 1526,
+                input_tokens: 12_000,
+                output_tokens: 600,
+                cache_write_tokens: 250,
+                cache_read_tokens: 48_000,
+                thinking_tokens: 400,
+                model_cost_usd: Some(f64::from(0.0425_f32)),
+                ttft_secs: Some(0.5),
+                decode_secs: Some(2.0),
+                response_model: Some("model-alpha-v1".into()),
+                model_display_name: Some("Model Alpha (Medium)".into()),
+                ..Default::default()
+            }
         );
         assert!(rec.identity.is_empty());
-        assert_eq!(rec.retry_usages, Vec::new());
+        assert!((rec.decode_speed_tps().unwrap() - 300.0).abs() < 1e-6);
 
         // Wire-compatibility: unpacked repeated step_indices = [14, 15] (prost emits packed by default).
-        // chat(1) -> { model(3)=1 }, step_indices(2)=14, step_indices(2)=15
-        let root_unpacked: &[u8] = &[0x0a, 0x02, 0x18, 0x01, 0x10, 0x0e, 0x10, 0x0f];
-        let rec_unpacked = extract_gen_metadata_record(root_unpacked).unwrap();
-        assert_eq!(rec_unpacked.step_indices, vec![14, 15]);
-        assert_eq!(rec_unpacked.model_enum, 1);
+        let unp =
+            extract_gen_metadata_record(&[0x0a, 0x02, 0x18, 0x01, 0x10, 0x0e, 0x10, 0x0f]).unwrap();
+        assert_eq!((unp.step_indices, unp.model_enum), (vec![14, 15], 1));
     }
 
     #[test]
     fn gen_metadata_decodes_usage_model_enum_identities_and_f17_retries() {
-        let blob = encode_gen_blob(GenBlobSpec {
+        let rec = gen_rec(GenBlobSpec {
             step_indices: vec![3, 4],
             model_enum: 1500,
             usage_model_enum: 1669,
@@ -1371,7 +1315,6 @@ mod tests {
             retries: vec![UsageSpec {
                 model_enum: 1418,
                 input_tok: 2_000,
-                output_tok: 0,
                 thinking_tok: 30,
                 resp_out_tok: 50,
                 response_id: Some("resp-retry-11"),
@@ -1381,38 +1324,33 @@ mod tests {
             dur_secs: 2,
             ..Default::default()
         });
-
-        let rec = extract_gen_metadata_record(&blob).unwrap();
         assert_eq!(rec.model_enum, 1669);
-        assert_eq!(rec.identity.response_id.as_deref(), Some("resp-main-11"));
-        assert_eq!(rec.identity.message_id, None);
-        assert_eq!(rec.identity.request_id.as_deref(), Some("call-main-7"));
-        assert!(!rec.identity.is_empty());
-        assert_eq!(rec.retry_usages.len(), 1);
-        assert_eq!(rec.retry_usages[0].model_enum, 1418);
-        assert_eq!(rec.retry_usages[0].input_tokens, 2_000);
-        assert_eq!(rec.retry_usages[0].output_tokens, 80);
-        assert_eq!(rec.retry_usages[0].thinking_tokens, 30);
         assert_eq!(
-            rec.retry_usages[0].identity.response_id.as_deref(),
-            Some("resp-retry-11")
+            rec.identity,
+            id(Some("resp-main-11"), None, Some("call-main-7"))
         );
+        assert!(!rec.identity.is_empty());
         assert_eq!(
-            rec.retry_usages[0].identity.message_id.as_deref(),
-            Some("msg-retry-12")
+            rec.retry_usages,
+            vec![UsageAttemptRecord {
+                model_enum: 1418,
+                input_tokens: 2_000,
+                output_tokens: 80,
+                thinking_tokens: 30,
+                identity: id(Some("resp-retry-11"), Some("msg-retry-12"), None),
+                ..Default::default()
+            }]
         );
     }
 
     #[test]
     fn step_metadata_decodes_f1_f8_f9_f24_f28_and_trajectory_f2() {
         let step_blob = encode_step_blob(StepBlobSpec {
-            created_at_secs: None,
             secondary_created_at_secs: Some(1_795_000_050),
             usage: Some(UsageSpec {
                 model_enum: 1669,
                 input_tok: 8_000,
                 cache_read_tok: 12_000,
-                output_tok: 0,
                 thinking_tok: 25,
                 resp_out_tok: 75,
                 response_id: Some("step-id-11"),
@@ -1431,281 +1369,142 @@ mod tests {
             }],
             ..Default::default()
         });
-
-        let step = extract_step_metadata_record(&step_blob).unwrap();
-        assert_eq!(step.created_at_secs, None);
-        assert_eq!(step.secondary_created_at_secs, Some(1_795_000_050));
-        assert_eq!(step.model_enum, 1669);
         assert_eq!(
-            step.model_display_name.as_deref(),
-            Some("Gemini 4 Hydrogen (Orchestrator)")
+            extract_step_metadata_record(&step_blob).unwrap(),
+            StepMetadataRecord {
+                secondary_created_at_secs: Some(1_795_000_050),
+                model_enum: 1669,
+                model_display_name: Some("Gemini 4 Hydrogen (Orchestrator)".into()),
+                response_model: Some("gemini-flash-worker-agy".into()),
+                usage: Some(UsageAttemptRecord {
+                    model_enum: 1669,
+                    input_tokens: 8_000,
+                    cache_read_tokens: 12_000,
+                    output_tokens: 100,
+                    thinking_tokens: 25,
+                    identity: id(Some("step-id-11"), None, Some("step-id-7")),
+                    ..Default::default()
+                }),
+                retry_usages: vec![UsageAttemptRecord {
+                    model_enum: 1418,
+                    input_tokens: 1_500,
+                    output_tokens: 40,
+                    identity: id(None, Some("step-retry-12"), None),
+                    ..Default::default()
+                }],
+                retry_attempts: vec![RetryAttemptRecord::default()],
+                ..Default::default()
+            }
         );
+        let t_ok = encode_trajectory_meta_blob(1_795_000_000);
+        let t_oob = encode_trajectory_meta_blob(253_402_300_800);
         assert_eq!(
-            step.response_model.as_deref(),
-            Some("gemini-flash-worker-agy")
-        );
-        let usage = step.usage.unwrap();
-        assert_eq!(usage.input_tokens, 8_000);
-        assert_eq!(usage.cache_read_tokens, 12_000);
-        assert_eq!(usage.output_tokens, 100);
-        assert_eq!(usage.thinking_tokens, 25);
-        assert_eq!(usage.identity.response_id.as_deref(), Some("step-id-11"));
-        assert_eq!(usage.identity.request_id.as_deref(), Some("step-id-7"));
-        assert_eq!(step.retry_usages.len(), 1);
-        assert_eq!(step.retry_usages[0].model_enum, 1418);
-        assert_eq!(step.retry_usages[0].output_tokens, 40);
-        assert_eq!(
-            step.retry_usages[0].identity.message_id.as_deref(),
-            Some("step-retry-12")
-        );
-
-        let traj_valid = encode_trajectory_meta_blob(1_795_000_000);
-        assert_eq!(
-            extract_trajectory_created_at_secs(&traj_valid),
+            extract_trajectory_created_at_secs(&t_ok),
             Some(1_795_000_000)
         );
-        let traj_oob = encode_trajectory_meta_blob(253_402_300_800);
-        assert_eq!(extract_trajectory_created_at_secs(&traj_oob), None);
+        assert_eq!(extract_trajectory_created_at_secs(&t_oob), None);
     }
 
     #[test]
     fn step_created_at_secs_rejects_out_of_range_years() {
-        assert_eq!(
-            extract_step_metadata_record(&encode_step_meta_blob(-62_135_596_800))
-                .and_then(|r| r.created_at_secs),
-            Some(-62_135_596_800)
-        );
-        assert_eq!(
-            extract_step_metadata_record(&encode_step_meta_blob(253_402_300_799))
-                .and_then(|r| r.created_at_secs),
-            Some(253_402_300_799)
-        );
-        assert_eq!(
-            extract_step_metadata_record(&encode_step_meta_blob(-62_135_596_801))
-                .and_then(|r| r.created_at_secs),
-            None
-        );
-        assert_eq!(
-            extract_step_metadata_record(&encode_step_meta_blob(253_402_300_800))
-                .and_then(|r| r.created_at_secs),
-            None
-        );
+        assert_eq!(step_ts(-62_135_596_800), Some(-62_135_596_800));
+        assert_eq!(step_ts(253_402_300_799), Some(253_402_300_799));
+        assert_eq!(step_ts(-62_135_596_801), None);
+        assert_eq!(step_ts(253_402_300_800), None);
     }
 
     #[test]
     fn duration_rejects_negative_seconds_and_invalid_nanos() {
-        let neg_secs = ProtoDuration {
-            seconds: -1,
-            nanos: 0,
-        }
-        .encode_to_vec();
+        assert_eq!(decode_dur(-1, 0), None);
+        assert_eq!(decode_dur(1, -1), None);
+        assert_eq!(decode_dur(1, 1_000_000_000), None);
         assert_eq!(
-            ProtoDuration::decode(&neg_secs[..]).unwrap().to_secs(),
-            None
-        );
-
-        let neg_nanos = ProtoDuration {
-            seconds: 1,
-            nanos: -1,
-        }
-        .encode_to_vec();
-        assert_eq!(
-            ProtoDuration::decode(&neg_nanos[..]).unwrap().to_secs(),
-            None
-        );
-
-        let huge_nanos = ProtoDuration {
-            seconds: 1,
-            nanos: 1_000_000_000,
-        }
-        .encode_to_vec();
-        assert_eq!(
-            ProtoDuration::decode(&huge_nanos[..]).unwrap().to_secs(),
-            None
-        );
-
-        let root = encode_gen_blob(GenBlobSpec {
-            dur_secs: -1,
-            ..Default::default()
-        });
-        assert_eq!(
-            extract_gen_metadata_record(&root).unwrap().decode_secs,
+            gen_rec(GenBlobSpec {
+                dur_secs: -1,
+                ..Default::default()
+            })
+            .decode_secs,
             None
         );
     }
 
     #[test]
     fn chat_start_created_at_rejects_out_of_range_timestamps() {
-        let decode_chat_start = |secs: i64| -> Option<i64> {
-            let root = encode_gen_blob(GenBlobSpec {
-                created_at_secs: Some(secs),
-                ..Default::default()
-            });
-            extract_gen_metadata_record(&root)
-                .unwrap()
-                .chat_start_created_at_secs
-        };
-
-        assert_eq!(decode_chat_start(1_763_400_000), Some(1_763_400_000));
-        assert_eq!(decode_chat_start(-62_135_596_801), None);
-        assert_eq!(decode_chat_start(253_402_300_800), None);
+        assert_eq!(chat_ts(1_763_400_000), Some(1_763_400_000));
+        assert_eq!(chat_ts(-62_135_596_801), None);
+        assert_eq!(chat_ts(253_402_300_800), None);
     }
 
     #[test]
     fn decodes_origin_cascade_ids_and_retry_error_classifications() {
+        let a_up = "AAAA1111-1111-4111-8111-111111111111";
+        let a_lo = "aaaa1111-1111-4111-8111-111111111111";
+        let b_lo = "bbbb2222-2222-4222-8222-222222222222";
+        let e0 = "API error (attempt 1): HTTP 429 RESOURCE_EXHAUSTED";
+        let e1 = "No capacity available, overloaded";
+        let e2 = "HTTP 502 BAD_GATEWAY";
+        let e3 = "stream idle timeout";
+        let e4 = "context canceled by user";
+
         let gen_blob = encode_gen_blob(GenBlobSpec {
             step_indices: vec![10],
             origin_cascade_id: Some("  AAAA1111-1111-4111-8111-111111111111  "),
             output_tok: 200,
             dur_secs: 2,
             retry_records: vec![
-                RetrySpec {
-                    error: Some("API error (attempt 1): HTTP 429 RESOURCE_EXHAUSTED"),
-                    reason_code: 429,
-                    delay_secs: 1,
-                    delay_nanos: 500_000_000,
-                    ..Default::default()
-                },
-                RetrySpec {
-                    error: Some("No capacity available, overloaded"),
-                    reason_code: 0,
-                    delay_secs: 2,
-                    delay_nanos: 0,
-                    ..Default::default()
-                },
-                RetrySpec {
-                    error: Some("HTTP 502 BAD_GATEWAY"),
-                    reason_code: 0,
-                    delay_secs: 0,
-                    delay_nanos: 500_000_000,
-                    ..Default::default()
-                },
-                RetrySpec {
-                    error: Some("stream idle timeout"),
-                    reason_code: 0,
-                    delay_secs: 3,
-                    delay_nanos: 0,
-                    ..Default::default()
-                },
-                RetrySpec {
-                    error: Some("context canceled by user"),
-                    reason_code: 0,
-                    ..Default::default()
-                },
+                rspec(e0, 429, 1, 500_000_000),
+                rspec(e1, 0, 2, 0),
+                rspec(e2, 0, 0, 500_000_000),
+                rspec(e3, 0, 3, 0),
+                rspec(e4, 0, 0, 0),
             ],
             ..Default::default()
         });
+        let expected = vec![
+            rrec(e0, 429, Some(429), RateLimit429, Some(1.5)),
+            rrec(e1, 0, Some(503), Capacity503, Some(2.0)),
+            rrec(e2, 0, Some(502), Upstream5xx, Some(0.5)),
+            rrec(e3, 0, None, Timeout, Some(3.0)),
+            rrec(e4, 0, None, Canceled, None),
+        ];
 
         let rec = extract_gen_metadata_record(&gen_blob).unwrap();
-        assert_eq!(
-            rec.origin_cascade_id.as_deref(),
-            Some("AAAA1111-1111-4111-8111-111111111111")
-        );
-        assert_eq!(rec.retry_attempts.len(), 5);
-        assert_eq!(
-            rec.retry_attempts[0].status_class,
-            RetryStatusClass::RateLimit429
-        );
-        assert_eq!(rec.retry_attempts[0].status_code, Some(429));
-        assert!((rec.retry_attempts[0].retry_delay_secs.unwrap() - 1.5).abs() < 1e-6);
-        assert!(rec.retry_attempts[0].is_anomaly());
-
-        assert_eq!(
-            rec.retry_attempts[1].status_class,
-            RetryStatusClass::Capacity503
-        );
-        assert_eq!(rec.retry_attempts[1].status_code, Some(503));
-        assert!((rec.retry_attempts[1].retry_delay_secs.unwrap() - 2.0).abs() < 1e-6);
-
-        assert_eq!(
-            rec.retry_attempts[2].status_class,
-            RetryStatusClass::Upstream5xx
-        );
-        assert_eq!(rec.retry_attempts[2].status_code, Some(502));
-        assert!((rec.retry_attempts[2].retry_delay_secs.unwrap() - 0.5).abs() < 1e-6);
-
-        assert_eq!(
-            rec.retry_attempts[3].status_class,
-            RetryStatusClass::Timeout
-        );
-        assert_eq!(rec.retry_attempts[3].status_code, None);
-        assert!((rec.retry_attempts[3].retry_delay_secs.unwrap() - 3.0).abs() < 1e-6);
-
-        assert_eq!(
-            rec.retry_attempts[4].status_class,
-            RetryStatusClass::Canceled
-        );
-        assert!(!rec.retry_attempts[4].is_anomaly());
-
-        let summary = extract_gen_metadata_summary(&gen_blob).unwrap();
-        assert_eq!(
-            summary.origin_cascade_id.as_deref(),
-            Some("AAAA1111-1111-4111-8111-111111111111")
-        );
-        assert_eq!(summary.retry_attempts.len(), 5);
+        assert_eq!(rec.origin_cascade_id.as_deref(), Some(a_up));
+        assert_eq!(rec.retry_attempts, expected);
+        assert!(rec.retry_attempts[0].is_anomaly() && !rec.retry_attempts[4].is_anomaly());
 
         let step_blob = encode_step_blob(StepBlobSpec {
             created_at_secs: Some(1_795_000_000),
-            origin_cascade_id: Some("bbbb2222-2222-4222-8222-222222222222"),
-            retry_records: vec![RetrySpec {
-                error: Some("504 Gateway Timeout"),
-                reason_code: 504,
-                delay_secs: 4,
-                delay_nanos: 0,
-                ..Default::default()
-            }],
+            origin_cascade_id: Some(b_lo),
+            retry_records: vec![rspec("504 Gateway Timeout", 504, 4, 0)],
             ..Default::default()
         });
         let step = extract_step_metadata_record(&step_blob).unwrap();
-        assert_eq!(
-            step.origin_cascade_id.as_deref(),
-            Some("bbbb2222-2222-4222-8222-222222222222")
-        );
-        assert_eq!(step.retry_attempts.len(), 1);
-        assert_eq!(
-            step.retry_attempts[0].status_class,
-            RetryStatusClass::Upstream5xx
-        );
-        assert_eq!(step.retry_attempts[0].status_code, Some(504));
-        assert!((step.retry_attempts[0].retry_delay_secs.unwrap() - 4.0).abs() < 1e-6);
+        assert_eq!(step.origin_cascade_id.as_deref(), Some(b_lo));
+        let exp_step = vec![rrec(
+            "504 Gateway Timeout",
+            504,
+            Some(504),
+            Upstream5xx,
+            Some(4.0),
+        )];
+        assert_eq!(step.retry_attempts, exp_step);
 
-        assert_eq!(
-            classify_retry_attempt(Some("HTTP 500 Internal Server Error"), 0),
-            (RetryStatusClass::Upstream5xx, Some(500))
+        assert_cls("HTTP 500 Internal Server Error", Upstream5xx, Some(500));
+        assert_cls("rate-limit exceeded", RateLimit429, Some(429));
+        assert_cls("5-hour usage limit reached", RateLimit429, Some(429));
+        assert_cls(
+            "Organization prepaid AI credits are empty",
+            RateLimit429,
+            Some(429),
         );
-        assert_eq!(
-            classify_retry_attempt(Some("rate-limit exceeded"), 0),
-            (RetryStatusClass::RateLimit429, Some(429))
+        assert_cls(
+            "Your organization's prepaid balance is insufficient",
+            RateLimit429,
+            Some(429),
         );
-        assert_eq!(
-            classify_retry_attempt(Some("5-hour usage limit reached"), 0),
-            (RetryStatusClass::RateLimit429, Some(429)),
-            "AGY 1.5.25 5-hour usage limit error must classify as RateLimit429"
-        );
-        assert_eq!(
-            classify_retry_attempt(Some("Organization prepaid AI credits are empty"), 0),
-            (RetryStatusClass::RateLimit429, Some(429)),
-            "AGY 1.5.17/1.5.25 empty org prepaid credits error must classify as RateLimit429"
-        );
-        assert_eq!(
-            classify_retry_attempt(
-                Some("Your organization's prepaid balance is insufficient"),
-                0
-            ),
-            (RetryStatusClass::RateLimit429, Some(429)),
-            "AGY 1.5.25 insufficient org prepaid balance error must classify as RateLimit429"
-        );
-        assert!(!is_foreign_cascade_id(
-            Some("AAAA1111-1111-4111-8111-111111111111"),
-            Some("aaaa1111-1111-4111-8111-111111111111")
-        ));
-        assert!(is_foreign_cascade_id(
-            Some("bbbb2222-2222-4222-8222-222222222222"),
-            Some("aaaa1111-1111-4111-8111-111111111111")
-        ));
-        assert!(!is_foreign_cascade_id(
-            None,
-            Some("aaaa1111-1111-4111-8111-111111111111")
-        ));
+        assert!(!is_foreign_cascade_id(Some(a_up), Some(a_lo)));
+        assert!(is_foreign_cascade_id(Some(b_lo), Some(a_lo)));
+        assert!(!is_foreign_cascade_id(None, Some(a_lo)));
     }
 }

@@ -1,15 +1,16 @@
 //! Model token pricing catalog (TTL-cached `models.dev` rates).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::sys::fmt::{sanitize_inline_text, tokenize_alnum_lower};
 use crate::sys::fs::{
@@ -30,12 +31,20 @@ const MODELS_DEV_ERR_FILE: &str = "models_dev_pricing.err";
 const MAX_PRICING_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Metadata-only change fingerprint for `models_dev_pricing.json`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub(crate) struct PricingFileFingerprint {
+    #[prost(bool, tag = "1")]
     pub(crate) exists: bool,
+    #[prost(int64, tag = "2")]
     pub(crate) mtime_secs: i64,
+    #[prost(uint32, tag = "3")]
     pub(crate) mtime_nanos: u32,
+    #[prost(uint64, tag = "4")]
     pub(crate) size_bytes: u64,
+}
+
+fn is_within_ttl(ts_secs: u64, now_unix_secs: u64, ttl_secs: u64) -> bool {
+    now_unix_secs.saturating_sub(ts_secs) < ttl_secs
 }
 
 /// Computes a metadata-only fingerprint for `models_dev_pricing.json` without reading or parsing it,
@@ -60,12 +69,23 @@ pub(crate) fn pricing_cache_fingerprint(cache_dir: Option<&Path>) -> PricingFile
 pub(crate) fn is_pricing_fingerprint_fresh(fp: PricingFileFingerprint, now_unix_secs: u64) -> bool {
     fp.exists
         && fp.mtime_secs >= 0
-        && now_unix_secs.saturating_sub(fp.mtime_secs as u64) < DEFAULT_PRICING_TTL_SECS
+        && is_within_ttl(
+            fp.mtime_secs as u64,
+            now_unix_secs,
+            DEFAULT_PRICING_TTL_SECS,
+        )
 }
 
 fn is_safe_pricing_cache_dir(cache_dir: &Path) -> bool {
     is_safe_cache_target(&cache_dir.join(MODELS_DEV_CACHE_FILE))
         && is_safe_cache_target(&cache_dir.join(MODELS_DEV_ERR_FILE))
+}
+
+fn trigger_background_sync_if_allowed(cache_dir: &Path, now_unix_secs: u64, spawn: impl FnOnce()) {
+    if is_safe_pricing_cache_dir(cache_dir) && !is_in_retry_cooldown(cache_dir, now_unix_secs) {
+        record_retry_cooldown(cache_dir, now_unix_secs);
+        spawn();
+    }
 }
 
 fn maybe_spawn_pricing_sync_if_stale_with<F>(cache_dir: Option<&Path>, now_unix_secs: u64, spawn: F)
@@ -75,14 +95,8 @@ where
     let Some(dir) = cache_dir else {
         return;
     };
-    if !is_safe_pricing_cache_dir(dir) {
-        return;
-    }
-    let fp = pricing_cache_fingerprint(Some(dir));
-    if !is_pricing_fingerprint_fresh(fp, now_unix_secs) && !is_in_retry_cooldown(dir, now_unix_secs)
-    {
-        record_retry_cooldown(dir, now_unix_secs);
-        spawn();
+    if !is_pricing_fingerprint_fresh(pricing_cache_fingerprint(Some(dir)), now_unix_secs) {
+        trigger_background_sync_if_allowed(dir, now_unix_secs, spawn);
     }
 }
 
@@ -103,40 +117,51 @@ pub enum SyncMode {
     SpawnIfStale,
 }
 
+/// Per-million-token USD pricing rates shared by base models and context-length tiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct TokenRates {
+    #[serde(rename = "input_per_mtok")]
+    input: f64,
+    #[serde(rename = "cache_read_per_mtok")]
+    cache_read: f64,
+    #[serde(rename = "cache_write_per_mtok")]
+    cache_write: f64,
+    #[serde(rename = "output_per_mtok")]
+    output: f64,
+}
+
+impl TokenRates {
+    fn is_valid(self) -> bool {
+        [self.input, self.cache_read, self.cache_write, self.output]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+    }
+
+    fn cost_usd(self, input: u64, cache_read: u64, cache_write: u64, output: u64) -> Option<f64> {
+        let cost = ((input as f64) * self.input
+            + (cache_read as f64) * self.cache_read
+            + (cache_write as f64) * self.cache_write
+            + (output as f64) * self.output)
+            / 1_000_000.0;
+        cost.is_finite().then(|| round_usd_6(cost))
+    }
+}
+
 /// Context-length pricing tier overriding base rates above `min_context_tokens`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 struct ContextPricingTier {
     /// Strict lower bound (`prompt_context_tokens > min_context_tokens`) for activating this tier.
     min_context_tokens: u64,
-    /// USD per 1M uncached input tokens in this tier.
-    #[serde(default)]
-    input_per_mtok: f64,
-    /// USD per 1M prompt cache read tokens in this tier.
-    #[serde(default)]
-    cache_read_per_mtok: f64,
-    /// USD per 1M prompt cache write tokens in this tier.
-    #[serde(default)]
-    cache_write_per_mtok: f64,
-    /// USD per 1M output tokens in this tier.
-    #[serde(default)]
-    output_per_mtok: f64,
+    #[serde(flatten)]
+    rates: TokenRates,
 }
 
 /// Per-million-token pricing rates supplied by `models.dev`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(in crate::stats) struct ModelPricingRate {
-    /// USD per 1M uncached input tokens.
-    #[serde(default)]
-    input_per_mtok: f64,
-    /// USD per 1M prompt cache read tokens.
-    #[serde(default)]
-    cache_read_per_mtok: f64,
-    /// USD per 1M prompt cache write tokens.
-    #[serde(default)]
-    cache_write_per_mtok: f64,
-    /// USD per 1M output tokens.
-    #[serde(default)]
-    output_per_mtok: f64,
+struct ModelPricingRate {
+    #[serde(flatten)]
+    rates: TokenRates,
     /// Optional context-length pricing tiers sorted ascending by `min_context_tokens`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     context_tiers: Vec<ContextPricingTier>,
@@ -150,23 +175,8 @@ struct CachedPricingFile {
     models: BTreeMap<String, ModelPricingRate>,
 }
 
-/// Diagnostic summary of the local pricing cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PricingCacheStatus {
-    /// Path to `models_dev_pricing.json`.
-    cache_path: PathBuf,
-    /// Number of cached `models.dev` entries (`0` if missing).
-    cached_models: usize,
-    /// Unix timestamp when cache was last fetched, if present.
-    fetched_at: Option<u64>,
-    /// Whether the cache exists and is within `ttl_secs` at `now_unix_secs`.
-    fresh: bool,
-    /// Configured TTL in seconds.
-    ttl_secs: u64,
-}
-
 impl ModelPricingRate {
-    pub(in crate::stats) fn estimate_cost_usd(
+    fn estimate_cost_usd(
         &self,
         input_tokens: u64,
         cache_read_tokens: u64,
@@ -176,30 +186,17 @@ impl ModelPricingRate {
         let prompt_context_tokens = input_tokens
             .saturating_add(cache_read_tokens)
             .saturating_add(cache_write_tokens);
-        let active_tier = self
+        let rates = self
             .context_tiers
             .iter()
-            .rfind(|tier| prompt_context_tokens > tier.min_context_tokens);
-        let (input_rate, cache_read_rate, cache_write_rate, output_rate) = match active_tier {
-            Some(tier) => (
-                tier.input_per_mtok,
-                tier.cache_read_per_mtok,
-                tier.cache_write_per_mtok,
-                tier.output_per_mtok,
-            ),
-            None => (
-                self.input_per_mtok,
-                self.cache_read_per_mtok,
-                self.cache_write_per_mtok,
-                self.output_per_mtok,
-            ),
-        };
-        let cost = ((input_tokens as f64) * input_rate
-            + (cache_read_tokens as f64) * cache_read_rate
-            + (cache_write_tokens as f64) * cache_write_rate
-            + (output_tokens as f64) * output_rate)
-            / 1_000_000.0;
-        cost.is_finite().then(|| round_usd_6(cost))
+            .rfind(|tier| prompt_context_tokens > tier.min_context_tokens)
+            .map_or(self.rates, |tier| tier.rates);
+        rates.cost_usd(
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+        )
     }
 }
 
@@ -227,14 +224,15 @@ impl PricingCatalog {
         let mut exact_norm: HashMap<String, usize> = HashMap::with_capacity(models.len());
 
         for (pattern, mut rate) in models {
-            if !is_valid_rate(&rate) {
+            if !rate.rates.is_valid() {
                 continue;
             }
             let pat_lower = pattern.trim().to_ascii_lowercase();
             if pat_lower.is_empty() {
                 continue;
             }
-            rate.context_tiers.retain(is_valid_tier_rate);
+            rate.context_tiers
+                .retain(|t| t.min_context_tokens > 0 && t.rates.is_valid());
             rate.context_tiers
                 .sort_by_key(|tier| tier.min_context_tokens);
             let pat_norm = normalize_model_key(&pat_lower);
@@ -256,11 +254,6 @@ impl PricingCatalog {
             exact_raw,
             exact_norm,
         }
-    }
-
-    /// Returns the pricing rate for a resolved `entry_idx`.
-    pub(in crate::stats) fn entry_rate(&self, idx: usize) -> Option<&ModelPricingRate> {
-        self.entries.get(idx).map(|e| &e.rate)
     }
 
     /// Loads rates from an explicit `cache_dir` using `mode` (returns empty catalog when `None`).
@@ -289,52 +282,41 @@ impl PricingCatalog {
     where
         F: FnOnce(&str) -> io::Result<String>,
     {
-        let mut cached_models = BTreeMap::new();
+        let Some(dir) = cache_dir else {
+            return Self::default();
+        };
+        let cached = load_cached_file(&dir.join(MODELS_DEV_CACHE_FILE));
+        let is_fresh = cached
+            .as_ref()
+            .is_some_and(|c| is_within_ttl(c.fetched_at, now_unix_secs, ttl_secs));
 
-        if let Some(dir) = cache_dir {
-            let cache_path = dir.join(MODELS_DEV_CACHE_FILE);
-            let cached = load_cached_file(&cache_path);
-            let is_fresh = cached
-                .as_ref()
-                .is_some_and(|c| now_unix_secs.saturating_sub(c.fetched_at) < ttl_secs);
-
-            let active_cache = if is_fresh {
-                cached
-            } else {
-                match mode {
-                    SyncMode::Offline => cached,
-                    SyncMode::BlockingIfStale => {
-                        if !is_safe_pricing_cache_dir(dir)
-                            || is_in_retry_cooldown(dir, now_unix_secs)
-                        {
-                            cached
-                        } else if let Ok(fresh_file) =
-                            sync_models_dev_to_dir(dir, now_unix_secs, fetcher)
-                        {
-                            Some(fresh_file)
-                        } else {
-                            record_retry_cooldown(dir, now_unix_secs);
-                            cached
-                        }
-                    }
-                    SyncMode::SpawnIfStale => {
-                        if is_safe_pricing_cache_dir(dir)
-                            && !is_in_retry_cooldown(dir, now_unix_secs)
-                        {
-                            record_retry_cooldown(dir, now_unix_secs);
-                            spawn_background_pricing_sync();
-                        }
+        let active = if is_fresh {
+            cached
+        } else {
+            match mode {
+                SyncMode::Offline => cached,
+                SyncMode::BlockingIfStale => {
+                    if !is_safe_pricing_cache_dir(dir) || is_in_retry_cooldown(dir, now_unix_secs) {
+                        cached
+                    } else if let Ok(fresh) = sync_models_dev_to_dir(dir, now_unix_secs, fetcher) {
+                        Some(fresh)
+                    } else {
+                        record_retry_cooldown(dir, now_unix_secs);
                         cached
                     }
                 }
-            };
-
-            if let Some(c) = active_cache {
-                cached_models = c.models;
+                SyncMode::SpawnIfStale => {
+                    trigger_background_sync_if_allowed(
+                        dir,
+                        now_unix_secs,
+                        spawn_background_pricing_sync,
+                    );
+                    cached
+                }
             }
-        }
+        };
 
-        Self::from_models(cached_models)
+        Self::from_models(active.map_or_default(|c| c.models))
     }
 
     /// Estimates USD cost for one turn if any candidate model string matches a valid entry.
@@ -375,7 +357,7 @@ impl PricingCatalog {
             return None;
         }
 
-        let mut matched = lowered_candidates
+        let matched = lowered_candidates
             .iter()
             .find_map(|(raw, _)| self.exact_raw.get(raw))
             .or_else(|| {
@@ -387,33 +369,30 @@ impl PricingCatalog {
 
         // Substring fallback prefers the longest match, breaking equal-length ties by
         // preferring literal raw matches over separator-normalized matches, then key order.
-        if matched.is_none() {
-            let mut best: Option<(usize, bool, usize)> = None;
-            for (idx, entry) in self.entries.iter().enumerate() {
-                let (match_len, is_raw) = if lowered_candidates
-                    .iter()
-                    .any(|(raw, _)| raw.contains(&entry.pat_lower))
-                {
-                    (entry.pat_lower.len(), true)
-                } else if !entry.pat_norm.is_empty()
-                    && lowered_candidates
+        let matched = matched.or_else(|| {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| {
+                    let score = if lowered_candidates
                         .iter()
-                        .any(|(_, norm)| norm.contains(&entry.pat_norm))
-                {
-                    (entry.pat_norm.len(), false)
-                } else {
-                    continue;
-                };
-                if best.is_none_or(|(best_len, best_raw, prev_idx)| {
-                    (match_len, is_raw) > (best_len, best_raw)
-                        || ((match_len, is_raw) == (best_len, best_raw)
-                            && entry.key < self.entries[prev_idx].key)
-                }) {
-                    best = Some((match_len, is_raw, idx));
-                }
-            }
-            matched = best.map(|(_, _, idx)| idx);
-        }
+                        .any(|(raw, _)| raw.contains(&entry.pat_lower))
+                    {
+                        (entry.pat_lower.len(), true)
+                    } else if !entry.pat_norm.is_empty()
+                        && lowered_candidates
+                            .iter()
+                            .any(|(_, norm)| norm.contains(&entry.pat_norm))
+                    {
+                        (entry.pat_norm.len(), false)
+                    } else {
+                        return None;
+                    };
+                    Some((score, Reverse(&entry.key), idx))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, _, idx)| idx)
+        });
 
         matched.or_else(|| self.resolve_orchestrator_alias_idx(&lowered_candidates))
     }
@@ -458,29 +437,20 @@ impl PricingCatalog {
         codename: &str,
         requested_ver: Option<(u32, u32)>,
     ) -> Option<usize> {
-        let mut best: Option<((u32, u32), bool, usize)> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let Some((ver, entry_codename)) = parse_canonical_gemini_codename_entry(entry) else {
-                continue;
-            };
-            if entry_codename != codename {
-                continue;
-            }
-            if let Some(req) = requested_ver {
-                if ver != req {
-                    continue;
-                }
-            }
-            let is_kebab = entry.pat_lower.contains('-');
-            if best.is_none_or(|(best_ver, best_kebab, prev_idx)| {
-                (ver, is_kebab) > (best_ver, best_kebab)
-                    || ((ver, is_kebab) == (best_ver, best_kebab)
-                        && entry.key < self.entries[prev_idx].key)
-            }) {
-                best = Some((ver, is_kebab, idx));
-            }
-        }
-        best.map(|(_, _, idx)| idx)
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let (ver, entry_codename) = parse_canonical_gemini_codename_entry(entry)?;
+                (entry_codename == codename && requested_ver.is_none_or(|req| ver == req))
+                    .then_some((
+                        (ver, entry.pat_lower.contains('-')),
+                        Reverse(&entry.key),
+                        idx,
+                    ))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, _, idx)| idx)
     }
 
     fn resolve_orchestrator_alias_idx(&self, candidates: &[(String, String)]) -> Option<usize> {
@@ -568,29 +538,6 @@ pub(super) fn normalize_model_key(raw: &str) -> String {
     tokenize_alnum_lower(raw).join(" ")
 }
 
-fn is_valid_rates(vals: [f64; 4]) -> bool {
-    vals.iter().all(|v| v.is_finite() && *v >= 0.0)
-}
-
-fn is_valid_rate(rate: &ModelPricingRate) -> bool {
-    is_valid_rates([
-        rate.input_per_mtok,
-        rate.cache_read_per_mtok,
-        rate.cache_write_per_mtok,
-        rate.output_per_mtok,
-    ])
-}
-
-fn is_valid_tier_rate(tier: &ContextPricingTier) -> bool {
-    tier.min_context_tokens > 0
-        && is_valid_rates([
-            tier.input_per_mtok,
-            tier.cache_read_per_mtok,
-            tier.cache_write_per_mtok,
-            tier.output_per_mtok,
-        ])
-}
-
 fn load_cached_file(path: &Path) -> Option<CachedPricingFile> {
     let (bytes, _) = read_bounded_regular_file(path, MAX_PRICING_JSON_BYTES).ok()?;
     serde_json::from_slice::<CachedPricingFile>(&bytes).ok()
@@ -599,10 +546,14 @@ fn load_cached_file(path: &Path) -> Option<CachedPricingFile> {
 /// Inspects `models_dev_pricing.json` under `cache_dir` and returns a concise diagnostic status.
 pub(crate) fn inspect_pricing_cache(cache_dir: &Path, now_unix_secs: u64) -> String {
     #[derive(Deserialize)]
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "counts JSON object keys without allocating value ASTs"
+    )]
     struct Summary {
         fetched_at: u64,
         #[serde(default)]
-        models: BTreeMap<String, Value>,
+        models: BTreeMap<String, IgnoredAny>,
     }
 
     let path = cache_dir.join(MODELS_DEV_CACHE_FILE);
@@ -626,7 +577,7 @@ pub(crate) fn inspect_pricing_cache(cache_dir: &Path, now_unix_secs: u64) -> Str
             return format!("corrupt ({reason})");
         }
     };
-    let freshness = if now_unix_secs.saturating_sub(parsed.fetched_at) < DEFAULT_PRICING_TTL_SECS {
+    let freshness = if is_within_ttl(parsed.fetched_at, now_unix_secs, DEFAULT_PRICING_TTL_SECS) {
         "fresh"
     } else {
         "stale"
@@ -638,13 +589,13 @@ fn is_in_retry_cooldown(cache_dir: &Path, now_unix_secs: u64) -> bool {
     let Ok((bytes, _)) = read_bounded_regular_file(&cache_dir.join(MODELS_DEV_ERR_FILE), 64) else {
         return false;
     };
-    let Ok(raw) = std::str::from_utf8(&bytes) else {
+    let Some(ts) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    else {
         return false;
     };
-    let Ok(ts) = raw.trim().parse::<u64>() else {
-        return false;
-    };
-    now_unix_secs.saturating_sub(ts) < PRICING_RETRY_COOLDOWN_SECS
+    is_within_ttl(ts, now_unix_secs, PRICING_RETRY_COOLDOWN_SECS)
 }
 
 fn record_retry_cooldown(cache_dir: &Path, now_unix_secs: u64) {
@@ -708,95 +659,132 @@ const CANONICAL_PROVIDERS: &[&str] = &[
     "meta-llama",
 ];
 
-fn extract_context_tier(
-    tier_obj: &serde_json::Map<String, Value>,
-    min_context_tokens: u64,
-    base: &ModelPricingRate,
-) -> Option<ContextPricingTier> {
-    let tier = ContextPricingTier {
-        min_context_tokens,
-        input_per_mtok: tier_obj
-            .get("input")
-            .and_then(Value::as_f64)
-            .unwrap_or(base.input_per_mtok),
-        cache_read_per_mtok: tier_obj
-            .get("cache_read")
-            .and_then(Value::as_f64)
-            .unwrap_or(base.cache_read_per_mtok),
-        cache_write_per_mtok: tier_obj
-            .get("cache_write")
-            .and_then(Value::as_f64)
-            .unwrap_or(base.cache_write_per_mtok),
-        output_per_mtok: tier_obj
-            .get("output")
-            .and_then(Value::as_f64)
-            .unwrap_or(base.output_per_mtok),
-    };
-    is_valid_tier_rate(&tier).then_some(tier)
+/// Tolerant wrapper that discards malformed/non-matching JSON subtrees without failing the document.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Maybe<T> {
+    Some(T),
+    Ignore(IgnoredAny),
 }
 
-fn extract_rate_from_cost(cost_obj: &serde_json::Map<String, Value>) -> Option<ModelPricingRate> {
-    let input = cost_obj.get("input").and_then(Value::as_f64).unwrap_or(0.0);
-    let output = cost_obj
-        .get("output")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let cache_read = cost_obj
-        .get("cache_read")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let cache_write = cost_obj
-        .get("cache_write")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-
-    let mut rate = ModelPricingRate {
-        input_per_mtok: input,
-        cache_read_per_mtok: cache_read,
-        cache_write_per_mtok: cache_write,
-        output_per_mtok: output,
-        context_tiers: Vec::new(),
-    };
-    if !is_valid_rate(&rate) || (input == 0.0 && output == 0.0) {
-        return None;
+impl<T> Default for Maybe<T> {
+    fn default() -> Self {
+        Self::Ignore(IgnoredAny)
     }
+}
 
-    let mut context_tiers = Vec::new();
-    if let Some(tiers) = cost_obj.get("tiers").and_then(Value::as_array) {
-        for tier_val in tiers {
-            let Some(tier_obj) = tier_val.as_object() else {
-                continue;
-            };
-            let Some(tier_meta) = tier_obj.get("tier").and_then(Value::as_object) else {
-                continue;
-            };
-            if tier_meta.get("type").and_then(Value::as_str) != Some("context") {
-                continue;
-            }
-            let Some(size) = tier_meta.get("size").and_then(Value::as_u64) else {
-                continue;
-            };
-            if size == 0 {
-                continue;
-            }
-            if let Some(tier) = extract_context_tier(tier_obj, size, &rate) {
-                context_tiers.push(tier);
-            }
+impl<T> Maybe<T> {
+    fn ok(&self) -> Option<&T> {
+        match self {
+            Self::Some(v) => Some(v),
+            Self::Ignore(_) => None,
         }
     }
+}
 
-    if context_tiers.is_empty() {
-        if let Some(over_200k_obj) = cost_obj.get("context_over_200k").and_then(Value::as_object) {
-            if let Some(tier) = extract_context_tier(over_200k_obj, 200_000, &rate) {
-                context_tiers.push(tier);
-            }
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawRateFields {
+    input: Maybe<f64>,
+    output: Maybe<f64>,
+    cache_read: Maybe<f64>,
+    cache_write: Maybe<f64>,
+}
+
+impl RawRateFields {
+    fn resolve(&self, base: TokenRates) -> TokenRates {
+        let get = |m: &Maybe<f64>, fb| m.ok().copied().unwrap_or(fb);
+        TokenRates {
+            input: get(&self.input, base.input),
+            cache_read: get(&self.cache_read, base.cache_read),
+            cache_write: get(&self.cache_write, base.cache_write),
+            output: get(&self.output, base.output),
         }
     }
+}
 
-    context_tiers.sort_by_key(|tier| tier.min_context_tokens);
-    context_tiers.dedup_by_key(|tier| tier.min_context_tokens);
-    rate.context_tiers = context_tiers;
-    Some(rate)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawTierMeta {
+    #[serde(rename = "type")]
+    kind: Maybe<String>,
+    size: Maybe<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawTier {
+    tier: Maybe<RawTierMeta>,
+    #[serde(flatten)]
+    rates: RawRateFields,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawCost {
+    #[serde(flatten)]
+    rates: RawRateFields,
+    tiers: Maybe<Vec<Maybe<RawTier>>>,
+    context_over_200k: Maybe<RawRateFields>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawModel {
+    cost: Maybe<RawCost>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawProvider {
+    models: Maybe<BTreeMap<String, Maybe<RawModel>>>,
+}
+
+impl RawCost {
+    fn to_rate(&self) -> Option<ModelPricingRate> {
+        let base = self.rates.resolve(TokenRates::default());
+        if !base.is_valid() || (base.input == 0.0 && base.output == 0.0) {
+            return None;
+        }
+        let mut context_tiers: Vec<ContextPricingTier> = self
+            .tiers
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                let tier = t.ok()?;
+                let meta = tier.tier.ok()?;
+                if meta.kind.ok().map(String::as_str) != Some("context") {
+                    return None;
+                }
+                let min_context_tokens = meta.size.ok().copied().filter(|&s| s > 0)?;
+                let rates = tier.rates.resolve(base);
+                rates.is_valid().then_some(ContextPricingTier {
+                    min_context_tokens,
+                    rates,
+                })
+            })
+            .collect();
+
+        if context_tiers.is_empty() {
+            if let Some(over_200k) = self.context_over_200k.ok() {
+                let rates = over_200k.resolve(base);
+                if rates.is_valid() {
+                    context_tiers.push(ContextPricingTier {
+                        min_context_tokens: 200_000,
+                        rates,
+                    });
+                }
+            }
+        }
+
+        context_tiers.sort_by_key(|tier| tier.min_context_tokens);
+        context_tiers.dedup_by_key(|tier| tier.min_context_tokens);
+        Some(ModelPricingRate {
+            rates: base,
+            context_tiers,
+        })
+    }
 }
 
 /// Parses `https://models.dev/api.json` payload into a flat `model_id -> ModelPricingRate` map.
@@ -805,31 +793,22 @@ fn extract_rate_from_cost(cost_obj: &serde_json::Map<String, Value>) -> Option<M
 /// aggregator/cloud-reseller providers when identical or separator-equivalent model IDs appear
 /// under multiple providers.
 fn parse_models_dev_json(raw: &str) -> io::Result<BTreeMap<String, ModelPricingRate>> {
-    let root: Value = serde_json::from_str(raw)
+    let providers: BTreeMap<String, Maybe<RawProvider>> = serde_json::from_str(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid JSON: {e}")))?;
-    let Some(providers) = root.as_object() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected top-level JSON object from models.dev",
-        ));
-    };
 
     let mut out = BTreeMap::new();
     let mut canonical_norm_keys = HashSet::new();
 
-    // Pass 1: canonical direct providers take precedence.
     for &prov_id in CANONICAL_PROVIDERS {
-        if let Some(prov_obj) = providers.get(prov_id).and_then(Value::as_object) {
-            insert_provider_models(prov_obj, &mut out, &mut canonical_norm_keys, true);
+        if let Some(prov) = providers.get(prov_id).and_then(Maybe::ok) {
+            insert_provider_models(prov, &mut out, &mut canonical_norm_keys, true);
         }
     }
-    // Pass 2: remaining providers fill in any models not already present (including normalized collisions).
-    for (prov_id, prov_val) in providers {
-        if CANONICAL_PROVIDERS.contains(&prov_id.as_str()) {
-            continue;
-        }
-        if let Some(prov_obj) = prov_val.as_object() {
-            insert_provider_models(prov_obj, &mut out, &mut canonical_norm_keys, false);
+    for (prov_id, prov_val) in &providers {
+        if !CANONICAL_PROVIDERS.contains(&prov_id.as_str()) {
+            if let Some(prov) = prov_val.ok() {
+                insert_provider_models(prov, &mut out, &mut canonical_norm_keys, false);
+            }
         }
     }
 
@@ -837,19 +816,20 @@ fn parse_models_dev_json(raw: &str) -> io::Result<BTreeMap<String, ModelPricingR
 }
 
 fn insert_provider_models(
-    prov_obj: &serde_json::Map<String, Value>,
+    prov: &RawProvider,
     out: &mut BTreeMap<String, ModelPricingRate>,
     canonical_norm_keys: &mut HashSet<String>,
     canonical: bool,
 ) {
-    let Some(models_obj) = prov_obj.get("models").and_then(Value::as_object) else {
+    let Some(models) = prov.models.ok() else {
         return;
     };
-    for (model_id, model_val) in models_obj {
-        let Some(cost_obj) = model_val.get("cost").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(rate) = extract_rate_from_cost(cost_obj) else {
+    for (model_id, model_val) in models {
+        let Some(rate) = model_val
+            .ok()
+            .and_then(|m| m.cost.ok())
+            .and_then(RawCost::to_rate)
+        else {
             continue;
         };
         let key = model_id.trim().to_ascii_lowercase();
@@ -904,64 +884,6 @@ where
     Ok(cached)
 }
 
-/// Syncs `models.dev` pricing into the cache directory, returning `(status, did_fetch)`.
-fn sync_models_dev_pricing_with<F>(
-    cache_dir: &Path,
-    if_stale_only: bool,
-    now_unix_secs: u64,
-    ttl_secs: u64,
-    fetcher: F,
-) -> io::Result<(PricingCacheStatus, bool)>
-where
-    F: FnOnce(&str) -> io::Result<String>,
-{
-    let cache_path = cache_dir.join(MODELS_DEV_CACHE_FILE);
-    if if_stale_only {
-        if let Some(existing) = load_cached_file(&cache_path) {
-            if now_unix_secs.saturating_sub(existing.fetched_at) < ttl_secs {
-                return Ok((
-                    PricingCacheStatus {
-                        cache_path,
-                        cached_models: existing.models.len(),
-                        fetched_at: Some(existing.fetched_at),
-                        fresh: true,
-                        ttl_secs,
-                    },
-                    false,
-                ));
-            }
-        }
-    }
-
-    let synced = sync_models_dev_to_dir(cache_dir, now_unix_secs, fetcher)?;
-    Ok((
-        PricingCacheStatus {
-            cache_path,
-            cached_models: synced.models.len(),
-            fetched_at: Some(synced.fetched_at),
-            fresh: true,
-            ttl_secs,
-        },
-        true,
-    ))
-}
-
-/// Inspects the current local pricing cache status without performing network I/O.
-fn pricing_cache_status(cache_dir: &Path, now_unix_secs: u64) -> PricingCacheStatus {
-    let cache_path = cache_dir.join(MODELS_DEV_CACHE_FILE);
-    let cached = load_cached_file(&cache_path);
-    let fetched_at = cached.as_ref().map(|c| c.fetched_at);
-    let fresh =
-        fetched_at.is_some_and(|t| now_unix_secs.saturating_sub(t) < DEFAULT_PRICING_TTL_SECS);
-    PricingCacheStatus {
-        cache_path,
-        cached_models: cached.map_or(0, |c| c.models.len()),
-        fetched_at,
-        fresh,
-        ttl_secs: DEFAULT_PRICING_TTL_SECS,
-    }
-}
-
 /// Action requested for `agy-statusline pricing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PricingAction {
@@ -980,48 +902,52 @@ pub fn run_pricing_command<W: io::Write>(
     out: &mut W,
 ) -> io::Result<()> {
     let now_unix_secs = unix_now_secs();
+    let cache_path = cache_dir.join(MODELS_DEV_CACHE_FILE);
+    let ttl_hours = DEFAULT_PRICING_TTL_SECS / 3_600;
 
     match action {
         PricingAction::Sync | PricingAction::SyncIfStale => {
-            let if_stale = action == PricingAction::SyncIfStale;
-            let (status, did_fetch) = sync_models_dev_pricing_with(
-                cache_dir,
-                if_stale,
-                now_unix_secs,
-                DEFAULT_PRICING_TTL_SECS,
-                fetch_models_dev_via_curl,
-            )?;
-            if did_fetch {
-                writeln!(
-                    out,
-                    "Synced {} models from models.dev -> {}",
-                    status.cached_models,
-                    status.cache_path.display()
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "Pricing cache is fresh ({} models, ttl {}h): {}",
-                    status.cached_models,
-                    status.ttl_secs / 3_600,
-                    status.cache_path.display()
-                )?;
+            if action == PricingAction::SyncIfStale {
+                if let Some(existing) = load_cached_file(&cache_path) {
+                    if is_within_ttl(existing.fetched_at, now_unix_secs, DEFAULT_PRICING_TTL_SECS) {
+                        return writeln!(
+                            out,
+                            "Pricing cache is fresh ({} models, ttl {ttl_hours}h): {}",
+                            existing.models.len(),
+                            cache_path.display()
+                        );
+                    }
+                }
             }
-            Ok(())
+            let synced =
+                sync_models_dev_to_dir(cache_dir, now_unix_secs, fetch_models_dev_via_curl)?;
+            writeln!(
+                out,
+                "Synced {} models from models.dev -> {}",
+                synced.models.len(),
+                cache_path.display()
+            )
         }
         PricingAction::Status => {
-            let status = pricing_cache_status(cache_dir, now_unix_secs);
-            let age_desc = match status.fetched_at {
+            let cached = load_cached_file(&cache_path);
+            let age_desc = match cached.as_ref().map(|c| c.fetched_at) {
                 Some(ts) => {
                     let age = now_unix_secs.saturating_sub(ts);
-                    let state = if status.fresh { "fresh" } else { "stale" };
-                    format!("{age}s ago ({state}, ttl {}h)", status.ttl_secs / 3_600)
+                    let state = if is_within_ttl(ts, now_unix_secs, DEFAULT_PRICING_TTL_SECS) {
+                        "fresh"
+                    } else {
+                        "stale"
+                    };
+                    format!("{age}s ago ({state}, ttl {ttl_hours}h)")
                 }
                 None => "not cached".to_string(),
             };
-            writeln!(out, "Pricing cache: {}", status.cache_path.display())?;
-            writeln!(out, "Models cached: {} ({age_desc})", status.cached_models)?;
-            Ok(())
+            writeln!(out, "Pricing cache: {}", cache_path.display())?;
+            writeln!(
+                out,
+                "Models cached: {} ({age_desc})",
+                cached.map_or(0, |c| c.models.len())
+            )
         }
     }
 }
@@ -1034,71 +960,66 @@ pub(super) fn round_usd_6(v: f64) -> f64 {
 mod tests {
     use super::*;
 
+    fn catalog_from(entries: &[(&str, f64, f64)]) -> PricingCatalog {
+        PricingCatalog::from_models(
+            entries
+                .iter()
+                .map(|&(k, input_per_mtok, output_per_mtok)| {
+                    (
+                        k.to_string(),
+                        ModelPricingRate {
+                            rates: TokenRates {
+                                input: input_per_mtok,
+                                output: output_per_mtok,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn cost_1m(cat: &PricingCatalog, cands: &[&str]) -> Option<(String, f64)> {
+        cat.estimate_cost(cands, 1_000_000, 0, 0, 0)
+    }
+
+    fn hit(cat: &PricingCatalog, cands: &[&str], key: &str, usd: f64) {
+        let (k, u) = cost_1m(cat, cands).expect("expected pricing match");
+        assert_eq!(k, key);
+        assert!((u - usd).abs() < 1e-6, "got {u}, want {usd}");
+    }
+
+    fn tiered(cat: &PricingCatalog, model: &str, t: (u64, u64, u64, u64), usd: f64) {
+        let (_, got) = cat.estimate_cost(&[model], t.0, t.1, t.2, t.3).unwrap();
+        assert!((got - usd).abs() < 1e-6, "got {got}, want {usd}");
+    }
+
     #[test]
     fn pricing_catalog_prefers_exact_specificity_then_longest_deterministic_substring() {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "claude-sonnet".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 1.0,
-                output_per_mtok: 2.0,
-                ..Default::default()
-            },
+        let cat = catalog_from(&[
+            ("claude-sonnet", 1.0, 2.0),
+            ("claude-sonnet-4-6-thinking", 10.0, 20.0),
+            ("alpha-a", 3.0, 0.0),
+            ("alpha-b", 9.0, 0.0),
+        ]);
+        let c = &cat;
+        hit(
+            c,
+            &[
+                "claude-sonnet-4-6-thinking",
+                "Claude Sonnet 4.6 (Thinking)",
+                "claude-sonnet",
+            ],
+            "claude-sonnet-4-6-thinking",
+            10.0,
         );
-        models.insert(
-            "claude-sonnet-4-6-thinking".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 10.0,
-                output_per_mtok: 20.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "alpha-a".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 3.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "alpha-b".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 9.0,
-                ..Default::default()
-            },
-        );
-        let catalog = PricingCatalog::from_models(models);
-
-        // Exact specificity: response_model ("claude-sonnet-4-6-thinking") beats model_group ("claude-sonnet")
-        // even though "claude-sonnet" < "claude-sonnet-4-6-thinking" in BTreeMap order.
-        let (matched_key, cost) = catalog
-            .estimate_cost(
-                &[
-                    "claude-sonnet-4-6-thinking",
-                    "Claude Sonnet 4.6 (Thinking)",
-                    "claude-sonnet",
-                ],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(matched_key, "claude-sonnet-4-6-thinking");
-        assert!((cost - 10.0).abs() < 1e-6);
-
-        // Across all candidates, a literal catalog ID precedes a punctuation-normalized match.
         assert_eq!(
-            catalog.estimate_cost(&["alpha.b", "alpha-a"], 1_000_000, 0, 0, 0),
+            cost_1m(c, &["alpha.b", "alpha-a"]),
             Some(("alpha-a".to_owned(), 3.0))
         );
-
-        // Substring fallback: longest match wins, and equal-length tie breaks by BTreeMap key order ("alpha-a" < "alpha-b").
-        let (tie_key, tie_cost) = catalog
-            .estimate_cost(&["alpha-b-and-alpha-a-model"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(tie_key, "alpha-a");
-        assert!((tie_cost - 3.0).abs() < 1e-6);
+        hit(c, &["alpha-b-and-alpha-a-model"], "alpha-a", 3.0);
     }
 
     #[test]
@@ -1106,84 +1027,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache_dir = dir.path().join("cache");
         fs::create_dir_all(&cache_dir).unwrap();
-
         let sample_api = r#"{
-          "reseller": {
-            "models": {
-              "gemini-4-hydrogen": { "cost": { "input": 99.0, "output": 99.0 } }
-            }
-          },
-          "google": {
-            "models": {
-              "gemini-4-hydrogen": { "cost": { "input": 1.5, "output": 7.5, "cache_read": 0.075 } },
-              "gemini-4-carbon": { "cost": { "input": 2.0, "output": 10.0, "cache_read": 0.1 } },
-              "gemini-4-argon": { "cost": { "input": 2.0, "output": 10.0, "cache_read": 0.1 } }
-            }
-          },
-          "anthropic": {
-            "models": {
-              "claude-opus-5-5": { "cost": { "input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0 } }
-            }
-          }
+          "reseller": { "models": { "gemini-4-hydrogen": { "cost": { "input": 99.0, "output": 99.0 } } } },
+          "google": { "models": {
+            "gemini-4-hydrogen": { "cost": { "input": 1.5, "output": 7.5, "cache_read": 0.075 } },
+            "gemini-4-carbon": { "cost": { "input": 2.0, "output": 10.0, "cache_read": 0.1 } },
+            "gemini-4-argon": { "cost": { "input": 2.0, "output": 10.0, "cache_read": 0.1 } }
+          } },
+          "anthropic": { "models": {
+            "claude-opus-5-5": { "cost": { "input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0 } }
+          } }
         }"#;
 
-        let t0 = 1_700_000_000;
-        let mut fetch_calls = 0usize;
-        let cat1 = PricingCatalog::load_effective_with(
+        let (t0, mut calls) = (1_700_000_000, 0usize);
+        let cat = PricingCatalog::load_effective_with(
             Some(&cache_dir),
             SyncMode::BlockingIfStale,
             t0,
             DEFAULT_PRICING_TTL_SECS,
             |_| {
-                fetch_calls += 1;
+                calls += 1;
                 Ok(sample_api.to_string())
             },
         );
-        assert_eq!(fetch_calls, 1);
-        // Canonical provider (`google`) takes precedence over `reseller`.
-        let (h_key, h_usd) = cat1
-            .estimate_cost(&["gemini-4-hydrogen"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(h_key, "gemini-4-hydrogen");
-        assert!((h_usd - 1.5).abs() < 1e-6);
+        assert_eq!(calls, 1);
+        let c = &cat;
+        hit(c, &["gemini-4-hydrogen"], "gemini-4-hydrogen", 1.5);
+        hit(c, &["Claude Opus 5.5"], "claude-opus-5-5", 4.0);
+        hit(c, &["Gemini 4 Carbon (High)"], "gemini-4-carbon", 2.0);
+        hit(
+            c,
+            &["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+            "gemini-4-carbon",
+            2.0,
+        );
+        hit(
+            c,
+            &["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
+            "gemini-4-argon",
+            2.0,
+        );
 
-        // Separator-normalized matching (`Claude Opus 5.5` -> `claude-opus-5-5`, `Gemini 4 Carbon (High)` -> `gemini-4-carbon`).
-        let (_, opus_usd) = cat1
-            .estimate_cost(&["Claude Opus 5.5"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert!((opus_usd - 4.0).abs() < 1e-6);
-        let (_, carbon_usd) = cat1
-            .estimate_cost(&["Gemini 4 Carbon (High)"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert!((carbon_usd - 2.0).abs() < 1e-6);
-
-        // Orchestrator aliases map to their underlying Carbon/Argon models when no explicit rate exists.
-        let (orch_c_key, orch_c_usd) = cat1
-            .estimate_cost(
-                &["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(orch_c_key, "gemini-4-carbon");
-        assert!((orch_c_usd - 2.0).abs() < 1e-6);
-
-        let (orch_a_key, orch_a_usd) = cat1
-            .estimate_cost(
-                &["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(orch_a_key, "gemini-4-argon");
-        assert!((orch_a_usd - 2.0).abs() < 1e-6);
-
-        // Within TTL: fetcher must NOT be called.
-        let _cat2 = PricingCatalog::load_effective_with(
+        let _fresh = PricingCatalog::load_effective_with(
             Some(&cache_dir),
             SyncMode::BlockingIfStale,
             t0 + 100,
@@ -1194,305 +1079,88 @@ mod tests {
 
     #[test]
     fn orchestrator_alias_resolves_dynamically_across_generations_without_hardcoded_fallbacks() {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "gemini-4-carbon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 2.0,
-                output_per_mtok: 10.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "Gemini 4 Argon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 4.0,
-                output_per_mtok: 20.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "gemini-4-neon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 3.0,
-                output_per_mtok: 15.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "gemini-5.2-neon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 5.5,
-                output_per_mtok: 25.0,
-                ..Default::default()
-            },
-        );
-        // Non-canonical reseller/regional/variant keys must be ignored even with higher versions.
-        models.insert(
-            "vertex/gemini-9-neon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 99.0,
-                output_per_mtok: 99.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "gemini-9-neon@eu".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 88.0,
-                output_per_mtok: 88.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "gemini-9-neon-contributor".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 77.0,
-                output_per_mtok: 77.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "Gemini 4 Krypton".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 6.25,
-                output_per_mtok: 30.0,
-                ..Default::default()
-            },
-        );
-        let catalog = PricingCatalog::from_models(models);
+        let cat = catalog_from(&[
+            ("gemini-4-carbon", 2.0, 10.0),
+            ("Gemini 4 Argon", 4.0, 20.0),
+            ("gemini-4-neon", 3.0, 15.0),
+            ("gemini-5.2-neon", 5.5, 25.0),
+            ("vertex/gemini-9-neon", 99.0, 99.0),
+            ("gemini-9-neon@eu", 88.0, 88.0),
+            ("gemini-9-neon-contributor", 77.0, 77.0),
+            ("Gemini 4 Krypton", 6.25, 30.0),
+        ]);
+        let ok = |cands: &[&str], k, u| hit(&cat, cands, k, u);
+        let miss = |cands: &[&str]| assert_eq!(cost_1m(&cat, cands), None);
 
-        // Without an explicit generation, resolves dynamically to the latest canonical entry.
-        let (neon_key, neon_usd) = catalog
-            .estimate_cost(
-                &["gemini-pro-orchestrator", "Orchestrator (Neon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(neon_key, "gemini-5.2-neon");
-        assert!((neon_usd - 5.5).abs() < 1e-6);
-
-        let (neon_id_key, neon_id_usd) = catalog
-            .estimate_cost(&["gemini-pro-orchestrator-neon"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(neon_id_key, "gemini-5.2-neon");
-        assert!((neon_id_usd - 5.5).abs() < 1e-6);
-
-        // Explicit generation pins to that exact generation rather than latest.
-        let (neon_v4_key, neon_v4_usd) = catalog
-            .estimate_cost(
-                &["gemini-pro-orchestrator", "Gemini 4 Orchestrator (Neon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(neon_v4_key, "gemini-4-neon");
-        assert!((neon_v4_usd - 3.0).abs() < 1e-6);
-
-        // Trailing date/build numbers after `orchestrator` are not treated as generation numbers.
-        let (dated_key, dated_usd) = catalog
-            .estimate_cost(
-                &["gemini-pro-orchestrator-2026-04", "Orchestrator (Neon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(dated_key, "gemini-5.2-neon");
-        assert!((dated_usd - 5.5).abs() < 1e-6);
-
-        // Missing explicit generation stays unpriced rather than crossing generations.
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-pro-orchestrator", "Gemini 6 Orchestrator (Neon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            None
+        ok(
+            &["gemini-pro-orchestrator", "Orchestrator (Neon)"],
+            "gemini-5.2-neon",
+            5.5,
+        );
+        ok(&["gemini-pro-orchestrator-neon"], "gemini-5.2-neon", 5.5);
+        ok(
+            &["gemini-pro-orchestrator", "Gemini 4 Orchestrator (Neon)"],
+            "gemini-4-neon",
+            3.0,
+        );
+        ok(
+            &["gemini-pro-orchestrator-2026-04", "Orchestrator (Neon)"],
+            "gemini-5.2-neon",
+            5.5,
+        );
+        miss(&["gemini-pro-orchestrator", "Gemini 6 Orchestrator (Neon)"]);
+        ok(
+            &["gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon)"],
+            "Gemini 4 Argon",
+            4.0,
+        );
+        ok(
+            &["gemini-pro-orchestrator", "Orchestrator (Krypton) (High)"],
+            "Gemini 4 Krypton",
+            6.25,
         );
 
-        // Matches separator-normalized catalog names and ignores effort qualifiers.
-        let (argon_key, argon_usd) = catalog
-            .estimate_cost(
-                &["gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(argon_key, "Gemini 4 Argon");
-        assert!((argon_usd - 4.0).abs() < 1e-6);
-
-        let (krypton_key, krypton_usd) = catalog
-            .estimate_cost(
-                &["gemini-pro-orchestrator", "Orchestrator (Krypton) (High)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(krypton_key, "Gemini 4 Krypton");
-        assert!((krypton_usd - 6.25).abs() < 1e-6);
-
-        // Bare routing IDs without explicit codenames and unpriced codenames stay unpriced
-        // (no hardcoded Carbon/Argon/Hydrogen guesses).
-        assert_eq!(
-            catalog.estimate_cost(&["gemini-pro-orchestrator"], 1_000_000, 0, 0, 0),
-            None
-        );
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-pro-orchestrator", "Orchestrator (High)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            None
-        );
-        assert_eq!(
-            catalog.estimate_cost(&["gemini-pro-orchestrator-g1-pro"], 1_000_000, 0, 0, 0),
-            None
-        );
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-flash-worker-agy", "Gemini Flash"],
-                1_000_000,
-                0,
-                0,
-                0
-            ),
-            None
-        );
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-pro-orchestrator", "Orchestrator (Xenon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            None
-        );
+        miss(&["gemini-pro-orchestrator"]);
+        miss(&["gemini-pro-orchestrator", "Orchestrator (High)"]);
+        miss(&["gemini-pro-orchestrator-g1-pro"]);
+        miss(&["gemini-flash-worker-agy", "Gemini Flash"]);
+        miss(&["gemini-pro-orchestrator", "Orchestrator (Xenon)"]);
     }
 
     #[test]
     fn orchestrator_alias_skips_unmatched_tokens_across_candidates_and_preserves_version_pinning() {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "gemini-4-carbon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 2.0,
-                output_per_mtok: 10.0,
-                ..Default::default()
-            },
+        let cat = catalog_from(&[
+            ("gemini-4-carbon", 2.0, 10.0),
+            ("gemini-4-argon", 4.0, 20.0),
+            ("gemini-4-neon", 3.0, 15.0),
+            ("gemini-5.2-neon", 5.5, 25.0),
+        ]);
+        let ok = |cands: &[&str], k, u| hit(&cat, cands, k, u);
+        ok(
+            &["gemini-pro-orchestrator-v2", "Orchestrator (Argon)"],
+            "gemini-4-argon",
+            4.0,
         );
-        models.insert(
-            "gemini-4-argon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 4.0,
-                output_per_mtok: 20.0,
-                ..Default::default()
-            },
+        ok(
+            &["gemini-pro-orchestrator-b", "Orchestrator (Argon)"],
+            "gemini-4-argon",
+            4.0,
         );
-        models.insert(
-            "gemini-4-neon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 3.0,
-                output_per_mtok: 15.0,
-                ..Default::default()
-            },
+        ok(
+            &["gemini-pro-orchestrator-agent", "Orchestrator (Argon)"],
+            "gemini-4-argon",
+            4.0,
         );
-        models.insert(
-            "gemini-5.2-neon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 5.5,
-                output_per_mtok: 25.0,
-                ..Default::default()
-            },
-        );
-        let catalog = PricingCatalog::from_models(models);
-
-        // Unmatched routing tags after `orchestrator` (`-v2`, `-b`, `-agent`) must not shadow
-        // a real codename in `model_display_name`.
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-pro-orchestrator-v2", "Orchestrator (Argon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            Some(("gemini-4-argon".to_owned(), 4.0))
-        );
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-pro-orchestrator-b", "Orchestrator (Argon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            Some(("gemini-4-argon".to_owned(), 4.0))
-        );
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-pro-orchestrator-agent", "Orchestrator (Argon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            Some(("gemini-4-argon".to_owned(), 4.0))
+        ok(&["Orchestrator (v2) (Carbon)"], "gemini-4-carbon", 2.0);
+        ok(
+            &["gemini-4-orchestrator-v2", "Orchestrator (Neon)"],
+            "gemini-4-neon",
+            3.0,
         );
 
-        // Within a single candidate, skip unmatched `v2` and resolve trailing `Carbon`.
+        let gen5 = catalog_from(&[("gemini-5.2-neon", 5.5, 25.0)]);
         assert_eq!(
-            catalog.estimate_cost(&["Orchestrator (v2) (Carbon)"], 1_000_000, 0, 0, 0),
-            Some(("gemini-4-carbon".to_owned(), 2.0))
-        );
-
-        // Explicit version from an earlier candidate pins generation across candidates.
-        assert_eq!(
-            catalog.estimate_cost(
-                &["gemini-4-orchestrator-v2", "Orchestrator (Neon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
-            Some(("gemini-4-neon".to_owned(), 3.0))
-        );
-
-        // When only gen 5 is in the catalog, pinning gen 4 across candidates refuses gen 5.
-        let mut gen5_only = BTreeMap::new();
-        gen5_only.insert(
-            "gemini-5.2-neon".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 5.5,
-                output_per_mtok: 25.0,
-                ..Default::default()
-            },
-        );
-        let gen5_catalog = PricingCatalog::from_models(gen5_only);
-        assert_eq!(
-            gen5_catalog.estimate_cost(
-                &["gemini-4-orchestrator-v2", "Orchestrator (Neon)"],
-                1_000_000,
-                0,
-                0,
-                0,
-            ),
+            cost_1m(&gen5, &["gemini-4-orchestrator-v2", "Orchestrator (Neon)"]),
             None
         );
     }
@@ -1500,205 +1168,91 @@ mod tests {
     #[test]
     fn parse_models_dev_json_blocks_reseller_punctuation_collisions() {
         let sample_api = r#"{
-          "google": {
-            "models": {
-              "gemini-3.8-flash": { "cost": { "input": 0.75, "output": 3.0 } }
-            }
-          },
-          "frogbot": {
-            "models": {
-              "gemini-3-8-flash": { "cost": { "input": 1.50, "output": 6.0 } }
-            }
-          },
-          "anthropic": {
-            "models": {
-              "claude-opus-5-5": { "cost": { "input": 4.00, "output": 20.0 } }
-            }
-          },
-          "aigrow": {
-            "models": {
-              "claude-opus-5.5": { "cost": { "input": 1.60, "output": 8.0 } },
-              "reseller-only-model": { "cost": { "input": 0.50, "output": 1.0 } }
-            }
-          }
+          "google": { "models": { "gemini-3.8-flash": { "cost": { "input": 0.75, "output": 3.0 } } } },
+          "frogbot": { "models": { "gemini-3-8-flash": { "cost": { "input": 1.50, "output": 6.0 } } } },
+          "anthropic": { "models": { "claude-opus-5-5": { "cost": { "input": 4.00, "output": 20.0 } } } },
+          "aigrow": { "models": {
+            "claude-opus-5.5": { "cost": { "input": 1.60, "output": 8.0 } },
+            "reseller-only-model": { "cost": { "input": 0.50, "output": 1.0 } }
+          } }
         }"#;
 
         let parsed = parse_models_dev_json(sample_api).unwrap();
-        assert!(parsed.contains_key("gemini-3.8-flash"));
-        assert!(!parsed.contains_key("gemini-3-8-flash"));
-        assert!(parsed.contains_key("claude-opus-5-5"));
-        assert!(!parsed.contains_key("claude-opus-5.5"));
+        assert!(
+            parsed.contains_key("gemini-3.8-flash") && !parsed.contains_key("gemini-3-8-flash")
+        );
+        assert!(parsed.contains_key("claude-opus-5-5") && !parsed.contains_key("claude-opus-5.5"));
         assert!(parsed.contains_key("reseller-only-model"));
 
-        let catalog = PricingCatalog::from_models(parsed);
-        let (flash_key, flash_usd) = catalog
-            .estimate_cost(&["gemini-3.8-flash-tiered"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(flash_key, "gemini-3.8-flash");
-        assert!((flash_usd - 0.75).abs() < 1e-6);
-
-        let (opus_key, opus_usd) = catalog
-            .estimate_cost(&["Claude Opus 5.5"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(opus_key, "claude-opus-5-5");
-        assert!((opus_usd - 4.0).abs() < 1e-6);
+        let cat = PricingCatalog::from_models(parsed);
+        hit(&cat, &["gemini-3.8-flash-tiered"], "gemini-3.8-flash", 0.75);
+        hit(&cat, &["Claude Opus 5.5"], "claude-opus-5-5", 4.0);
     }
 
     #[test]
     fn substring_fallback_ranks_raw_match_above_normalized_match() {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "gemini-3-8-flash".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 1.50,
-                output_per_mtok: 6.0,
-                ..Default::default()
-            },
-        );
-        models.insert(
-            "gemini-3.8-flash".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 0.75,
-                output_per_mtok: 3.0,
-                ..Default::default()
-            },
-        );
-        let catalog = PricingCatalog::from_models(models);
+        let cat = catalog_from(&[
+            ("gemini-3-8-flash", 1.50, 6.0),
+            ("gemini-3.8-flash", 0.75, 3.0),
+        ]);
+        hit(&cat, &["gemini-3.8-flash-tiered"], "gemini-3.8-flash", 0.75);
+        hit(&cat, &["gemini-3-8-flash-tiered"], "gemini-3-8-flash", 1.50);
 
-        let (dot_key, dot_usd) = catalog
-            .estimate_cost(&["gemini-3.8-flash-tiered"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(dot_key, "gemini-3.8-flash");
-        assert!((dot_usd - 0.75).abs() < 1e-6);
-
-        let (dash_key, dash_usd) = catalog
-            .estimate_cost(&["gemini-3-8-flash-tiered"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(dash_key, "gemini-3-8-flash");
-        assert!((dash_usd - 1.50).abs() < 1e-6);
-
-        // Longer normalized substring (`o3-pro`, len 6) still beats shorter raw substring (`o3`, len 2).
-        let mut short_vs_long = BTreeMap::new();
-        short_vs_long.insert(
-            "o3".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 2.0,
-                output_per_mtok: 8.0,
-                ..Default::default()
-            },
-        );
-        short_vs_long.insert(
-            "o3-pro".to_string(),
-            ModelPricingRate {
-                input_per_mtok: 20.0,
-                output_per_mtok: 80.0,
-                ..Default::default()
-            },
-        );
-        let short_vs_long_catalog = PricingCatalog::from_models(short_vs_long);
-        let (o3_key, o3_usd) = short_vs_long_catalog
-            .estimate_cost(&["o3 Pro (High)"], 1_000_000, 0, 0, 0)
-            .unwrap();
-        assert_eq!(o3_key, "o3-pro");
-        assert!((o3_usd - 20.0).abs() < 1e-6);
+        let short_vs_long = catalog_from(&[("o3", 2.0, 8.0), ("o3-pro", 20.0, 80.0)]);
+        hit(&short_vs_long, &["o3 Pro (High)"], "o3-pro", 20.0);
     }
 
     #[test]
     fn context_tiered_pricing_applies_cost_tiers_and_over_200k_fallback() {
         let sample_api = r#"{
-          "openai": {
-            "models": {
-              "gpt-5.4": {
-                "cost": {
-                  "input": 2.5,
-                  "output": 15.0,
-                  "cache_read": 0.25,
-                  "cache_write": 3.0,
-                  "tiers": [
-                    { "tier": { "type": "batch", "size": 1000 }, "input": 99.0 },
-                    { "tier": { "type": "context", "size": 272000 }, "input": 5.0, "output": 22.5, "cache_read": 0.5 }
-                  ]
-                }
-              }
-            }
-          },
-          "anthropic": {
-            "models": {
-              "claude-haiku-next": {
-                "cost": {
-                  "input": 1.0,
-                  "output": 5.0,
-                  "cache_read": 0.1,
-                  "cache_write": 1.25,
-                  "tiers": [
-                    { "tier": { "type": "context", "size": 200000 }, "input": 3.0, "output": 15.0 },
-                    { "tier": { "type": "context", "size": 100000 }, "input": 2.0, "output": 10.0 }
-                  ],
-                  "context_over_200k": { "input": 99.0, "output": 99.0 }
-                }
-              },
-              "claude-sonnet-legacy": {
-                "cost": {
-                  "input": 3.0,
-                  "output": 15.0,
-                  "cache_read": 0.3,
-                  "cache_write": 3.75,
-                  "context_over_200k": { "input": 6.0, "output": 22.5, "cache_read": 0.6 }
-                }
-              }
-            }
-          }
+          "openai": { "models": { "gpt-5.4": { "cost": {
+            "input": 2.5, "output": 15.0, "cache_read": 0.25, "cache_write": 3.0,
+            "tiers": [
+              { "tier": { "type": "batch", "size": 1000 }, "input": 99.0 },
+              { "tier": { "type": "context", "size": 272000 }, "input": 5.0, "output": 22.5, "cache_read": 0.5 }
+            ]
+          } } } },
+          "anthropic": { "models": {
+            "claude-haiku-next": { "cost": {
+              "input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25,
+              "tiers": [
+                { "tier": { "type": "context", "size": 200000 }, "input": 3.0, "output": 15.0 },
+                { "tier": { "type": "context", "size": 100000 }, "input": 2.0, "output": 10.0 }
+              ],
+              "context_over_200k": { "input": 99.0, "output": 99.0 }
+            } },
+            "claude-sonnet-legacy": { "cost": {
+              "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75,
+              "context_over_200k": { "input": 6.0, "output": 22.5, "cache_read": 0.6 }
+            } }
+          } }
         }"#;
 
-        let catalog = PricingCatalog::from_models(parse_models_dev_json(sample_api).unwrap());
+        let cat = PricingCatalog::from_models(parse_models_dev_json(sample_api).unwrap());
+        let t = |m, toks, usd| tiered(&cat, m, toks, usd);
+        t("gpt-5.4", (172_000, 100_000, 0, 100_000), 1.955);
+        t("gpt-5.4", (172_001, 100_000, 0, 100_000), 3.160_005);
+        t("gpt-5.4", (200_000, 0, 100_000, 0), 1.3);
+        t("claude-haiku-next", (100_000, 0, 0, 0), 0.1);
+        t("claude-haiku-next", (100_001, 0, 0, 0), 0.200_002);
+        t("claude-haiku-next", (200_000, 0, 0, 0), 0.4);
+        t("claude-haiku-next", (200_001, 0, 0, 0), 0.600_003);
+        t("claude-sonnet-legacy", (100_000, 50_000, 50_000, 0), 0.5025);
+        t(
+            "claude-sonnet-legacy",
+            (100_001, 50_000, 50_000, 0),
+            0.817_506,
+        );
+    }
 
-        // OpenAI 272K context tier: <= 272_000 uses base rate, > 272_000 uses tier rate (inheriting cache_write).
-        let (_, openai_at_threshold) = catalog
-            .estimate_cost(&["gpt-5.4"], 172_000, 100_000, 0, 100_000)
-            .unwrap();
-        assert!((openai_at_threshold - 1.955).abs() < 1e-6);
-
-        let (_, openai_above_threshold) = catalog
-            .estimate_cost(&["gpt-5.4"], 172_001, 100_000, 0, 100_000)
-            .unwrap();
-        assert!((openai_above_threshold - 3.160_005).abs() < 1e-6);
-
-        let (_, openai_inherited_cache_write) = catalog
-            .estimate_cost(&["gpt-5.4"], 200_000, 0, 100_000, 0)
-            .unwrap();
-        assert!((openai_inherited_cache_write - 1.3).abs() < 1e-6);
-
-        // Multi-tier 100K/200K model (`tiers` takes precedence over `context_over_200k`).
-        let (_, haiku_at_100k) = catalog
-            .estimate_cost(&["claude-haiku-next"], 100_000, 0, 0, 0)
-            .unwrap();
-        assert!((haiku_at_100k - 0.1).abs() < 1e-6);
-
-        let (_, haiku_above_100k) = catalog
-            .estimate_cost(&["claude-haiku-next"], 100_001, 0, 0, 0)
-            .unwrap();
-        assert!((haiku_above_100k - 0.200_002).abs() < 1e-6);
-
-        let (_, haiku_at_200k) = catalog
-            .estimate_cost(&["claude-haiku-next"], 200_000, 0, 0, 0)
-            .unwrap();
-        assert!((haiku_at_200k - 0.4).abs() < 1e-6);
-
-        let (_, haiku_above_200k) = catalog
-            .estimate_cost(&["claude-haiku-next"], 200_001, 0, 0, 0)
-            .unwrap();
-        assert!((haiku_above_200k - 0.600_003).abs() < 1e-6);
-
-        // Legacy `context_over_200k` fallback when `tiers` is absent.
-        let (_, legacy_at_200k) = catalog
-            .estimate_cost(&["claude-sonnet-legacy"], 100_000, 50_000, 50_000, 0)
-            .unwrap();
-        assert!((legacy_at_200k - 0.5025).abs() < 1e-6);
-
-        let (_, legacy_above_200k) = catalog
-            .estimate_cost(&["claude-sonnet-legacy"], 100_001, 50_000, 50_000, 0)
-            .unwrap();
-        assert!((legacy_above_200k - 0.817_506).abs() < 1e-6);
+    #[cfg(unix)]
+    fn assert_symlink_cache_rejected(dir: &Path) {
+        assert_eq!(
+            pricing_cache_fingerprint(Some(dir)),
+            PricingFileFingerprint::default()
+        );
+        assert!(load_cached_file(&dir.join(MODELS_DEV_CACHE_FILE)).is_none());
+        assert_eq!(inspect_pricing_cache(dir, 1000), "symlink (ignored)");
     }
 
     #[cfg(unix)]
@@ -1713,32 +1267,14 @@ mod tests {
         fs::write(&real_file, r#"{"fetched_at":1000,"models":{}}"#).unwrap();
         assert!(pricing_cache_fingerprint(Some(&real_dir)).exists);
 
-        // Symlinked pricing file is rejected by fingerprint, loader, and inspector.
-        let file_link_dir = dir.path().join("file_link");
-        fs::create_dir_all(&file_link_dir).unwrap();
-        symlink(&real_file, file_link_dir.join(MODELS_DEV_CACHE_FILE)).unwrap();
-        assert_eq!(
-            pricing_cache_fingerprint(Some(&file_link_dir)),
-            PricingFileFingerprint::default()
-        );
-        assert!(load_cached_file(&file_link_dir.join(MODELS_DEV_CACHE_FILE)).is_none());
-        assert_eq!(
-            inspect_pricing_cache(&file_link_dir, 1000),
-            "symlink (ignored)"
-        );
+        let file_link = dir.path().join("file_link");
+        fs::create_dir_all(&file_link).unwrap();
+        symlink(&real_file, file_link.join(MODELS_DEV_CACHE_FILE)).unwrap();
+        assert_symlink_cache_rejected(&file_link);
 
-        // Symlinked cache parent directory is also rejected consistently.
         let sym_parent = dir.path().join("sym_parent");
         symlink(&real_dir, &sym_parent).unwrap();
-        assert_eq!(
-            pricing_cache_fingerprint(Some(&sym_parent)),
-            PricingFileFingerprint::default()
-        );
-        assert!(load_cached_file(&sym_parent.join(MODELS_DEV_CACHE_FILE)).is_none());
-        assert_eq!(
-            inspect_pricing_cache(&sym_parent, 1000),
-            "symlink (ignored)"
-        );
+        assert_symlink_cache_rejected(&sym_parent);
     }
 
     #[cfg(unix)]
@@ -1753,49 +1289,40 @@ mod tests {
         let sym_dir = dir.path().join("sym_dir");
         symlink(&real_dir, &sym_dir).unwrap();
 
-        // Symlinked cache dir: never spawns background sync, never writes .err, never fetches.
-        let spawns = Cell::new(0usize);
-        maybe_spawn_pricing_sync_if_stale_with(Some(&sym_dir), 10_000, || {
-            spawns.set(spawns.get() + 1);
-        });
-        assert_eq!(spawns.get(), 0);
-        assert!(!real_dir.join(MODELS_DEV_ERR_FILE).exists());
+        let (spawns, fetches) = (Cell::new(0usize), Cell::new(0usize));
+        let spawn_at = |d: &Path, now| {
+            maybe_spawn_pricing_sync_if_stale_with(Some(d), now, || spawns.set(spawns.get() + 1));
+        };
+        let sync_err_kind = |d: &Path| {
+            sync_models_dev_to_dir(d, 10_000, |_| {
+                fetches.set(fetches.get() + 1);
+                Ok("{}".to_string())
+            })
+            .unwrap_err()
+            .kind()
+        };
 
-        let fetches = Cell::new(0usize);
-        let sync_err = sync_models_dev_to_dir(&sym_dir, 10_000, |_| {
-            fetches.set(fetches.get() + 1);
-            Ok("{}".to_string())
-        })
-        .unwrap_err();
-        assert_eq!(sync_err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(fetches.get(), 0);
+        // Symlinked cache dir.
+        spawn_at(&sym_dir, 10_000);
+        assert_eq!(sync_err_kind(&sym_dir), io::ErrorKind::InvalidInput);
+        assert_eq!((spawns.get(), fetches.get()), (0, 0));
+        assert!(!real_dir.join(MODELS_DEV_ERR_FILE).exists());
         assert!(!real_dir.join(MODELS_DEV_CACHE_FILE).exists());
 
-        // Symlinked cache file inside real dir: rejects spawn, cooldown write, and sync.
+        // Symlinked cache file inside real dir.
         let file_link_dir = dir.path().join("file_link");
         fs::create_dir_all(&file_link_dir).unwrap();
         let sentinel_cache = dir.path().join("sentinel_cache.json");
         fs::write(&sentinel_cache, b"sentinel").unwrap();
         symlink(&sentinel_cache, file_link_dir.join(MODELS_DEV_CACHE_FILE)).unwrap();
 
-        maybe_spawn_pricing_sync_if_stale_with(Some(&file_link_dir), 10_000, || {
-            spawns.set(spawns.get() + 1);
-        });
-        assert_eq!(spawns.get(), 0);
+        spawn_at(&file_link_dir, 10_000);
+        assert_eq!(sync_err_kind(&file_link_dir), io::ErrorKind::InvalidInput);
+        assert_eq!((spawns.get(), fetches.get()), (0, 0));
         assert!(!file_link_dir.join(MODELS_DEV_ERR_FILE).exists());
-        assert_eq!(
-            sync_models_dev_to_dir(&file_link_dir, 10_000, |_| {
-                fetches.set(fetches.get() + 1);
-                Ok("{}".to_string())
-            })
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(fetches.get(), 0);
         assert_eq!(fs::read(&sentinel_cache).unwrap(), b"sentinel");
 
-        // Symlinked .err file inside real dir: rejects spawn/overwrite and sync does not unlink it.
+        // Symlinked .err file inside real dir: rejects spawn/overwrite and sync never unlinks it.
         let err_link_dir = dir.path().join("err_link");
         fs::create_dir_all(&err_link_dir).unwrap();
         let sentinel_err = dir.path().join("sentinel.err");
@@ -1803,12 +1330,9 @@ mod tests {
         let err_symlink = err_link_dir.join(MODELS_DEV_ERR_FILE);
         symlink(&sentinel_err, &err_symlink).unwrap();
 
-        maybe_spawn_pricing_sync_if_stale_with(Some(&err_link_dir), 10_000, || {
-            spawns.set(spawns.get() + 1);
-        });
+        spawn_at(&err_link_dir, 10_000);
         assert_eq!(spawns.get(), 0);
         assert_eq!(fs::read(&sentinel_err).unwrap(), b"keep");
-
         sync_models_dev_to_dir(&err_link_dir, 10_000, |_| Ok("{}".to_string())).unwrap();
         assert!(fs::symlink_metadata(&err_symlink)
             .unwrap()
@@ -1817,12 +1341,8 @@ mod tests {
         assert_eq!(fs::read(&sentinel_err).unwrap(), b"keep");
 
         // Regular cache dir spawns once and respects cooldown on subsequent ticks.
-        maybe_spawn_pricing_sync_if_stale_with(Some(&real_dir), 10_000, || {
-            spawns.set(spawns.get() + 1);
-        });
-        maybe_spawn_pricing_sync_if_stale_with(Some(&real_dir), 10_050, || {
-            spawns.set(spawns.get() + 1);
-        });
+        spawn_at(&real_dir, 10_000);
+        spawn_at(&real_dir, 10_050);
         assert_eq!(spawns.get(), 1);
         assert!(real_dir.join(MODELS_DEV_ERR_FILE).is_file());
     }

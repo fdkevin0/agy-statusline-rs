@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::discover_sqlite_db_targets;
-use super::summaries::{load_root_safety_index, RootSafetyIndex};
+use super::summaries::{load_root_safety_index, try_table_columns, RootSafetyIndex};
+use super::{discover_sqlite_db_targets, format_local_minute};
 use crate::agy::db::{read_db_with_seqlock, safe_sqlite_metadata, sidecar_path};
 use crate::sys::fs::{is_real_dir, modified_timestamp};
 use crate::sys::time::TimeZoneSpec;
@@ -89,15 +89,6 @@ pub(crate) struct CleanEmptyReport {
     pub(crate) conversations: Vec<EmptyConversationCandidate>,
 }
 
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|v| v != 0)
-}
-
 fn table_has_any_row(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
     let sql = format!("SELECT EXISTS(SELECT 1 FROM \"{table}\" LIMIT 1)");
     conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
@@ -107,24 +98,17 @@ fn table_has_any_row(conn: &Connection, table: &str) -> Result<bool, rusqlite::E
 /// Returns `true` strictly when `conn` has a `steps` table with zero rows, and no rows
 /// in `gen_metadata` or `parent_references` (when present). Fails closed on any SQLite error.
 fn is_conversation_db_empty(conn: &Connection) -> bool {
-    let Ok(has_steps_table) = table_exists(conn, "steps") else {
-        return false;
-    };
-    if !has_steps_table {
-        return false;
-    }
-    if table_has_any_row(conn, "steps").unwrap_or(true) {
+    if try_table_columns(conn, "steps").is_none_or(|cols| cols.is_empty())
+        || table_has_any_row(conn, "steps").unwrap_or(true)
+    {
         return false;
     }
     for table in ["gen_metadata", "parent_references"] {
-        match table_exists(conn, table) {
-            Ok(true) => {
-                if table_has_any_row(conn, table).unwrap_or(true) {
-                    return false;
-                }
-            }
-            Ok(false) => {}
-            Err(_) => return false,
+        let Some(cols) = try_table_columns(conn, table) else {
+            return false;
+        };
+        if !cols.is_empty() && table_has_any_row(conn, table).unwrap_or(true) {
+            return false;
         }
     }
     true
@@ -175,12 +159,6 @@ fn collect_empty_dir_tree(
     }
     post_order.push(dir.to_path_buf());
     true
-}
-
-/// Checks whether `dir` is a real non-symlink directory containing zero files and zero symlinks
-/// (only empty subdirectories, bounded by depth and entry count).
-fn is_empty_brain_skeleton_dir(dir: &Path) -> bool {
-    collect_empty_brain_dirs(dir).is_some()
 }
 
 /// Removes a verified empty directory tree bottom-up using only `fs::remove_dir`, which refuses
@@ -268,13 +246,8 @@ pub(in crate::stats) fn scan_empty_conversations(
         }
 
         let brain_dir = target.root.join("brain").join(&target.conversation_id);
-        let has_empty_brain_dir = is_empty_brain_skeleton_dir(&brain_dir);
-        let last_modified_local = if mtime_secs > 0 {
-            let dt = tz.local_datetime_string(mtime_secs);
-            dt.get(..16).unwrap_or(&dt).to_string()
-        } else {
-            String::new()
-        };
+        let has_empty_brain_dir = collect_empty_brain_dirs(&brain_dir).is_some();
+        let last_modified_local = format_local_minute(tz, mtime_secs);
 
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(target.db_size_bytes);
         report.conversations.push(EmptyConversationCandidate {
@@ -314,28 +287,20 @@ fn delete_candidate(
     let db_bytes = meta.len();
     fs::remove_file(&cand.db_path).ok()?;
 
-    let mut freed_bytes = db_bytes;
-    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&sidecar_path(
-        &cand.db_path,
-        "-wal",
-    )));
-    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&sidecar_path(
-        &cand.db_path,
-        "-shm",
-    )));
     let precompact = cand
         .root
         .join("conversations_precompact")
         .join(format!("{}.db", cand.conversation_id));
-    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&precompact));
-    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&sidecar_path(
-        &precompact,
-        "-wal",
-    )));
-    freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&sidecar_path(
-        &precompact,
-        "-shm",
-    )));
+    let mut freed_bytes = db_bytes;
+    for path in [
+        sidecar_path(&cand.db_path, "-wal"),
+        sidecar_path(&cand.db_path, "-shm"),
+        precompact.clone(),
+        sidecar_path(&precompact, "-wal"),
+        sidecar_path(&precompact, "-shm"),
+    ] {
+        freed_bytes = freed_bytes.saturating_add(remove_regular_file_if_present(&path));
+    }
 
     if let Some(cdir) = cache_dir {
         let shard = cdir.join(format!("cost_{}.pb", cand.conversation_id));
@@ -439,6 +404,12 @@ pub fn run_clean_empty_conversations_command<R: BufRead, W: Write>(
     )
 }
 
+fn write_json_report<W: Write>(report: &CleanEmptyReport, out: &mut W) -> io::Result<()> {
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| io::Error::other(format!("failed to serialize JSON: {e}")))?;
+    writeln!(out, "{json}")
+}
+
 fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
     roots: &[(&'static str, PathBuf)],
     cache_dir: Option<&Path>,
@@ -451,27 +422,21 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
     let mut report = scan_empty_conversations(roots, tz, now_unix_secs, opts.min_age_secs);
 
     if report.matched == 0 {
-        if opts.json {
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|e| io::Error::other(format!("failed to serialize JSON: {e}")))?;
-            writeln!(out, "{json}")?;
+        return if opts.json {
+            write_json_report(&report, out)
         } else {
-            writeln!(out, "No empty conversations found.")?;
-        }
-        return Ok(());
+            writeln!(out, "No empty conversations found.")
+        };
     }
 
     if opts.mode == CleanEmptyMode::DryRun {
         report.dry_run = true;
-        if opts.json {
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|e| io::Error::other(format!("failed to serialize JSON: {e}")))?;
-            writeln!(out, "{json}")?;
+        return if opts.json {
+            write_json_report(&report, out)
         } else {
             write_preview_table(&report, out)?;
-            writeln!(out, "Dry run: no files were modified.")?;
-        }
-        return Ok(());
+            writeln!(out, "Dry run: no files were modified.")
+        };
     }
 
     if opts.mode == CleanEmptyMode::Interactive {
@@ -487,8 +452,7 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
         stdin.read_line(&mut answer)?;
         let trimmed = answer.trim();
         if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
-            writeln!(out, "Aborted.")?;
-            return Ok(());
+            return writeln!(out, "Aborted.");
         }
     }
 
@@ -503,46 +467,42 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
                     report.removed_brain_dirs += 1;
                 }
             }
-            None => {
-                report.failed += 1;
-            }
+            None => report.failed += 1,
         }
     }
     report.reclaimed_bytes = actual_reclaimed;
 
     if opts.json {
-        let json = serde_json::to_string_pretty(&report)
-            .map_err(|e| io::Error::other(format!("failed to serialize JSON: {e}")))?;
-        writeln!(out, "{json}")?;
-    } else {
+        return write_json_report(&report, out);
+    }
+    write!(
+        out,
+        "Deleted {} empty conversation(s), reclaimed {}",
+        report.deleted,
+        format_bytes_human(report.reclaimed_bytes)
+    )?;
+    if report.removed_brain_dirs > 0 {
         write!(
             out,
-            "Deleted {} empty conversation(s), reclaimed {}",
-            report.deleted,
-            format_bytes_human(report.reclaimed_bytes)
+            " (removed {} empty brain dirs)",
+            report.removed_brain_dirs
         )?;
-        if report.removed_brain_dirs > 0 {
-            write!(
-                out,
-                " (removed {} empty brain dirs)",
-                report.removed_brain_dirs
-            )?;
-        }
-        if report.failed > 0 {
-            write!(out, " ({} failed)", report.failed)?;
-        }
-        writeln!(out, ".")?;
     }
-    Ok(())
+    if report.failed > 0 {
+        write!(out, " ({} failed)", report.failed)?;
+    }
+    writeln!(out, ".")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::io::Cursor;
 
-    fn create_conv_db(path: &Path, steps_rows: i64, gen_rows: i64) {
-        let conn = Connection::open(path).unwrap();
+    use super::*;
+    use crate::stats::test_util::SummariesDbBuilder;
+
+    fn create_conv_db(conv_dir: &Path, id: &str, steps_rows: i64) {
+        let conn = Connection::open(conv_dir.join(format!("{id}.db"))).unwrap();
         conn.execute_batch(
             "CREATE TABLE trajectory_meta (k TEXT, v TEXT);
              INSERT INTO trajectory_meta VALUES ('id', 'x');
@@ -557,13 +517,31 @@ mod tests {
             )
             .unwrap();
         }
-        for i in 0..gen_rows {
-            conn.execute(
-                "INSERT INTO gen_metadata (idx, data) VALUES (?1, X'01')",
-                [i],
-            )
-            .unwrap();
-        }
+    }
+
+    fn run_clean(
+        roots: &[(&'static str, PathBuf)],
+        cache_dir: &Path,
+        mode: CleanEmptyMode,
+        json: bool,
+        stdin: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        run_clean_empty_conversations_command_with_tz(
+            roots,
+            Some(cache_dir),
+            &TimeZoneSpec::utc(),
+            2_000_000_000,
+            CleanEmptyOptions {
+                mode,
+                min_age_secs: 0,
+                json,
+            },
+            &mut Cursor::new(stdin),
+            &mut out,
+        )
+        .unwrap();
+        out
     }
 
     #[test]
@@ -575,151 +553,98 @@ mod tests {
         fs::create_dir_all(&conv_dir).unwrap();
         fs::create_dir_all(&cache_dir).unwrap();
 
-        let id_empty = "11111111-1111-1111-1111-111111111111";
-        let id_non_empty = "22222222-2222-2222-2222-222222222222";
-        let id_parent = "33333333-3333-3333-3333-333333333333";
-        let id_active_wal = "44444444-4444-4444-4444-444444444444";
-        let id_keep_brain = "55555555-5555-5555-5555-555555555555";
+        let (id_empty, id_non_empty, id_parent, id_active_wal, id_keep_brain) = (
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            "33333333-3333-3333-3333-333333333333",
+            "44444444-4444-4444-4444-444444444444",
+            "55555555-5555-5555-5555-555555555555",
+        );
+        create_conv_db(&conv_dir, id_empty, 0);
+        create_conv_db(&conv_dir, id_non_empty, 1);
+        create_conv_db(&conv_dir, id_parent, 0);
+        create_conv_db(&conv_dir, id_active_wal, 0);
+        create_conv_db(&conv_dir, id_keep_brain, 0);
 
-        create_conv_db(&conv_dir.join(format!("{id_empty}.db")), 0, 0);
-        create_conv_db(&conv_dir.join(format!("{id_non_empty}.db")), 1, 0);
-        create_conv_db(&conv_dir.join(format!("{id_parent}.db")), 0, 0);
-        create_conv_db(&conv_dir.join(format!("{id_active_wal}.db")), 0, 0);
-        create_conv_db(&conv_dir.join(format!("{id_keep_brain}.db")), 0, 0);
-
-        // Non-empty WAL marks id_active_wal as active.
         fs::write(
             conv_dir.join(format!("{id_active_wal}.db-wal")),
             b"wal-data",
         )
         .unwrap();
-
-        // Empty brain skeleton for id_empty (should be removed).
         fs::create_dir_all(cli_root.join("brain").join(id_empty).join("scratch")).unwrap();
         fs::create_dir_all(cli_root.join("brain").join(id_empty).join(".user_uploaded")).unwrap();
 
-        // Non-empty brain dir for id_keep_brain (DB removed, brain dir preserved).
-        fs::create_dir_all(cli_root.join("brain").join(id_keep_brain).join("scratch")).unwrap();
-        fs::write(
-            cli_root
-                .join("brain")
-                .join(id_keep_brain)
-                .join("scratch")
-                .join("notes.md"),
-            b"keep me",
-        )
-        .unwrap();
+        let keep_note = cli_root
+            .join("brain")
+            .join(id_keep_brain)
+            .join("scratch/notes.md");
+        fs::create_dir_all(keep_note.parent().unwrap()).unwrap();
+        fs::write(&keep_note, b"keep me").unwrap();
 
-        // Stale cost shard and precompact backup (+ -wal/-shm sidecars) for id_empty.
         fs::write(cache_dir.join(format!("cost_{id_empty}.pb")), b"shard").unwrap();
-        let precompact_dir = cli_root.join("conversations_precompact");
-        fs::create_dir_all(&precompact_dir).unwrap();
-        fs::write(precompact_dir.join(format!("{id_empty}.db")), b"backup").unwrap();
-        fs::write(precompact_dir.join(format!("{id_empty}.db-wal")), b"wal").unwrap();
-        fs::write(precompact_dir.join(format!("{id_empty}.db-shm")), b"shm").unwrap();
+        let pre = cli_root.join("conversations_precompact");
+        fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join(format!("{id_empty}.db")), b"backup").unwrap();
+        fs::write(pre.join(format!("{id_empty}.db-wal")), b"wal").unwrap();
+        fs::write(pre.join(format!("{id_empty}.db-shm")), b"shm").unwrap();
 
-        // Mark id_parent as a parent in conversation_summaries.db.
-        let sum_conn = Connection::open(cli_root.join("conversation_summaries.db")).unwrap();
-        sum_conn
-            .execute_batch(&format!(
-                "CREATE TABLE conversation_summaries (conversation_id TEXT, parent_conversation_id TEXT, status TEXT, not_fully_idle INTEGER);
-                 INSERT INTO conversation_summaries VALUES ('{id_non_empty}', '{id_parent}', 'CASCADE_RUN_STATUS_IDLE', 0);"
-            ))
-            .unwrap();
-        drop(sum_conn);
+        SummariesDbBuilder::open(
+            &cli_root,
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, parent_conversation_id TEXT, status TEXT, not_fully_idle INTEGER);",
+        )
+        .exec("INSERT INTO conversation_summaries VALUES (?1, ?2, 'CASCADE_RUN_STATUS_IDLE', 0)", [id_non_empty, id_parent]);
 
         let roots = vec![("cli", cli_root.clone())];
-        let tz = TimeZoneSpec::utc();
-        let now = 2_000_000_000u64;
-
-        // 1) Dry run does not delete anything.
-        let mut dry_out = Vec::new();
-        run_clean_empty_conversations_command_with_tz(
+        let dry: serde_json::Value = serde_json::from_slice(&run_clean(
             &roots,
-            Some(&cache_dir),
-            &tz,
-            now,
-            CleanEmptyOptions {
-                mode: CleanEmptyMode::DryRun,
-                min_age_secs: 0,
-                json: true,
-            },
-            &mut Cursor::new(b""),
-            &mut dry_out,
-        )
+            &cache_dir,
+            CleanEmptyMode::DryRun,
+            true,
+            b"",
+        ))
         .unwrap();
-        let dry_json: serde_json::Value = serde_json::from_slice(&dry_out).unwrap();
-        assert_eq!(dry_json["dry_run"], true);
-        assert_eq!(dry_json["matched"], 2);
-        assert_eq!(dry_json["deleted"], 0);
-        assert_eq!(dry_json["skipped_active"], 1);
-        assert_eq!(dry_json["skipped_with_children"], 1);
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["matched"], 2);
+        assert_eq!(dry["deleted"], 0);
+        assert_eq!(dry["skipped_active"], 1);
+        assert_eq!(dry["skipped_with_children"], 1);
         assert!(conv_dir.join(format!("{id_empty}.db")).exists());
 
-        // 2) Interactive abort ("n") leaves files intact.
-        let mut abort_out = Vec::new();
-        run_clean_empty_conversations_command_with_tz(
+        let abort_out = run_clean(
             &roots,
-            Some(&cache_dir),
-            &tz,
-            now,
-            CleanEmptyOptions {
-                mode: CleanEmptyMode::Interactive,
-                min_age_secs: 0,
-                json: false,
-            },
-            &mut Cursor::new(b"n\n"),
-            &mut abort_out,
-        )
-        .unwrap();
+            &cache_dir,
+            CleanEmptyMode::Interactive,
+            false,
+            b"n\n",
+        );
         assert!(String::from_utf8(abort_out).unwrap().contains("Aborted."));
         assert!(conv_dir.join(format!("{id_empty}.db")).exists());
 
-        // 3) Mode::Yes deletes id_empty (+ empty brain + cost shard) and id_keep_brain DB (keeping non-empty brain).
-        let mut yes_out = Vec::new();
-        run_clean_empty_conversations_command_with_tz(
+        let yes: serde_json::Value = serde_json::from_slice(&run_clean(
             &roots,
-            Some(&cache_dir),
-            &tz,
-            now,
-            CleanEmptyOptions {
-                mode: CleanEmptyMode::Yes,
-                min_age_secs: 0,
-                json: true,
-            },
-            &mut Cursor::new(b""),
-            &mut yes_out,
-        )
+            &cache_dir,
+            CleanEmptyMode::Yes,
+            true,
+            b"",
+        ))
         .unwrap();
-        let yes_json: serde_json::Value = serde_json::from_slice(&yes_out).unwrap();
-        assert_eq!(yes_json["dry_run"], false);
-        assert_eq!(yes_json["deleted"], 2);
-        assert_eq!(yes_json["removed_brain_dirs"], 1);
+        assert_eq!(yes["dry_run"], false);
+        assert_eq!(yes["deleted"], 2);
+        assert_eq!(yes["removed_brain_dirs"], 1);
 
         assert!(!conv_dir.join(format!("{id_empty}.db")).exists());
         assert!(!cli_root.join("brain").join(id_empty).exists());
         assert!(!cache_dir.join(format!("cost_{id_empty}.pb")).exists());
         assert!(
-            !precompact_dir.join(format!("{id_empty}.db")).exists(),
-            "precompact backup db should be removed"
+            !pre.join(format!("{id_empty}.db")).exists()
+                && !pre.join(format!("{id_empty}.db-wal")).exists()
+                && !pre.join(format!("{id_empty}.db-shm")).exists()
         );
+        assert!(!conv_dir.join(format!("{id_keep_brain}.db")).exists() && keep_note.exists());
         assert!(
-            !precompact_dir.join(format!("{id_empty}.db-wal")).exists(),
-            "precompact -wal sidecar should be removed"
+            conv_dir.join(format!("{id_non_empty}.db")).exists()
+                && conv_dir.join(format!("{id_parent}.db")).exists()
+                && conv_dir.join(format!("{id_active_wal}.db")).exists()
         );
-        assert!(
-            !precompact_dir.join(format!("{id_empty}.db-shm")).exists(),
-            "precompact -shm sidecar should be removed"
-        );
-        assert!(!conv_dir.join(format!("{id_keep_brain}.db")).exists());
-        assert!(cli_root
-            .join("brain")
-            .join(id_keep_brain)
-            .join("scratch")
-            .join("notes.md")
-            .exists());
-        assert!(conv_dir.join(format!("{id_non_empty}.db")).exists());
-        assert!(conv_dir.join(format!("{id_parent}.db")).exists());
-        assert!(conv_dir.join(format!("{id_active_wal}.db")).exists());
     }
 }

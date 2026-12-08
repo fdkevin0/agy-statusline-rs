@@ -2,10 +2,19 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
+use super::step_idx;
 use crate::config::layout::{
     LayoutConfig, Preset, WidgetId, MAX_BAR_LENGTH, MAX_ROWS, MAX_SPEED_WARN_THRESHOLD,
     MIN_BAR_LENGTH, MIN_SPEED_WARN_THRESHOLD, SPEED_WARN_STEP,
 };
+
+const fn on_off(v: bool) -> &'static str {
+    if v {
+        "ON"
+    } else {
+        "OFF"
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingField {
@@ -40,6 +49,82 @@ impl SettingField {
         Self::Responsive,
         Self::SpeedWarn,
     ];
+
+    pub(super) fn row(self, state: &TuiEditorState) -> (&'static str, String) {
+        let c = &state.config;
+        let (label, val) = match self {
+            Self::Preset => {
+                let star = if c.matching_preset().is_none() {
+                    "*"
+                } else {
+                    ""
+                };
+                ("Preset", format!("{}{star}", state.preset.label()))
+            }
+            Self::Style => ("Style", c.style.label().into()),
+            Self::Theme => ("Theme", c.theme.label().into()),
+            Self::Separator => ("Separator", c.separator.label().into()),
+            Self::SpeedMode => ("Speed mode", c.speed_mode.label().into()),
+            Self::CtxMode => (
+                "Ctx mode",
+                if c.ctx_remaining {
+                    "Remaining %"
+                } else {
+                    "Used %"
+                }
+                .into(),
+            ),
+            Self::SmartHide => ("Smart hide", on_off(c.smart_hide).into()),
+            Self::GitDiff => ("Git diff", on_off(c.show_git_diff).into()),
+            Self::BarWidth => ("Bar width", format!("{} cols", c.bar_length)),
+            Self::AgyMode => (
+                "AGY mode",
+                if c.stack_with_default {
+                    "Stack Below"
+                } else {
+                    "Replace Default"
+                }
+                .into(),
+            ),
+            Self::Glyphs => ("Glyphs", c.glyph_mode.label().into()),
+            Self::Responsive => ("Responsive", on_off(c.responsive).into()),
+            Self::SpeedWarn => (
+                "Speed warn",
+                if c.speed_warn_threshold <= 0.0 {
+                    "OFF".into()
+                } else {
+                    format!("{:.0} tok/s", c.speed_warn_threshold)
+                },
+            ),
+        };
+        (label, val)
+    }
+
+    fn adjust(self, state: &mut TuiEditorState, dir: isize) {
+        let c = &mut state.config;
+        match self {
+            Self::Preset => state.apply_preset(state.preset.step(dir)),
+            Self::Style => c.style = c.style.step(dir),
+            Self::Theme => c.theme = c.theme.step(dir),
+            Self::Separator => c.separator = c.separator.step(dir),
+            Self::SpeedMode => c.speed_mode = c.speed_mode.step(dir),
+            Self::CtxMode => c.ctx_remaining = !c.ctx_remaining,
+            Self::SmartHide => c.smart_hide = !c.smart_hide,
+            Self::GitDiff => c.show_git_diff = !c.show_git_diff,
+            Self::BarWidth => {
+                c.bar_length = (c.bar_length as isize + dir)
+                    .clamp(MIN_BAR_LENGTH as isize, MAX_BAR_LENGTH as isize)
+                    as usize;
+            }
+            Self::AgyMode => c.stack_with_default = !c.stack_with_default,
+            Self::Glyphs => c.glyph_mode = c.glyph_mode.step(dir),
+            Self::Responsive => c.responsive = !c.responsive,
+            Self::SpeedWarn => {
+                c.speed_warn_threshold = (c.speed_warn_threshold + (dir as f64) * SPEED_WARN_STEP)
+                    .clamp(MIN_SPEED_WARN_THRESHOLD, MAX_SPEED_WARN_THRESHOLD);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,33 +243,22 @@ impl TuiEditorState {
     pub(super) fn apply_preset(&mut self, preset: Preset) {
         self.config = self.config.with_preset_preserving_prefs(preset);
         self.preset = preset;
-        self.canvas_row = 0;
-        self.canvas_col = 0;
+        (self.canvas_row, self.canvas_col) = (0, 0);
         self.drop_grabbed();
     }
 
     fn clamp_canvas_col(&mut self) {
-        let len = self.config.rows[self.canvas_row].len();
-        if len == 0 {
-            self.canvas_col = 0;
-        } else if self.canvas_col >= len {
-            self.canvas_col = len - 1;
-        }
+        self.canvas_col = self
+            .canvas_col
+            .min(self.config.rows[self.canvas_row].len().saturating_sub(1));
     }
 
-    fn swap_canvas_left(&mut self) {
+    fn swap_canvas(&mut self, dir: isize) {
         let row = &mut self.config.rows[self.canvas_row];
-        if self.canvas_col > 0 && self.canvas_col < row.len() {
-            row.swap(self.canvas_col, self.canvas_col - 1);
-            self.canvas_col -= 1;
-        }
-    }
-
-    fn swap_canvas_right(&mut self) {
-        let row = &mut self.config.rows[self.canvas_row];
-        if self.canvas_col + 1 < row.len() {
-            row.swap(self.canvas_col, self.canvas_col + 1);
-            self.canvas_col += 1;
+        let target = self.canvas_col as isize + dir;
+        if self.canvas_col < row.len() && (0..row.len() as isize).contains(&target) {
+            row.swap(self.canvas_col, target as usize);
+            self.canvas_col = target as usize;
         }
     }
 
@@ -200,17 +274,15 @@ impl TuiEditorState {
         }
     }
 
-    /// Switches focus to `pane`.
     pub(super) fn focus_pane(&mut self, pane: ActivePane) {
         self.active_pane = pane;
     }
 
-    /// Adjusts `setting_idx` by `dir` (`-1` or `+1`).
     pub(super) fn adjust_setting_at(&mut self, idx: usize, dir: isize) {
         self.focus_pane(ActivePane::Settings);
-        if idx < SettingField::ALL.len() {
+        if let Some(&field) = SettingField::ALL.get(idx) {
             self.settings_idx = idx;
-            self.adjust_setting(dir);
+            field.adjust(self, dir);
         }
     }
 
@@ -233,8 +305,7 @@ impl TuiEditorState {
                 let target_len = self.config.rows[row].len();
                 let insert_idx = col.map_or(target_len, |c| c.min(target_len));
                 self.config.rows[row].insert(insert_idx, w);
-                self.canvas_row = row;
-                self.canvas_col = insert_idx;
+                (self.canvas_row, self.canvas_col) = (row, insert_idx);
             }
             return;
         }
@@ -247,15 +318,12 @@ impl TuiEditorState {
         }
     }
 
-    /// Moves the Canvas row selection by `delta` (`-1` or `+1`) without moving a grabbed pill.
     pub(super) fn scroll_canvas(&mut self, delta: isize) {
         self.active_pane = ActivePane::Canvas { grabbed: false };
-        let next = (self.canvas_row as isize + delta).clamp(0, (MAX_ROWS - 1) as isize);
-        self.canvas_row = next as usize;
+        self.canvas_row = step_idx(self.canvas_row, delta, MAX_ROWS);
         self.clamp_canvas_col();
     }
 
-    /// Removes the pill at `(row, col)` if present.
     pub(super) fn remove_canvas_pill(&mut self, row: usize, col: usize) {
         if row < MAX_ROWS && col < self.config.rows[row].len() {
             self.active_pane = ActivePane::Canvas { grabbed: false };
@@ -265,7 +333,6 @@ impl TuiEditorState {
         }
     }
 
-    /// Selects and toggles the widget at `idx` in `Catalog`.
     pub(super) fn click_catalog(&mut self, idx: usize) {
         self.focus_pane(ActivePane::Catalog);
         if idx < WidgetId::ALL.len() {
@@ -274,19 +341,14 @@ impl TuiEditorState {
         }
     }
 
-    /// Moves `catalog_idx` by `delta` (`-1` or `+1`).
     pub(super) fn scroll_catalog(&mut self, delta: isize) {
         self.focus_pane(ActivePane::Catalog);
-        let next = (self.catalog_idx as isize + delta).clamp(0, (WidgetId::ALL.len() - 1) as isize);
-        self.catalog_idx = next as usize;
+        self.catalog_idx = step_idx(self.catalog_idx, delta, WidgetId::ALL.len());
     }
 
-    /// Moves `settings_idx` by `delta` (`-1` or `+1`).
     pub(super) fn scroll_settings(&mut self, delta: isize) {
         self.focus_pane(ActivePane::Settings);
-        let next =
-            (self.settings_idx as isize + delta).clamp(0, (SettingField::ALL.len() - 1) as isize);
-        self.settings_idx = next as usize;
+        self.settings_idx = step_idx(self.settings_idx, delta, SettingField::ALL.len());
     }
 
     fn toggle_catalog_widget(&mut self) {
@@ -297,39 +359,11 @@ impl TuiEditorState {
         }
     }
 
-    fn adjust_setting(&mut self, dir: isize) {
-        match SettingField::ALL[self.settings_idx] {
-            SettingField::Preset => self.apply_preset(self.preset.step(dir)),
-            SettingField::Style => self.config.style = self.config.style.step(dir),
-            SettingField::Theme => self.config.theme = self.config.theme.step(dir),
-            SettingField::Separator => self.config.separator = self.config.separator.step(dir),
-            SettingField::SpeedMode => self.config.speed_mode = self.config.speed_mode.step(dir),
-            SettingField::CtxMode => self.config.ctx_remaining = !self.config.ctx_remaining,
-            SettingField::SmartHide => self.config.smart_hide = !self.config.smart_hide,
-            SettingField::GitDiff => self.config.show_git_diff = !self.config.show_git_diff,
-            SettingField::BarWidth => {
-                self.config.bar_length = (self.config.bar_length as isize + dir)
-                    .clamp(MIN_BAR_LENGTH as isize, MAX_BAR_LENGTH as isize)
-                    as usize;
-            }
-            SettingField::AgyMode => {
-                self.config.stack_with_default = !self.config.stack_with_default;
-            }
-            SettingField::Glyphs => self.config.glyph_mode = self.config.glyph_mode.step(dir),
-            SettingField::Responsive => self.config.responsive = !self.config.responsive,
-            SettingField::SpeedWarn => {
-                self.config.speed_warn_threshold = (self.config.speed_warn_threshold
-                    + (dir as f64) * SPEED_WARN_STEP)
-                    .clamp(MIN_SPEED_WARN_THRESHOLD, MAX_SPEED_WARN_THRESHOLD);
-            }
-        }
-    }
-
     fn handle_canvas_key(&mut self, code: KeyCode, grabbed: bool) {
         if grabbed {
             match code {
-                KeyCode::Left | KeyCode::Char('h') => self.swap_canvas_left(),
-                KeyCode::Right | KeyCode::Char('l') => self.swap_canvas_right(),
+                KeyCode::Left | KeyCode::Char('h') => self.swap_canvas(-1),
+                KeyCode::Right | KeyCode::Char('l') => self.swap_canvas(1),
                 KeyCode::Up | KeyCode::Char('k') => self.move_grabbed_row(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.move_grabbed_row(1),
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ' | 'm') => self.drop_grabbed(),
@@ -337,78 +371,34 @@ impl TuiEditorState {
             }
             return;
         }
-
+        let row_len = self.config.rows[self.canvas_row].len();
         match code {
-            KeyCode::Up | KeyCode::Char('k') if self.canvas_row > 0 => {
-                self.canvas_row -= 1;
-                self.clamp_canvas_col();
-            }
-            KeyCode::Down | KeyCode::Char('j') if self.canvas_row + 1 < MAX_ROWS => {
-                self.canvas_row += 1;
-                self.clamp_canvas_col();
-            }
-            KeyCode::Left | KeyCode::Char('h') if self.canvas_col > 0 => {
-                self.canvas_col -= 1;
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_canvas(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_canvas(1),
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.canvas_col = step_idx(self.canvas_col, -1, row_len);
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.canvas_col + 1 < self.config.rows[self.canvas_row].len() {
-                    self.canvas_col += 1;
-                }
+                self.canvas_col = step_idx(self.canvas_col, 1, row_len);
             }
-            KeyCode::Char('[') => self.swap_canvas_left(),
-            KeyCode::Char(']') => self.swap_canvas_right(),
+            KeyCode::Char('[') => self.swap_canvas(-1),
+            KeyCode::Char(']') => self.swap_canvas(1),
             KeyCode::Enter | KeyCode::Char('m') => {
-                if self.config.rows[self.canvas_row].is_empty() {
-                    self.active_pane = ActivePane::Catalog;
+                self.active_pane = if row_len == 0 {
+                    ActivePane::Catalog
                 } else {
-                    self.active_pane = ActivePane::Canvas { grabbed: true };
-                }
+                    ActivePane::Canvas { grabbed: true }
+                };
             }
             KeyCode::Char(' ' | 'x') | KeyCode::Backspace | KeyCode::Delete => {
-                if self.config.rows[self.canvas_row].is_empty() {
+                if row_len == 0 {
                     if matches!(code, KeyCode::Char(' ')) {
                         self.active_pane = ActivePane::Catalog;
                     }
-                } else if self.canvas_col < self.config.rows[self.canvas_row].len() {
+                } else if self.canvas_col < row_len {
                     self.config.rows[self.canvas_row].remove(self.canvas_col);
                     self.clamp_canvas_col();
                 }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_catalog_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Up | KeyCode::Char('k') if self.catalog_idx > 0 => {
-                self.catalog_idx -= 1;
-            }
-            KeyCode::Down | KeyCode::Char('j') if self.catalog_idx + 1 < WidgetId::ALL.len() => {
-                self.catalog_idx += 1;
-            }
-            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_catalog_widget(),
-            KeyCode::Char('+') if WidgetId::ALL[self.catalog_idx] == WidgetId::Spacer => {
-                if let Some(col) = self.config.add_extra_spacer(self.canvas_row) {
-                    self.canvas_col = col;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_settings_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Up | KeyCode::Char('k') if self.settings_idx > 0 => {
-                self.settings_idx -= 1;
-            }
-            KeyCode::Down | KeyCode::Char('j')
-                if self.settings_idx + 1 < SettingField::ALL.len() =>
-            {
-                self.settings_idx += 1;
-            }
-            KeyCode::Left | KeyCode::Char('h') => self.adjust_setting(-1),
-            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => {
-                self.adjust_setting(1);
             }
             _ => {}
         }
@@ -433,10 +423,10 @@ impl TuiEditorState {
 
         if !self.is_grabbed() {
             match code {
+                KeyCode::Char('S') => return ExitOutcome::SaveOnly,
                 KeyCode::Char('s') if mods.contains(KeyModifiers::CONTROL) => {
                     return ExitOutcome::SaveOnly
                 }
-                KeyCode::Char('S') => return ExitOutcome::SaveOnly,
                 KeyCode::Char('s') => return ExitOutcome::SaveAndApply,
                 KeyCode::Char('q') | KeyCode::Esc => return ExitOutcome::Quit,
                 KeyCode::Char('w') => {
@@ -455,8 +445,28 @@ impl TuiEditorState {
 
         match self.active_pane {
             ActivePane::Canvas { grabbed } => self.handle_canvas_key(code, grabbed),
-            ActivePane::Catalog => self.handle_catalog_key(code),
-            ActivePane::Settings => self.handle_settings_key(code),
+            ActivePane::Catalog => match code {
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_catalog(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_catalog(1),
+                KeyCode::Char(' ') | KeyCode::Enter => self.toggle_catalog_widget(),
+                KeyCode::Char('+') if WidgetId::ALL[self.catalog_idx] == WidgetId::Spacer => {
+                    if let Some(col) = self.config.add_extra_spacer(self.canvas_row) {
+                        self.canvas_col = col;
+                    }
+                }
+                _ => {}
+            },
+            ActivePane::Settings => match code {
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_settings(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_settings(1),
+                KeyCode::Left | KeyCode::Char('h') => {
+                    SettingField::ALL[self.settings_idx].adjust(self, -1);
+                }
+                KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => {
+                    SettingField::ALL[self.settings_idx].adjust(self, 1);
+                }
+                _ => {}
+            },
         }
         ExitOutcome::Continue
     }
@@ -467,26 +477,23 @@ mod tests {
     use super::*;
     use crate::config::layout::{GlyphMode, SpeedMode, ThemeStyle, VisualStyle};
 
+    fn press(ed: &mut TuiEditorState, code: KeyCode) -> ExitOutcome {
+        ed.handle_key(code, KeyModifiers::NONE)
+    }
+
     #[test]
     fn move_mode_swaps_within_and_across_rows() {
         let mut ed = TuiEditorState::new(LayoutConfig::preset_full());
-        assert_eq!(
-            ed.handle_key(KeyCode::Enter, KeyModifiers::NONE),
-            ExitOutcome::Continue
-        );
-        assert!(ed.is_grabbed(), "Enter grabs selected pill");
-        ed.handle_key(KeyCode::Right, KeyModifiers::NONE);
-        assert_eq!(ed.config.rows[0][1], WidgetId::State, "swapped right");
+        assert_eq!(press(&mut ed, KeyCode::Enter), ExitOutcome::Continue);
+        assert!(ed.is_grabbed());
+        press(&mut ed, KeyCode::Right);
+        assert_eq!(ed.config.rows[0][1], WidgetId::State);
 
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        assert_eq!(ed.canvas_row, 1, "moved down to row 1");
-        assert_eq!(
-            ed.config.rows[1].last().copied(),
-            Some(WidgetId::State),
-            "appended to row 1"
-        );
-        ed.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!ed.is_grabbed(), "Enter drops grabbed pill");
+        press(&mut ed, KeyCode::Down);
+        assert_eq!(ed.canvas_row, 1);
+        assert_eq!(ed.config.rows[1].last().copied(), Some(WidgetId::State));
+        press(&mut ed, KeyCode::Enter);
+        assert!(!ed.is_grabbed());
     }
 
     #[test]
@@ -495,25 +502,25 @@ mod tests {
         assert_eq!(ed.preset, Preset::Minimal);
         assert!(ed.config.matching_preset().is_some());
 
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        press(&mut ed, KeyCode::Down);
+        press(&mut ed, KeyCode::Down);
         assert_eq!(ed.canvas_row, 2);
-        ed.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut ed, KeyCode::Enter);
         assert_eq!(ed.active_pane, ActivePane::Catalog);
 
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        ed.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut ed, KeyCode::Down);
+        press(&mut ed, KeyCode::Down);
+        press(&mut ed, KeyCode::Char(' '));
         assert_eq!(ed.config.rows[2], vec![WidgetId::Directory]);
         assert!(ed.config.matching_preset().is_none());
 
-        ed.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut ed, KeyCode::Tab);
         assert_eq!(ed.active_pane, ActivePane::Settings);
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        ed.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        press(&mut ed, KeyCode::Down);
+        press(&mut ed, KeyCode::Right);
         assert_eq!(ed.config.style, VisualStyle::Pill);
-        ed.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        ed.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        press(&mut ed, KeyCode::Down);
+        press(&mut ed, KeyCode::Right);
         assert_eq!(ed.config.theme, ThemeStyle::Nord);
 
         ed.adjust_setting_at(4, 1);
@@ -538,15 +545,14 @@ mod tests {
         assert_eq!(ed.config.speed_warn_threshold, 0.0);
 
         assert_eq!(
-            ed.handle_key(KeyCode::Char('s'), KeyModifiers::NONE),
+            press(&mut ed, KeyCode::Char('s')),
             ExitOutcome::SaveAndApply
         );
         // Ctrl+C always exits even while a pill is grabbed in Move Mode.
         ed.active_pane = ActivePane::Canvas { grabbed: true };
         assert_eq!(
             ed.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            ExitOutcome::Quit,
-            "Ctrl+C exits from Move Mode"
+            ExitOutcome::Quit
         );
     }
 
@@ -554,11 +560,11 @@ mod tests {
     fn mouse_helpers_select_toggle_and_scroll() {
         let mut ed = TuiEditorState::new(LayoutConfig::preset_minimal());
         ed.click_canvas(0, Some(1));
-        assert!(!ed.is_grabbed(), "first click selects without grabbing");
+        assert!(!ed.is_grabbed());
         ed.click_canvas(0, Some(1));
-        assert!(ed.is_grabbed(), "second click grabs selected pill");
+        assert!(ed.is_grabbed());
         ed.remove_canvas_pill(0, 1);
-        assert!(!ed.is_grabbed(), "removing pill clears grab state");
+        assert!(!ed.is_grabbed());
 
         ed.click_catalog(2);
         assert_eq!(ed.active_pane, ActivePane::Catalog);

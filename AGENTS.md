@@ -6,7 +6,7 @@ Safe Rust statusline and local usage analytics CLI/TUI for Antigravity CLI (`agy
 
 | Module | Ownership |
 | :--- | :--- |
-| `src/agy/` | AGY path discovery (`paths.rs`), read-only SQLite sniffing (`db.rs`), protobuf decoding (`protobuf.rs`), `settings.json` I/O (`settings.rs`), `QuotaBucket` + `quota_snapshot.json` + quota views (`quota.rs`, `quota/view.rs`), loopback Hub RPC (`hub.rs`) |
+| `src/agy/` | AGY path discovery (`paths.rs`), read-only SQLite sniffing (`db.rs`), protobuf decoding (`protobuf.rs`), model/effort parsing (`model.rs`), `settings.json` I/O (`settings.rs`), `QuotaBucket` + `quota_snapshot.json` + quota views (`quota.rs`, `quota/view.rs`), loopback Hub RPC (`hub.rs`) |
 | `src/config/` | Multi-row `LayoutConfig`, 33 `WidgetId`s, 4 presets, persisted TUI preferences (`prefs.rs`), and XDG `config.json` persistence |
 | `src/statusline/` | Stdin JSON pipeline (`statusline.rs`), payload cache/context metrics (`metrics.rs`), palettes/glyphs (`theme.rs`), responsive renderer (`render/`) |
 | `src/stats/` | Data models & `ScanDiagnostics` (`model.rs`), metric projections (`metric.rs`), `models.dev` pricing (`pricing.rs`), parallel SQLite scanner & caches (`scan/`), in-memory query engine (`query.rs`), static renderer (`render.rs`), unified TUI (`tui/`) |

@@ -5,11 +5,11 @@ use unicode_width::UnicodeWidthStr;
 use super::*;
 use crate::config::layout::{GlyphMode, ThemeStyle, VisualStyle};
 use crate::statusline::{
-    AgentInfo, BattleInfo, ContextWindow, CostInfo, CurrentUsage, ModelInfo, QuotaBucket,
-    SandboxInfo, SubagentInfo, VcsInfo, VimInfo, WorkspaceInfo,
+    sample_preview_payload, AgentInfo, BattleInfo, ContextWindow, CostInfo, CurrentUsage,
+    ModelInfo, QuotaBucket, SandboxInfo, SubagentInfo, VcsInfo, VimInfo, WorkspaceInfo,
 };
 
-fn render_mono(
+fn render(
     payload: &StatuslinePayload,
     meta: &ConversationMetrics,
     git: &GitInfo,
@@ -20,6 +20,44 @@ fn render_mono(
     String::from_utf8(out).unwrap()
 }
 
+fn render_with(
+    payload: &StatuslinePayload,
+    meta: &ConversationMetrics,
+    git: &GitInfo,
+    extras: &RenderExtras<'_>,
+    now: u64,
+    cfg: &LayoutConfig,
+) -> String {
+    let mut out = Vec::new();
+    write_statusline_with(payload, meta, git, extras, now, cfg, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn render_default(payload: &StatuslinePayload, cfg: &LayoutConfig) -> String {
+    render(
+        payload,
+        &ConversationMetrics::default(),
+        &GitInfo::default(),
+        cfg,
+    )
+}
+
+fn mono_cfg(widgets: &[WidgetId]) -> LayoutConfig {
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Mono;
+    cfg.rows = vec![widgets.to_vec()];
+    cfg
+}
+
+fn color_cfg(widgets: &[WidgetId]) -> LayoutConfig {
+    let mut cfg = LayoutConfig::preset_minimal();
+    cfg.theme = ThemeStyle::Default;
+    cfg.glyph_mode = GlyphMode::Unicode;
+    cfg.no_color = false;
+    cfg.rows = vec![widgets.to_vec()];
+    cfg
+}
+
 fn render_single(
     widget: WidgetId,
     payload: &StatuslinePayload,
@@ -27,14 +65,72 @@ fn render_single(
     glyph_mode: GlyphMode,
     smart_hide: bool,
 ) -> String {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.rows = vec![vec![widget]];
+    let mut cfg = mono_cfg(&[widget]);
     cfg.glyph_mode = glyph_mode;
-    cfg.theme = ThemeStyle::Mono;
     cfg.smart_hide = smart_hide;
     cfg.no_color = true;
     cfg.responsive = false;
-    render_mono(payload, meta, &GitInfo::default(), &cfg)
+    render(payload, meta, &GitInfo::default(), &cfg)
+}
+
+fn render_widget(widget: WidgetId, payload: &StatuslinePayload, smart_hide: bool) -> String {
+    render_single(
+        widget,
+        payload,
+        &ConversationMetrics::default(),
+        GlyphMode::Unicode,
+        smart_hide,
+    )
+}
+
+fn bucket_pct(frac: f64, reset_secs: i64) -> QuotaBucket {
+    QuotaBucket {
+        remaining_fraction: Some(frac),
+        reset_in_seconds: Some(reset_secs),
+        ..Default::default()
+    }
+}
+
+fn bucket_credits(amt: i64, reset_secs: Option<i64>) -> QuotaBucket {
+    QuotaBucket {
+        remaining_amount: Some(amt),
+        reset_in_seconds: reset_secs,
+        ..Default::default()
+    }
+}
+
+fn quota_map<const N: usize>(entries: [(&str, QuotaBucket); N]) -> BTreeMap<String, QuotaBucket> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+}
+
+fn model_info(id: Option<&str>, display: Option<&str>, effort: Option<&str>) -> ModelInfo {
+    ModelInfo {
+        id: id.map(str::to_string),
+        display_name: display.map(str::to_string),
+        effort: effort.map(str::to_string),
+    }
+}
+
+fn ctx_usage(
+    window_size: Option<u64>,
+    used_pct: Option<f64>,
+    input: i64,
+    cache_read: i64,
+) -> ContextWindow {
+    ContextWindow {
+        context_window_size: window_size,
+        used_percentage: used_pct,
+        current_usage: Some(CurrentUsage {
+            input_tokens: Some(input),
+            output_tokens: None,
+            cache_read_input_tokens: Some(cache_read),
+            cache_creation_input_tokens: Some(0),
+        }),
+        ..Default::default()
+    }
 }
 
 fn visible_line_width(rendered: &str) -> usize {
@@ -45,51 +141,24 @@ fn visible_line_width(rendered: &str) -> usize {
 }
 
 fn base_compaction_payload(width: usize) -> StatuslinePayload {
-    let mut quota = BTreeMap::new();
-    quota.insert(
-        "gemini-5h".to_string(),
-        QuotaBucket {
-            remaining_fraction: Some(0.84),
-            reset_in_seconds: Some(11_400),
-            ..Default::default()
-        },
-    );
-    quota.insert(
-        "gemini-weekly".to_string(),
-        QuotaBucket {
-            remaining_fraction: Some(0.92),
-            reset_in_seconds: Some(432_000),
-            ..Default::default()
-        },
-    );
+    let preview = sample_preview_payload(width);
     StatuslinePayload {
-        agent_state: Some("thinking".to_string()),
-        cycle_mode: Some("plan".to_string()),
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Gemini 3.1 Pro Preview".to_string()),
-            effort: Some("high".to_string()),
-        }),
-        workspace: Some(WorkspaceInfo {
-            current_dir: Some("/work/agy-statusline".to_string()),
-            project_dir: Some("/work/agy-statusline".to_string()),
-        }),
-        context_window: Some(ContextWindow {
-            current_usage: Some(CurrentUsage {
-                input_tokens: Some(56_000),
-                output_tokens: None,
-                cache_read_input_tokens: Some(200_000),
-                cache_creation_input_tokens: Some(0),
-            }),
-            ..Default::default()
-        }),
+        agent_state: preview.agent_state,
+        cycle_mode: preview.cycle_mode,
+        workspace: preview.workspace,
+        quota: preview.quota,
+        terminal_width: preview.terminal_width,
+        model: Some(model_info(
+            None,
+            Some("Gemini 3.1 Pro Preview"),
+            Some("high"),
+        )),
+        context_window: Some(ctx_usage(None, None, 56_000, 200_000)),
         cost: Some(CostInfo {
             total_usd: Some(0.42),
             subagent_usd: None,
             estimated: Some(true),
         }),
-        quota: Some(quota),
-        terminal_width: Some(width),
         ..Default::default()
     }
 }
@@ -98,11 +167,7 @@ fn base_compaction_payload(width: usize) -> StatuslinePayload {
 fn renders_all_three_styles_and_drops_overflow_when_responsive() {
     let payload = StatuslinePayload {
         agent_state: Some("thinking".to_string()),
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Gemini 4".to_string()),
-            effort: Some("high".to_string()),
-        }),
+        model: Some(model_info(None, Some("Gemini 4"), Some("high"))),
         workspace: Some(WorkspaceInfo {
             current_dir: Some("/tmp/agy-statusline".to_string()),
             project_dir: None,
@@ -131,9 +196,6 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
         terminal_width: Some(40),
         ..Default::default()
     };
-
-    let mut powerline_cfg = LayoutConfig::preset_powerline();
-    powerline_cfg.responsive = false;
     let meta = ConversationMetrics {
         speed: Some(64.0),
         last_turn_speed: Some(64.0),
@@ -148,9 +210,10 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
         added: 12,
         deleted: 3,
     };
-    let mut pl_out = Vec::new();
-    write_statusline(&payload, &meta, &git, &powerline_cfg, &mut pl_out).unwrap();
-    let pl_text = String::from_utf8(pl_out).unwrap();
+
+    let mut powerline_cfg = LayoutConfig::preset_powerline();
+    powerline_cfg.responsive = false;
+    let pl_text = render(&payload, &meta, &git, &powerline_cfg);
     assert!(pl_text.contains("\u{e0b0}"));
     assert!(pl_text.contains("Gemini 4 · high"));
     assert!(pl_text.contains("~$0.14"));
@@ -160,9 +223,7 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
     pill_cfg.style = VisualStyle::Pill;
     pill_cfg.glyph_mode = GlyphMode::Nerd;
     pill_cfg.responsive = false;
-    let mut pill_out = Vec::new();
-    write_statusline(&payload, &meta, &git, &pill_cfg, &mut pill_out).unwrap();
-    let pill_text = String::from_utf8(pill_out).unwrap();
+    let pill_text = render(&payload, &meta, &git, &pill_cfg);
     assert!(pill_text.contains("\u{e0b6}"));
     assert!(pill_text.contains("\u{e0b4}"));
     assert!(pill_text.contains("\x1b[48;5;236m"));
@@ -172,20 +233,17 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
 
     let mut narrow_cfg = LayoutConfig::preset_full();
     narrow_cfg.theme = ThemeStyle::Mono;
-    let mut narrow_out = Vec::new();
-    write_statusline(&payload, &meta, &git, &narrow_cfg, &mut narrow_out).unwrap();
-    let narrow_text = String::from_utf8(narrow_out).unwrap();
+    let narrow_text = render(&payload, &meta, &git, &narrow_cfg);
     let mut narrow_lines = narrow_text.lines();
-    let narrow_row1 = narrow_lines.next().unwrap();
-    let narrow_row2 = narrow_lines.next().unwrap();
+    let (row1, row2) = (narrow_lines.next().unwrap(), narrow_lines.next().unwrap());
     assert!(narrow_lines.next().is_none());
-    assert!(narrow_row1.width() <= 40, "row1: {narrow_row1:?}");
-    assert!(narrow_row2.width() <= 40, "row2: {narrow_row2:?}");
-    assert!(narrow_row1.contains("THINKING"));
-    assert!(!narrow_row1.contains("wt:feat-wt"));
-    assert!(!narrow_row1.contains("agy-statusline"));
-    assert!(narrow_row2.contains("ctx 0.2%"));
-    assert!(!narrow_row2.contains("~$0.14"));
+    assert!(row1.width() <= 40, "row1: {row1:?}");
+    assert!(row2.width() <= 40, "row2: {row2:?}");
+    assert!(row1.contains("THINKING"));
+    assert!(!row1.contains("wt:feat-wt"));
+    assert!(!row1.contains("agy-statusline"));
+    assert!(row2.contains("ctx 0.2%"));
+    assert!(!row2.contains("~$0.14"));
     assert!(!narrow_text.contains("\u{e0b0}"));
     assert!(!narrow_text.contains("\u{e0b6}"));
 }
@@ -193,17 +251,7 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
 #[test]
 fn recomputes_used_pct_from_sniffed_compaction_threshold() {
     let payload = StatuslinePayload {
-        context_window: Some(ContextWindow {
-            context_window_size: Some(2_000_000),
-            used_percentage: Some(10.9),
-            current_usage: Some(CurrentUsage {
-                input_tokens: Some(56_000),
-                output_tokens: None,
-                cache_read_input_tokens: Some(200_000),
-                cache_creation_input_tokens: Some(0),
-            }),
-            ..Default::default()
-        }),
+        context_window: Some(ctx_usage(Some(2_000_000), Some(10.9), 56_000, 200_000)),
         ..Default::default()
     };
     let meta = ConversationMetrics {
@@ -213,10 +261,7 @@ fn recomputes_used_pct_from_sniffed_compaction_threshold() {
     };
     let mut cfg = LayoutConfig::preset_minimal();
     cfg.theme = ThemeStyle::Mono;
-    let mut out = Vec::new();
-    write_statusline(&payload, &meta, &GitInfo::default(), &cfg, &mut out).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("ctx 50.0% (512K)"));
+    assert!(render(&payload, &meta, &GitInfo::default(), &cfg).contains("ctx 50.0% (512K)"));
 }
 
 #[test]
@@ -226,49 +271,27 @@ fn spacer_aligns_left_center_right_and_smart_hide_hides_zeros() {
         terminal_width: Some(40),
         ..Default::default()
     };
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![
+    let cfg = mono_cfg(&[
         WidgetId::State,
         WidgetId::Spacer,
         WidgetId::Tasks,
         WidgetId::Speed,
-    ]];
-    let mut out = Vec::new();
-    write_statusline(
-        &payload,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
+    ]);
+    let text = render_default(&payload, &cfg);
     assert!(!text.contains("tasks 0"));
     assert!(text.starts_with("● READY"));
     assert!(text.ends_with("⚡ --\n"));
     assert!(text.contains("        "));
 
     // Three-group centering: Left, Center, Right.
-    let mut cfg3 = LayoutConfig::preset_minimal();
-    cfg3.theme = ThemeStyle::Mono;
-    cfg3.rows = vec![vec![
+    let cfg3 = mono_cfg(&[
         WidgetId::State,
         WidgetId::Spacer,
         WidgetId::Speed,
         WidgetId::Spacer,
         WidgetId::CacheHit,
-    ]];
-    let mut out3 = Vec::new();
-    write_statusline(
-        &payload,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg3,
-        &mut out3,
-    )
-    .unwrap();
-    let line3 = String::from_utf8(out3).unwrap();
+    ]);
+    let line3 = render_default(&payload, &cfg3);
     let trimmed = line3.trim_end_matches('\n');
     assert_eq!(trimmed.width(), 40);
     assert!(trimmed.starts_with("● READY"));
@@ -278,24 +301,6 @@ fn spacer_aligns_left_center_right_and_smart_hide_hides_zeros() {
 
 #[test]
 fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
-    let mut quota = BTreeMap::new();
-    quota.insert(
-        "acme-5h".to_string(),
-        QuotaBucket {
-            remaining_fraction: Some(0.84),
-            reset_in_seconds: Some(11_400),
-            ..Default::default()
-        },
-    );
-    quota.insert(
-        "acme-weekly".to_string(),
-        QuotaBucket {
-            remaining_fraction: None,
-            remaining_amount: Some(450),
-            reset_in_seconds: Some(172_800),
-            ..Default::default()
-        },
-    );
     let payload = StatuslinePayload {
         agent_state: Some("reviewing".to_string()),
         cycle_mode: Some("plan".to_string()),
@@ -305,29 +310,22 @@ fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
             subagent_usd: Some(0.12),
             estimated: Some(false),
         }),
-        quota: Some(quota),
+        quota: Some(quota_map([
+            ("acme-5h", bucket_pct(0.84, 11_400)),
+            ("acme-weekly", bucket_credits(450, Some(172_800))),
+        ])),
         ..Default::default()
     };
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.glyph_mode = GlyphMode::Ascii;
-    cfg.no_color = true;
-    cfg.rows = vec![vec![
+    let mut cfg = mono_cfg(&[
         WidgetId::State,
         WidgetId::Mode,
         WidgetId::Cost,
         WidgetId::Quota5h,
         WidgetId::QuotaWeekly,
-    ]];
-    let mut out = Vec::new();
-    write_statusline(
-        &payload,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
+    ]);
+    cfg.glyph_mode = GlyphMode::Ascii;
+    cfg.no_color = true;
+    let text = render_default(&payload, &cfg);
     assert!(!text.contains('\x1b'));
     assert_eq!(
         text,
@@ -339,159 +337,46 @@ fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
         ..Default::default()
     };
     cfg.rows = vec![vec![WidgetId::State]];
-    let mut out_done = Vec::new();
-    write_statusline(
-        &completed,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out_done,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out_done).unwrap(), "* DONE\n");
+    assert_eq!(render_default(&completed, &cfg), "* DONE\n");
 }
 
 #[test]
 fn model_structural_effort_matching_works_for_arbitrary_tiers() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![WidgetId::Model]];
-
-    let model_xhigh = StatuslinePayload {
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Model-X 120B (Extra High)".to_string()),
-            effort: Some("xhigh".to_string()),
-        }),
-        ..Default::default()
+    let cfg = mono_cfg(&[WidgetId::Model]);
+    let render_model = |display: &str, effort: &str| {
+        let p = StatuslinePayload {
+            model: Some(model_info(None, Some(display), Some(effort))),
+            ..Default::default()
+        };
+        render_default(&p, &cfg)
     };
-    let mut out1 = Vec::new();
-    write_statusline(
-        &model_xhigh,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out1,
-    )
-    .unwrap();
     assert_eq!(
-        String::from_utf8(out1).unwrap(),
+        render_model("Model-X 120B (Extra High)", "xhigh"),
         "Model-X 120B (Extra High)\n"
     );
-
-    let model_m2 = StatuslinePayload {
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("VendorM M2".to_string()),
-            effort: Some("max".to_string()),
-        }),
-        ..Default::default()
-    };
-    let mut out2 = Vec::new();
-    write_statusline(
-        &model_m2,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out2,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out2).unwrap(), "VendorM M2 · max\n");
-
-    let model_high_vs_xhigh = StatuslinePayload {
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Model-X 120B (Extra High)".to_string()),
-            effort: Some("high".to_string()),
-        }),
-        ..Default::default()
-    };
-    let mut out3 = Vec::new();
-    write_statusline(
-        &model_high_vs_xhigh,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out3,
-    )
-    .unwrap();
+    assert_eq!(render_model("VendorM M2", "max"), "VendorM M2 · max\n");
     assert_eq!(
-        String::from_utf8(out3).unwrap(),
+        render_model("Model-X 120B (Extra High)", "high"),
         "Model-X 120B (Extra High) · high\n"
     );
-
-    let model_min = StatuslinePayload {
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Acme Model Minimal".to_string()),
-            effort: Some("minimal".to_string()),
-        }),
-        ..Default::default()
-    };
-    let mut out4 = Vec::new();
-    write_statusline(
-        &model_min,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out4,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out4).unwrap(), "Acme Model Minimal\n");
-
-    let model_turbo = StatuslinePayload {
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("DeepSeek R2 (Turbo)".to_string()),
-            effort: Some("turbo".to_string()),
-        }),
-        ..Default::default()
-    };
-    let mut out5 = Vec::new();
-    write_statusline(
-        &model_turbo,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out5,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out5).unwrap(), "DeepSeek R2 (Turbo)\n");
-
-    let model_ultra = StatuslinePayload {
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Model-Z - Ultra".to_string()),
-            effort: Some("ultra".to_string()),
-        }),
-        ..Default::default()
-    };
-    let mut out6 = Vec::new();
-    write_statusline(
-        &model_ultra,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out6,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out6).unwrap(), "Model-Z - Ultra\n");
+    assert_eq!(
+        render_model("Acme Model Minimal", "minimal"),
+        "Acme Model Minimal\n"
+    );
+    assert_eq!(
+        render_model("DeepSeek R2 (Turbo)", "turbo"),
+        "DeepSeek R2 (Turbo)\n"
+    );
+    assert_eq!(
+        render_model("Model-Z - Ultra", "ultra"),
+        "Model-Z - Ultra\n"
+    );
 }
 
 #[test]
 fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
     let payload = StatuslinePayload {
-        context_window: Some(ContextWindow {
-            context_window_size: Some(2_000_000),
-            used_percentage: Some(26.8),
-            current_usage: Some(CurrentUsage {
-                input_tokens: Some(36_000),
-                output_tokens: None,
-                cache_read_input_tokens: Some(500_000),
-                cache_creation_input_tokens: Some(0),
-            }),
-            ..Default::default()
-        }),
+        context_window: Some(ctx_usage(Some(2_000_000), Some(26.8), 36_000, 500_000)),
         ..Default::default()
     };
     let meta = ConversationMetrics {
@@ -499,85 +384,40 @@ fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
         ..Default::default()
     };
 
-    let mut cfg_used = LayoutConfig::preset_minimal();
-    cfg_used.theme = ThemeStyle::Mono;
+    let mut cfg_used = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxPct]);
     cfg_used.bar_length = 8;
-    cfg_used.rows = vec![vec![WidgetId::CtxBar, WidgetId::CtxPct]];
-    let mut out_used = Vec::new();
-    write_statusline(
-        &payload,
-        &meta,
-        &GitInfo::default(),
-        &cfg_used,
-        &mut out_used,
-    )
-    .unwrap();
     assert_eq!(
-        String::from_utf8(out_used).unwrap(),
+        render(&payload, &meta, &GitInfo::default(), &cfg_used),
         "ctx ████████ 104.7% (536K/512K) · ctx 104.7% (512K)\n"
     );
 
-    let mut cfg_rem = LayoutConfig::preset_minimal();
-    cfg_rem.theme = ThemeStyle::Default;
+    let mut cfg_rem = color_cfg(&[WidgetId::CtxBar, WidgetId::CtxPct]);
     cfg_rem.ctx_remaining = true;
     cfg_rem.bar_length = 8;
-    cfg_rem.rows = vec![vec![WidgetId::CtxBar, WidgetId::CtxPct]];
-    let mut out_rem = Vec::new();
-    write_statusline(&payload, &meta, &GitInfo::default(), &cfg_rem, &mut out_rem).unwrap();
-    let rem_text = String::from_utf8(out_rem).unwrap();
-    let crit_code = format!("\x1b[38;5;{}m", palette_for(ThemeStyle::Default).ctx_crit);
+    let rem_text = render(&payload, &meta, &GitInfo::default(), &cfg_rem);
+    let crit_code = format!("\x1b[38;5;{}m", palette_for(ThemeStyle::Default).error);
     assert!(rem_text.contains(&crit_code));
     assert!(rem_text.contains("rem ████████ 0.0% (0/512K)"));
     assert!(rem_text.contains("rem 0.0% (512K)"));
 
     // Non-overflow remaining mode renders (remaining/limit) in ctx_bar.
     let payload_half = StatuslinePayload {
-        context_window: Some(ContextWindow {
-            context_window_size: Some(200_000),
-            current_usage: Some(CurrentUsage {
-                input_tokens: Some(15_000),
-                output_tokens: None,
-                cache_read_input_tokens: Some(70_000),
-                cache_creation_input_tokens: Some(0),
-            }),
-            ..Default::default()
-        }),
+        context_window: Some(ctx_usage(Some(200_000), None, 15_000, 70_000)),
         ..Default::default()
     };
-    let mut out_rem_half = Vec::new();
-    write_statusline(
-        &payload_half,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg_rem,
-        &mut out_rem_half,
-    )
-    .unwrap();
-    let rem_half = String::from_utf8(out_rem_half).unwrap();
-    assert!(rem_half.contains("57.5% (115K/200K)"));
+    assert!(render_default(&payload_half, &cfg_rem).contains("57.5% (115K/200K)"));
 }
 
 #[test]
 fn nerd_font_credit_bucket_strips_reset_timer_in_stage2_compaction() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
+    let mut cfg = mono_cfg(&[WidgetId::Vcs, WidgetId::Quota5h]);
     cfg.glyph_mode = GlyphMode::Nerd;
     cfg.responsive = true;
-    cfg.rows = vec![vec![WidgetId::Vcs, WidgetId::Quota5h]];
 
-    let mut quota = BTreeMap::new();
-    quota.insert(
-        "acme-1h".to_string(),
-        QuotaBucket {
-            remaining_amount: Some(450),
-            reset_in_seconds: Some(1_200),
-            ..Default::default()
-        },
-    );
     // Full row: "<nf_branch> main · 1h 450 <nf_reset>20m" (19 cols).
     // After Stage 2: "<nf_branch> main · 1h 450" (15 cols).
     let payload = StatuslinePayload {
-        quota: Some(quota),
+        quota: Some(quota_map([("acme-1h", bucket_credits(450, Some(1_200)))])),
         terminal_width: Some(16),
         ..Default::default()
     };
@@ -585,17 +425,7 @@ fn nerd_font_credit_bucket_strips_reset_timer_in_stage2_compaction() {
         branch: Some("main".to_string()),
         ..Default::default()
     };
-
-    let mut out = Vec::new();
-    write_statusline(
-        &payload,
-        &ConversationMetrics::default(),
-        &git,
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
+    let text = render(&payload, &ConversationMetrics::default(), &git, &cfg);
     assert!(text.contains("1h 450"), "text was: {text:?}");
     assert!(!text.contains('\u{f021}'), "reset glyph remained: {text:?}");
     assert!(!text.contains("20m"), "reset timer remained: {text:?}");
@@ -603,10 +433,7 @@ fn nerd_font_credit_bucket_strips_reset_timer_in_stage2_compaction() {
 
 #[test]
 fn ctx_tokens_total_saturates_on_u64_max() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![WidgetId::CtxTokens]];
-
+    let cfg = mono_cfg(&[WidgetId::CtxTokens]);
     let payload = StatuslinePayload {
         context_window: Some(ContextWindow {
             total_input_tokens: Some(u64::MAX),
@@ -615,142 +442,46 @@ fn ctx_tokens_total_saturates_on_u64_max() {
         }),
         ..Default::default()
     };
-    let mut out = Vec::new();
-    write_statusline(
-        &payload,
-        &ConversationMetrics::default(),
-        &GitInfo::default(),
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert_eq!(text, "18,446,744,073B tok\n");
+    assert_eq!(render_default(&payload, &cfg), "18,446,744,073B tok\n");
 }
 
 #[test]
 fn cost_widget_falls_back_to_extras_estimated_cost_when_payload_cost_missing() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![WidgetId::Cost]];
-
+    let cfg = mono_cfg(&[WidgetId::Cost]);
     let payload = StatuslinePayload::default();
-    let empty_metrics = ConversationMetrics::default();
-    let mut out = Vec::new();
-    write_statusline_with(
-        &payload,
-        &empty_metrics,
-        &GitInfo::default(),
-        &RenderExtras {
+    let empty_meta = ConversationMetrics::default();
+    let empty_git = GitInfo::default();
+    let render_est = |subagent_usd: Option<f64>, unpriced_turns: u64| {
+        let extras = RenderExtras {
             estimated_cost: Some(ConversationCost {
                 total_usd: Some(1.2345),
-                ..Default::default()
+                subagent_usd,
+                unpriced_turns,
             }),
             ..Default::default()
-        },
-        0,
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), "~$1.23\n");
+        };
+        render_with(&payload, &empty_meta, &empty_git, &extras, 0, &cfg)
+    };
 
-    let mut out_sub = Vec::new();
-    write_statusline_with(
-        &payload,
-        &empty_metrics,
-        &GitInfo::default(),
-        &RenderExtras {
-            estimated_cost: Some(ConversationCost {
-                total_usd: Some(1.2345),
-                subagent_usd: Some(0.25),
-                unpriced_turns: 0,
-            }),
-            ..Default::default()
-        },
-        0,
-        &cfg,
-        &mut out_sub,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out_sub).unwrap(), "~$1.23 (sub $0.25)\n");
-
-    let mut out_tiny = Vec::new();
-    write_statusline_with(
-        &payload,
-        &empty_metrics,
-        &GitInfo::default(),
-        &RenderExtras {
-            estimated_cost: Some(ConversationCost {
-                total_usd: Some(1.2345),
-                subagent_usd: Some(0.004),
-                unpriced_turns: 0,
-            }),
-            ..Default::default()
-        },
-        0,
-        &cfg,
-        &mut out_tiny,
-    )
-    .unwrap();
-    assert_eq!(String::from_utf8(out_tiny).unwrap(), "~$1.23\n");
-
-    let mut out_partial_sub = Vec::new();
-    write_statusline_with(
-        &payload,
-        &empty_metrics,
-        &GitInfo::default(),
-        &RenderExtras {
-            estimated_cost: Some(ConversationCost {
-                total_usd: Some(1.2345),
-                subagent_usd: Some(0.25),
-                unpriced_turns: 2,
-            }),
-            ..Default::default()
-        },
-        0,
-        &cfg,
-        &mut out_partial_sub,
-    )
-    .unwrap();
+    assert_eq!(render_est(None, 0), "~$1.23\n");
+    assert_eq!(render_est(Some(0.25), 0), "~$1.23 (sub $0.25)\n");
+    assert_eq!(render_est(Some(0.004), 0), "~$1.23\n");
     assert_eq!(
-        String::from_utf8(out_partial_sub).unwrap(),
+        render_est(Some(0.25), 2),
         "~$1.23 (sub $0.25, 2 unpriced)\n"
     );
-
-    let mut out_partial_only = Vec::new();
-    write_statusline_with(
-        &payload,
-        &empty_metrics,
-        &GitInfo::default(),
-        &RenderExtras {
-            estimated_cost: Some(ConversationCost {
-                total_usd: Some(1.2345),
-                subagent_usd: None,
-                unpriced_turns: 2,
-            }),
-            ..Default::default()
-        },
-        0,
-        &cfg,
-        &mut out_partial_only,
-    )
-    .unwrap();
-    assert_eq!(
-        String::from_utf8(out_partial_only).unwrap(),
-        "~$1.23 (2 unpriced)\n"
-    );
+    assert_eq!(render_est(None, 2), "~$1.23 (2 unpriced)\n");
 }
 
 #[test]
 fn render_widgets_strip_escape_sequences_and_newlines_from_untrusted_fields() {
     let payload = StatuslinePayload {
         agent_state: Some("\x1b[31mcustom\nstate\x1b[0m".to_string()),
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Gemini\n4\x1b[31m".to_string()),
-            effort: Some("\x1b[1mhigh\tmode\x1b[0m".to_string()),
-        }),
+        model: Some(model_info(
+            None,
+            Some("Gemini\n4\x1b[31m"),
+            Some("\x1b[1mhigh\tmode\x1b[0m"),
+        )),
         workspace: Some(WorkspaceInfo {
             current_dir: Some("/tmp/my\x1b[32mdir\nname".to_string()),
             project_dir: None,
@@ -779,11 +510,7 @@ fn render_widgets_strip_escape_sequences_and_newlines_from_untrusted_fields() {
         worktree: Some("wt\x1b[31m\n1".to_string()),
         ..Default::default()
     };
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.glyph_mode = GlyphMode::Ascii;
-    cfg.responsive = false;
-    cfg.rows = vec![vec![
+    let mut cfg = mono_cfg(&[
         WidgetId::State,
         WidgetId::Model,
         WidgetId::Directory,
@@ -794,18 +521,11 @@ fn render_widgets_strip_escape_sequences_and_newlines_from_untrusted_fields() {
         WidgetId::Battle,
         WidgetId::Title,
         WidgetId::Agent,
-    ]];
+    ]);
+    cfg.glyph_mode = GlyphMode::Ascii;
+    cfg.responsive = false;
 
-    let mut out = Vec::new();
-    write_statusline(
-        &payload,
-        &ConversationMetrics::default(),
-        &git,
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
+    let text = render(&payload, &ConversationMetrics::default(), &git, &cfg);
     assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
     assert_eq!(text.lines().count(), 1, "newline leaked: {text:?}");
     assert!(text.contains("CUSTOM STATE"), "text: {text}");
@@ -822,11 +542,9 @@ fn render_widgets_strip_escape_sequences_and_newlines_from_untrusted_fields() {
 
 #[test]
 fn non_finite_and_negative_floats_fail_closed_in_cost_speed_and_ttft() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
+    let mut cfg = mono_cfg(&[WidgetId::Speed, WidgetId::Ttft, WidgetId::Cost]);
     cfg.glyph_mode = GlyphMode::Ascii;
     cfg.smart_hide = false;
-    cfg.rows = vec![vec![WidgetId::Speed, WidgetId::Ttft, WidgetId::Cost]];
 
     let bad_payload = StatuslinePayload {
         cost: Some(CostInfo {
@@ -841,25 +559,24 @@ fn non_finite_and_negative_floats_fail_closed_in_cost_speed_and_ttft() {
         ttft_secs: Some(-0.5),
         ..Default::default()
     };
-    let mut out = Vec::new();
-    write_statusline_with(
-        &bad_payload,
-        &bad_meta,
-        &GitInfo::default(),
-        &RenderExtras {
-            estimated_cost: Some(ConversationCost {
-                total_usd: Some(-2.0),
-                ..Default::default()
-            }),
+    let bad_extras = RenderExtras {
+        estimated_cost: Some(ConversationCost {
+            total_usd: Some(-2.0),
             ..Default::default()
-        },
-        0,
-        &cfg,
-        &mut out,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert_eq!(text, "spd -- * ttft --\n");
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        render_with(
+            &bad_payload,
+            &bad_meta,
+            &GitInfo::default(),
+            &bad_extras,
+            0,
+            &cfg
+        ),
+        "spd -- * ttft --\n"
+    );
 
     let partial_payload = StatuslinePayload {
         cost: Some(CostInfo {
@@ -874,30 +591,18 @@ fn non_finite_and_negative_floats_fail_closed_in_cost_speed_and_ttft() {
         ttft_secs: Some(f64::INFINITY),
         ..Default::default()
     };
-    let mut out2 = Vec::new();
-    write_statusline(
-        &partial_payload,
-        &partial_meta,
-        &GitInfo::default(),
-        &cfg,
-        &mut out2,
-    )
-    .unwrap();
-    let text2 = String::from_utf8(out2).unwrap();
-    assert_eq!(text2, "spd -- * ttft -- * $1.50\n");
+    assert_eq!(
+        render(&partial_payload, &partial_meta, &GitInfo::default(), &cfg),
+        "spd -- * ttft -- * $1.50\n"
+    );
 }
 
 #[test]
 fn write_statusline_falls_back_to_estimated_context_tokens() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![WidgetId::CtxBar, WidgetId::CtxTokens]];
-
+    let cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxTokens]);
     let payload_no_usage = StatuslinePayload {
         context_window: Some(ContextWindow {
             context_window_size: Some(200_000),
-            used_percentage: None,
-            current_usage: None,
             ..Default::default()
         }),
         ..Default::default()
@@ -908,25 +613,19 @@ fn write_statusline_falls_back_to_estimated_context_tokens() {
         ..Default::default()
     };
 
-    let rendered_est = render_mono(&payload_no_usage, &meta_est, &GitInfo::default(), &cfg);
+    let rendered_est = render(&payload_no_usage, &meta_est, &GitInfo::default(), &cfg);
     assert!(rendered_est.contains("25.0% (128K/512K)"));
     assert!(rendered_est.contains("· 128K/512K"));
 
     // Actual current_usage takes precedence over estimated_context_tokens.
     let payload_with_usage = StatuslinePayload {
-        context_window: Some(ContextWindow {
-            current_usage: Some(CurrentUsage {
-                input_tokens: Some(56_000),
-                output_tokens: None,
-                cache_read_input_tokens: Some(200_000),
-                cache_creation_input_tokens: Some(0),
-            }),
-            ..Default::default()
-        }),
+        context_window: Some(ctx_usage(None, None, 56_000, 200_000)),
         ..Default::default()
     };
-    let rendered_actual = render_mono(&payload_with_usage, &meta_est, &GitInfo::default(), &cfg);
-    assert!(rendered_actual.contains("50.0% (256K/512K)"));
+    assert!(
+        render(&payload_with_usage, &meta_est, &GitInfo::default(), &cfg)
+            .contains("50.0% (256K/512K)")
+    );
 
     // Zero estimated_context_tokens falls back to showing only the limit in ctx_bar.
     let meta_zero = ConversationMetrics {
@@ -934,15 +633,14 @@ fn write_statusline_falls_back_to_estimated_context_tokens() {
         max_context_tokens: Some(512_000),
         ..Default::default()
     };
-    let rendered_zero = render_mono(&payload_no_usage, &meta_zero, &GitInfo::default(), &cfg);
-    assert!(rendered_zero.contains("0.0% (512K)"));
+    assert!(
+        render(&payload_no_usage, &meta_zero, &GitInfo::default(), &cfg).contains("0.0% (512K)")
+    );
 }
 
 #[test]
 fn stage1_vcs_strips_diff_stats_then_caps_at_20_cols() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![WidgetId::Vcs, WidgetId::Speed]];
+    let cfg = mono_cfg(&[WidgetId::Vcs, WidgetId::Speed]);
     let meta = ConversationMetrics {
         speed: Some(64.0),
         ..Default::default()
@@ -955,7 +653,7 @@ fn stage1_vcs_strips_diff_stats_then_caps_at_20_cols() {
         deleted: 45,
         ..Default::default()
     };
-    let s1 = render_mono(&base_compaction_payload(28), &meta, &git_short, &cfg);
+    let s1 = render(&base_compaction_payload(28), &meta, &git_short, &cfg);
     assert!(s1.contains("feat-branch*"));
     assert!(!s1.contains("+120"));
     assert!(s1.contains("64 tok/s"));
@@ -968,7 +666,7 @@ fn stage1_vcs_strips_diff_stats_then_caps_at_20_cols() {
         deleted: 2,
         ..Default::default()
     };
-    let s2 = render_mono(&base_compaction_payload(35), &meta, &git_long, &cfg);
+    let s2 = render(&base_compaction_payload(35), &meta, &git_long, &cfg);
     assert!(!s2.contains("+10"));
     assert!(s2.contains('…'));
     assert!(s2.contains("64 tok/s"));
@@ -977,15 +675,13 @@ fn stage1_vcs_strips_diff_stats_then_caps_at_20_cols() {
 
 #[test]
 fn stage2_quota_strips_timer_before_dropping_widgets() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![
+    let cfg = mono_cfg(&[
         WidgetId::Vcs,
         WidgetId::Speed,
         WidgetId::Cost,
         WidgetId::Quota5h,
         WidgetId::QuotaWeekly,
-    ]];
+    ]);
     let git = GitInfo {
         branch: Some("main".to_string()),
         ..Default::default()
@@ -995,9 +691,8 @@ fn stage2_quota_strips_timer_before_dropping_widgets() {
         ..Default::default()
     };
 
-    // Uncompacted: "⎇ main · ⚡ 64 tok/s · ~$0.42 · 5h 84% ↻3h10m · 7d 92% ↻5d" (58 cols)
-    // After Stage 2: "⎇ main · ⚡ 64 tok/s · ~$0.42 · 5h 84% · 7d 92%" (47 cols)
-    let out = render_mono(&base_compaction_payload(48), &meta, &git, &cfg);
+    // Uncompacted: 58 cols; After Stage 2: 47 cols.
+    let out = render(&base_compaction_payload(48), &meta, &git, &cfg);
     assert!(out.contains("64 tok/s"));
     assert!(out.contains("~$0.42"));
     assert!(out.contains("5h 84%"));
@@ -1009,9 +704,7 @@ fn stage2_quota_strips_timer_before_dropping_widgets() {
 
 #[test]
 fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![
+    let cfg = mono_cfg(&[
         WidgetId::State,
         WidgetId::Model,
         WidgetId::Vcs,
@@ -1019,7 +712,7 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
         WidgetId::Speed,
         WidgetId::Cost,
         WidgetId::Quota5h,
-    ]];
+    ]);
     let git = GitInfo {
         branch: Some("feat/ui".to_string()),
         added: 12,
@@ -1032,8 +725,7 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
         ..Default::default()
     };
 
-    // At 90 cols, Stages 1-4 compact Vcs/Quota/CtxBar/Model so core widgets survive.
-    let out = render_mono(&base_compaction_payload(90), &meta, &git, &cfg);
+    let out = render(&base_compaction_payload(90), &meta, &git, &cfg);
     assert!(out.contains("feat/ui*"));
     assert!(out.contains("82 tok/s"));
     assert!(out.contains("~$0.42"));
@@ -1043,24 +735,21 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
     assert!(!out.contains('█'));
     assert!(visible_line_width(&out) <= 90);
 
-    // Remaining mode collapses to "rem 50.0%".
     let mut rem_cfg = cfg;
     rem_cfg.ctx_remaining = true;
-    let out_rem = render_mono(&base_compaction_payload(90), &meta, &git, &rem_cfg);
+    let out_rem = render(&base_compaction_payload(90), &meta, &git, &rem_cfg);
     assert!(out_rem.contains("rem 50.0%"));
     assert!(visible_line_width(&out_rem) <= 90);
 }
 
 #[test]
 fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    cfg.rows = vec![vec![
+    let cfg = mono_cfg(&[
         WidgetId::Model,
         WidgetId::CtxPct,
         WidgetId::Speed,
         WidgetId::Cost,
-    ]];
+    ]);
     let meta = ConversationMetrics {
         speed: Some(75.0),
         max_context_tokens: Some(512_000),
@@ -1068,7 +757,7 @@ fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
     };
 
     // Stage 3 strips (512K); Stage 4 abbreviates "Gemini " -> "G" & caps Model at 20 cols.
-    let out = render_mono(
+    let out = render(
         &base_compaction_payload(56),
         &meta,
         &GitInfo::default(),
@@ -1081,14 +770,9 @@ fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
     assert!(out.contains("~$0.42"));
     assert!(visible_line_width(&out) <= 56);
 
-    // Claude abbreviation check: "Claude Sonnet 4.6 (Thinking)" -> "CSonnet 4.6 (Thin…"
     let mut claude_payload = base_compaction_payload(55);
-    claude_payload.model = Some(ModelInfo {
-        id: None,
-        display_name: Some("Claude Sonnet 4.6 (Thinking)".to_string()),
-        effort: None,
-    });
-    let out_claude = render_mono(&claude_payload, &meta, &GitInfo::default(), &cfg);
+    claude_payload.model = Some(model_info(None, Some("Claude Sonnet 4.6 (Thinking)"), None));
+    let out_claude = render(&claude_payload, &meta, &GitInfo::default(), &cfg);
     assert!(out_claude.contains("CSonnet 4.6"));
     assert!(out_claude.contains("75 tok/s"));
     assert!(out_claude.contains("~$0.42"));

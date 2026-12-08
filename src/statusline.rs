@@ -299,83 +299,45 @@ pub(crate) fn project_display_name(payload: &StatuslinePayload) -> Option<&str> 
 
 /// Builds a rich sample payload used for live preview and `doctor`.
 pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
-    let mut quota = BTreeMap::new();
-    quota.insert(
-        "gemini-5h".to_string(),
-        QuotaBucket {
-            remaining_fraction: Some(0.84),
-            reset_in_seconds: Some(11_400),
-            ..Default::default()
+    const SAMPLE_JSON: &str = r#"{
+        "agent_state": "thinking",
+        "session_id": "8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
+        "conversation_title": "Add AGY payload widgets",
+        "transcript_path": "/tmp/agy/logs/transcript.jsonl",
+        "version": "1.5.25",
+        "product": "Antigravity",
+        "cycle_mode": "plan",
+        "plan_tier": "Pro",
+        "email": "dev@example.com",
+        "agent": {"name": "researcher"},
+        "model": {"display_name": "Gemini 4", "effort": "high"},
+        "workspace": {"current_dir": "/work/agy-statusline", "project_dir": "/work/agy-statusline"},
+        "vcs": {"type": "git", "branch": "main", "dirty": true},
+        "sandbox": {"enabled": true},
+        "vim": {"mode": "NORMAL"},
+        "pending_input_count": 1,
+        "artifact_count": 2,
+        "subagents": [{}, {}],
+        "task_count": 3,
+        "context_window": {
+            "used_percentage": 42.5,
+            "total_input_tokens": 48000,
+            "total_output_tokens": 4200,
+            "current_usage": {
+                "input_tokens": 18000, "output_tokens": 50,
+                "cache_read_input_tokens": 200000, "cache_creation_input_tokens": 0
+            }
         },
-    );
-    quota.insert(
-        "gemini-weekly".to_string(),
-        QuotaBucket {
-            remaining_fraction: Some(0.92),
-            reset_in_seconds: Some(432_000),
-            ..Default::default()
-        },
-    );
-    StatuslinePayload {
-        agent_state: Some("thinking".to_string()),
-        session_id: Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b".to_string()),
-        conversation_title: Some("Add AGY payload widgets".to_string()),
-        transcript_path: Some("/tmp/agy/logs/transcript.jsonl".to_string()),
-        version: Some("1.5.25".to_string()),
-        product: Some("Antigravity".to_string()),
-        cycle_mode: Some("plan".to_string()),
-        plan_tier: Some("Pro".to_string()),
-        email: Some("dev@example.com".to_string()),
-        agent: Some(AgentInfo {
-            name: Some("researcher".to_string()),
-        }),
-        model: Some(ModelInfo {
-            id: None,
-            display_name: Some("Gemini 4".to_string()),
-            effort: Some("high".to_string()),
-        }),
-        workspace: Some(WorkspaceInfo {
-            current_dir: Some("/work/agy-statusline".to_string()),
-            project_dir: Some("/work/agy-statusline".to_string()),
-        }),
-        vcs: Some(VcsInfo {
-            vcs_type: Some("git".to_string()),
-            branch: Some("main".to_string()),
-            client: None,
-            dirty: Some(true),
-        }),
-        sandbox: Some(SandboxInfo {
-            enabled: Some(true),
-            allow_network: None,
-        }),
-        vim: Some(VimInfo {
-            mode: Some("NORMAL".to_string()),
-        }),
-        pending_input_count: Some(1),
-        artifact_count: Some(2),
-        subagents: Some(vec![SubagentInfo::default(), SubagentInfo::default()]),
-        task_count: Some(3),
-        context_window: Some(ContextWindow {
-            used_percentage: Some(42.5),
-            total_input_tokens: Some(48_000),
-            total_output_tokens: Some(4_200),
-            current_usage: Some(CurrentUsage {
-                input_tokens: Some(18_000),
-                output_tokens: Some(50),
-                cache_read_input_tokens: Some(200_000),
-                cache_creation_input_tokens: Some(0),
-            }),
-            ..Default::default()
-        }),
-        cost: Some(CostInfo {
-            total_usd: Some(0.14),
-            subagent_usd: None,
-            estimated: Some(true),
-        }),
-        quota: Some(quota),
-        terminal_width: Some(width),
-        ..Default::default()
-    }
+        "cost": {"total_usd": 0.14, "estimated": true},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.84, "reset_in_seconds": 11400},
+            "gemini-weekly": {"remaining_fraction": 0.92, "reset_in_seconds": 432000}
+        }
+    }"#;
+    let mut payload: StatuslinePayload =
+        serde_json::from_str(SAMPLE_JSON).expect("valid sample preview JSON");
+    payload.terminal_width = Some(width);
+    payload
 }
 
 /// Builds sample SQLite conversation metrics used for live TUI preview and `doctor`.
@@ -506,29 +468,6 @@ impl<'a> StatuslineRuntime<'a> {
     }
 }
 
-fn layout_needs_conversation_metrics(cfg: &LayoutConfig) -> bool {
-    cfg.rows.iter().flatten().any(|w| {
-        matches!(
-            w,
-            WidgetId::Speed
-                | WidgetId::Ttft
-                | WidgetId::Thinking
-                | WidgetId::CtxBar
-                | WidgetId::CtxPct
-                | WidgetId::CtxTokens
-        )
-    })
-}
-
-fn layout_needs_quota_or_plan(cfg: &LayoutConfig) -> bool {
-    cfg.rows.iter().flatten().any(|w| {
-        matches!(
-            w,
-            WidgetId::Quota5h | WidgetId::QuotaWeekly | WidgetId::Plan
-        )
-    })
-}
-
 /// Structured thinking/reasoning effort attached to a [`ResolvedModel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelEffort {
@@ -620,28 +559,12 @@ impl ResolvedModel {
     }
 }
 
-fn layout_needs_model_or_quota(cfg: &LayoutConfig) -> bool {
-    cfg.rows.iter().flatten().any(|w| {
-        matches!(
-            w,
-            WidgetId::Model | WidgetId::Quota5h | WidgetId::QuotaWeekly
-        )
-    })
-}
-
 /// Returns `true` when AGY is idle/completed (so the upcoming turn starts in Planner),
 /// unless a tool confirmation prompt is still pending mid-turn.
 fn is_payload_idle(payload: &StatuslinePayload) -> bool {
-    if payload.tool_confirmation_pending == Some(true) {
-        return false;
-    }
-    match trimmed_non_empty(payload.agent_state.as_deref()) {
-        Some(state) => {
-            let lower = state.to_ascii_lowercase();
-            lower == "idle" || lower == "completed"
-        }
-        None => true,
-    }
+    payload.tool_confirmation_pending != Some(true)
+        && trimmed_non_empty(payload.agent_state.as_deref())
+            .is_none_or(|s| s.eq_ignore_ascii_case("idle") || s.eq_ignore_ascii_case("completed"))
 }
 
 pub(crate) fn resolve_active_model(
@@ -651,10 +574,13 @@ pub(crate) fn resolve_active_model(
 ) -> Option<ResolvedModel> {
     let model_info = payload.model.as_ref()?;
     if is_orchestrator_placeholder(model_info) {
-        let resolved_orch = if is_payload_idle(payload) {
+        let planner = || {
             settings
                 .and_then(|s| s.planner.clone())
                 .map(|role| (Some(OrchestratorPhase::Planner), role, None))
+        };
+        let resolved_orch = if is_payload_idle(payload) {
+            planner()
         } else {
             let db_disp = active_turn
                 .and_then(|t| t.model_display_name.as_deref())
@@ -667,36 +593,25 @@ pub(crate) fn resolve_active_model(
                 (!model.is_empty()).then_some(RoleSpec { model, effort })
             });
             match active_turn.and_then(|t| t.phase) {
-                Some(phase) => {
-                    let cfg_role = settings.and_then(|s| match phase {
-                        OrchestratorPhase::Planner => s.planner.clone(),
-                        OrchestratorPhase::Executor => s.executor.clone(),
-                    });
-                    db_role
-                        .or(cfg_role)
-                        .map(|role| (Some(phase), role, db_resp))
-                }
-                None => match db_role {
-                    Some(role) => Some((None, role, db_resp)),
-                    None => settings
-                        .and_then(|s| s.planner.clone())
-                        .map(|role| (Some(OrchestratorPhase::Planner), role, None)),
-                },
+                Some(phase) => db_role
+                    .or_else(|| {
+                        settings.and_then(|s| match phase {
+                            OrchestratorPhase::Planner => s.planner.clone(),
+                            OrchestratorPhase::Executor => s.executor.clone(),
+                        })
+                    })
+                    .map(|role| (Some(phase), role, db_resp)),
+                None => db_role.map(|role| (None, role, db_resp)).or_else(planner),
             }
         };
 
-        if let Some((phase, role, db_resp)) = resolved_orch {
-            let effective_phase =
-                if settings.is_some_and(OrchestratorSettings::is_degenerate_single_agent) {
-                    None
-                } else {
-                    phase
-                };
+        if let Some((phase, role, quota_id)) = resolved_orch {
+            let degenerate = settings.is_some_and(OrchestratorSettings::is_degenerate_single_agent);
             return Some(ResolvedModel {
-                phase: effective_phase,
+                phase: (!degenerate).then_some(phase).flatten(),
                 display_name: Some(role.model),
                 effort: role.effort.map(ModelEffort::Separate),
-                quota_id: db_resp,
+                quota_id,
             });
         }
     }
@@ -723,17 +638,20 @@ struct StatuslineQuotaState {
     ai_credits_fallback: Option<i64>,
 }
 
-fn new_empty_stdin_snapshot(
-    now_unix_secs: u64,
-    plan_tier: Option<&str>,
-    email: Option<&str>,
-) -> QuotaSnapshot {
-    QuotaSnapshot {
-        updated_at: now_unix_secs,
-        source: QuotaSource::Stdin,
-        plan_tier: plan_tier.map(str::to_string),
-        email: email.map(str::to_string),
-        ..Default::default()
+impl StatuslineQuotaState {
+    fn from_snapshot(
+        snap: QuotaSnapshot,
+        use_quota: bool,
+        keep_history: bool,
+        plan_tier_override: Option<String>,
+    ) -> Self {
+        Self {
+            fallback_quota: use_quota.then_some(snap.quota),
+            fallback_snapshot_ts: use_quota.then_some(snap.updated_at),
+            history: (keep_history && !snap.history.is_empty()).then_some(snap.history),
+            plan_tier_override,
+            ai_credits_fallback: snap.ai_credits,
+        }
     }
 }
 
@@ -749,11 +667,10 @@ fn record_stdin_quota_observation(
         updated_at: now_unix_secs,
         source: QuotaSource::Stdin,
         plan_tier: payload_tier.map(str::to_string),
-        ultra_tier_label: None,
         email: payload_email.map(str::to_string),
         ai_credits: extract_payload_ai_credits(quota_map, now_unix_secs),
         quota: quota_map.clone(),
-        history: BTreeMap::new(),
+        ..Default::default()
     };
     let (merged, should_save, retained_fresher) = if let Some(existing) = prev {
         let mut updated = existing.clone();
@@ -769,21 +686,11 @@ fn record_stdin_quota_observation(
     if should_save {
         let _ = save_quota_snapshot(dir, &merged);
     }
-    let has_active_fallback = retained_fresher && merged.has_active_quota(now_unix_secs);
-    let fallback_snapshot_ts = has_active_fallback.then_some(merged.updated_at);
-    let plan_tier_override = (merged.ultra_tier_label.is_some() || payload_tier.is_none())
+    let use_quota = retained_fresher && merged.has_active_quota(now_unix_secs);
+    let tier = (merged.ultra_tier_label.is_some() || payload_tier.is_none())
         .then(|| merged.display_plan_tier())
         .flatten();
-    let ai_credits_fallback = merged.ai_credits;
-    let history = (!merged.history.is_empty()).then_some(merged.history);
-    let fallback_quota = has_active_fallback.then_some(merged.quota);
-    StatuslineQuotaState {
-        fallback_quota,
-        fallback_snapshot_ts,
-        history,
-        plan_tier_override,
-        ai_credits_fallback,
-    }
+    StatuslineQuotaState::from_snapshot(merged, use_quota, true, tier)
 }
 
 fn resolve_cached_quota_fallback(
@@ -812,7 +719,13 @@ fn resolve_cached_quota_fallback(
             Some(existing)
         }
         None if has_observation => {
-            let fresh = new_empty_stdin_snapshot(now_unix_secs, payload_tier, payload_email);
+            let fresh = QuotaSnapshot {
+                updated_at: now_unix_secs,
+                source: QuotaSource::Stdin,
+                plan_tier: payload_tier.map(str::to_string),
+                email: payload_email.map(str::to_string),
+                ..Default::default()
+            };
             let _ = save_quota_snapshot(dir, &fresh);
             Some(fresh)
         }
@@ -826,29 +739,17 @@ fn resolve_cached_quota_fallback(
         return StatuslineQuotaState::default();
     }
 
-    let plan_tier_override = (payload_tier.is_none()
-        || snap.should_preserve_ultra_tier(payload_tier))
-    .then(|| snap.display_plan_tier())
-    .flatten();
+    let tier = (payload_tier.is_none() || snap.should_preserve_ultra_tier(payload_tier))
+        .then(|| snap.display_plan_tier())
+        .flatten();
     if !needs_fallback {
         return StatuslineQuotaState {
-            plan_tier_override,
+            plan_tier_override: tier,
             ..Default::default()
         };
     }
-
-    let has_active = snap.has_active_quota(now_unix_secs);
-    let fallback_snapshot_ts = has_active.then_some(snap.updated_at);
-    let history = (has_active && !snap.history.is_empty()).then_some(snap.history);
-    let ai_credits_fallback = snap.ai_credits;
-    let fallback_quota = has_active.then_some(snap.quota);
-    StatuslineQuotaState {
-        fallback_quota,
-        fallback_snapshot_ts,
-        history,
-        plan_tier_override,
-        ai_credits_fallback,
-    }
+    let use_quota = snap.has_active_quota(now_unix_secs);
+    StatuslineQuotaState::from_snapshot(snap, use_quota, use_quota, tier)
 }
 
 fn resolve_statusline_quota_state(
@@ -873,7 +774,8 @@ fn resolve_statusline_quota_state(
         return StatuslineQuotaState::default();
     }
 
-    let needs_fallback = payload_quota.is_none() && layout_needs_quota_or_plan(cfg);
+    let needs_fallback = payload_quota.is_none()
+        && cfg.has_any(&[WidgetId::Quota5h, WidgetId::QuotaWeekly, WidgetId::Plan]);
     if !has_observation && !needs_fallback {
         return StatuslineQuotaState::default();
     }
@@ -901,33 +803,22 @@ fn resolve_statusline_quota_state(
 }
 
 fn probe_git(payload: &StatuslinePayload, git_probe: &dyn GitProbe, cfg: &LayoutConfig) -> GitInfo {
-    let has_vcs = cfg
-        .rows
-        .iter()
-        .flatten()
-        .any(|w| matches!(w, WidgetId::Vcs));
-    let has_wt = cfg
-        .rows
-        .iter()
-        .flatten()
-        .any(|w| matches!(w, WidgetId::Worktree));
+    let has_vcs = cfg.has(WidgetId::Vcs);
+    let has_wt = cfg.has(WidgetId::Worktree);
     let payload_has_vcs_ref = payload.vcs.as_ref().is_some_and(|v| {
-        v.branch.as_deref().is_some_and(|b| !b.trim().is_empty())
-            || v.client.as_deref().is_some_and(|c| !c.trim().is_empty())
+        trimmed_non_empty(v.branch.as_deref()).is_some()
+            || trimmed_non_empty(v.client.as_deref()).is_some()
     });
     let explicit_non_git_vcs = payload
         .vcs
         .as_ref()
-        .and_then(|v| v.vcs_type.as_deref())
-        .map(str::trim)
-        .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("git"));
+        .and_then(|v| trimmed_non_empty(v.vcs_type.as_deref()))
+        .is_some_and(|t| !t.eq_ignore_ascii_case("git"));
     let needs_git = !explicit_non_git_vcs
         && (has_wt || (has_vcs && (cfg.show_git_diff || !payload_has_vcs_ref)));
     if needs_git {
-        active_working_dir(payload).map_or_default(|dir| {
-            let want_diff = cfg.show_git_diff && has_vcs;
-            git_probe.probe(Path::new(dir), want_diff)
-        })
+        active_working_dir(payload)
+            .map_or_default(|dir| git_probe.probe(Path::new(dir), cfg.show_git_diff && has_vcs))
     } else {
         GitInfo::default()
     }
@@ -967,18 +858,21 @@ fn resolve_conversation_state(
 ) -> ResolvedConversationState {
     let conv_id = trimmed_non_empty(payload.conversation_id.as_deref());
     let cli_dir = runtime.conversations.local_cli_dir();
-    let needs_metrics = layout_needs_conversation_metrics(cfg);
-    let wants_orch = layout_needs_model_or_quota(cfg)
+    let needs_metrics = cfg.has_any(&[
+        WidgetId::Speed,
+        WidgetId::Ttft,
+        WidgetId::Thinking,
+        WidgetId::CtxBar,
+        WidgetId::CtxPct,
+        WidgetId::CtxTokens,
+    ]);
+    let wants_orch = cfg.has_any(&[WidgetId::Model, WidgetId::Quota5h, WidgetId::QuotaWeekly])
         && payload
             .model
             .as_ref()
             .is_some_and(is_orchestrator_placeholder);
     let wants_live_orch = wants_orch && !is_payload_idle(payload);
-    let needs_cost = cfg
-        .rows
-        .iter()
-        .flatten()
-        .any(|w| matches!(w, WidgetId::Cost))
+    let needs_cost = cfg.has(WidgetId::Cost)
         && valid_cost_usd(payload).is_none()
         && !matches!(runtime.pricing, PricingSource::Disabled);
 
@@ -1058,25 +952,12 @@ fn resolve_conversation_state(
     let estimated_cost = match cost_probe {
         CostCacheProbe::Skipped => None,
         CostCacheProbe::Hit(cached) => cached,
-        probe => cli_dir
-            .zip(conv_id)
-            .and_then(|(dir, cid)| match runtime.pricing {
-                PricingSource::Disabled => None,
-                PricingSource::Catalog(pricing) => {
-                    estimate_conversation_cost_usd_with_pre_scanned_parent(
-                        dir,
-                        cid,
-                        || Cow::Borrowed(pricing),
-                        pre_scanned_parent,
-                        None,
-                        None,
-                        runtime.now_unix_secs,
-                        payload_total_subagents,
-                        runtime.cost_scan_budget,
-                    )
-                }
+        probe => cli_dir.zip(conv_id).and_then(|(dir, cid)| {
+            let (cache_target, shard, preloaded) = match runtime.pricing {
+                PricingSource::Disabled => return None,
+                PricingSource::Catalog(_) => (None, None, None),
                 PricingSource::Effective(mode) => {
-                    let (existing_cost_shard, refreshed_catalog) = match probe {
+                    let (shard, refreshed) = match probe {
                         CostCacheProbe::Miss(miss) => (miss, None),
                         CostCacheProbe::RefreshPricing => (
                             None,
@@ -1088,29 +969,35 @@ fn resolve_conversation_state(
                         ),
                         CostCacheProbe::Skipped | CostCacheProbe::Hit(_) => (None, None),
                     };
-                    let cache_target = runtime
+                    let target = runtime
                         .cache_dir
                         .map(|cdir| (cdir, pricing_cache_fingerprint(Some(cdir))));
-                    estimate_conversation_cost_usd_with_pre_scanned_parent(
-                        dir,
-                        cid,
-                        || match refreshed_catalog.as_ref() {
-                            Some(catalog) => Cow::Borrowed(catalog),
-                            None => Cow::Owned(PricingCatalog::load_effective_in(
-                                runtime.cache_dir,
-                                mode,
-                                runtime.now_unix_secs,
-                            )),
-                        },
-                        pre_scanned_parent,
-                        cache_target,
-                        existing_cost_shard,
-                        runtime.now_unix_secs,
-                        payload_total_subagents,
-                        runtime.cost_scan_budget,
-                    )
+                    (target, shard, refreshed)
                 }
-            }),
+            };
+            estimate_conversation_cost_usd_with_pre_scanned_parent(
+                dir,
+                cid,
+                || match (runtime.pricing, preloaded.as_ref()) {
+                    (PricingSource::Catalog(pricing), _) => Cow::Borrowed(pricing),
+                    (_, Some(catalog)) => Cow::Borrowed(catalog),
+                    (PricingSource::Effective(mode), None) => {
+                        Cow::Owned(PricingCatalog::load_effective_in(
+                            runtime.cache_dir,
+                            mode,
+                            runtime.now_unix_secs,
+                        ))
+                    }
+                    (PricingSource::Disabled, None) => unreachable!("returned early above"),
+                },
+                pre_scanned_parent,
+                cache_target,
+                shard,
+                runtime.now_unix_secs,
+                payload_total_subagents,
+                runtime.cost_scan_budget,
+            )
+        }),
     };
 
     ResolvedConversationState {
