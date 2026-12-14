@@ -19,9 +19,8 @@ use crate::agy::quota::view::{
     parse_window_token, parse_window_tokens_at, STRUCTURAL_NOISE_TOKENS,
 };
 use crate::agy::quota::{
-    canonicalize_bucket, is_primary_ai_credits_key, load_quota_snapshot, resolve_bucket_reset,
-    save_quota_snapshot, BucketReset, CanonicalBucketCapacity, QuotaBucket, QuotaSnapshot,
-    QuotaSource,
+    canonicalize_bucket, load_quota_snapshot, resolve_bucket_reset, save_quota_snapshot,
+    BucketReset, QuotaBucket, QuotaSnapshot, QuotaSource,
 };
 use crate::sys::fmt::{tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{is_real_dir, modified_timestamp, read_bounded_regular_file};
@@ -615,27 +614,33 @@ struct RpcBucketDto {
 }
 
 impl RpcBucketDto {
-    fn to_quota_bucket(&self, now_unix_secs: u64) -> Option<QuotaBucket> {
-        let reset_time = self.reset_time.trimmed().map(str::to_string);
-        if self.disabled.0 == Some(true) {
-            return Some(QuotaBucket {
-                remaining_fraction: Some(0.0),
-                remaining_amount: self.remaining_amount.0,
-                reset_in_seconds: self.reset_in_seconds.0,
-                reset_time,
-                disabled: Some(true),
-            });
-        }
+    fn to_quota_bucket(&self, source: QuotaSource, now_unix_secs: u64) -> Option<QuotaBucket> {
         let mut candidate = QuotaBucket {
             remaining_fraction: self.remaining_fraction.0.map(|f| f.clamp(0.0, 1.0)),
             remaining_amount: self.remaining_amount.0,
             reset_in_seconds: self.reset_in_seconds.0,
-            reset_time,
+            reset_time: self.reset_time.trimmed().map(str::to_string),
             disabled: self.disabled.0,
         };
-        let canon = canonicalize_bucket(&candidate, now_unix_secs, now_unix_secs)?;
-        if let CanonicalBucketCapacity::Fraction(frac) = canon.capacity {
-            candidate.remaining_fraction = Some(frac);
+        if candidate.disabled == Some(true) {
+            return Some(candidate);
+        }
+        if candidate.remaining_fraction.is_some() || candidate.remaining_amount.is_some() {
+            canonicalize_bucket(&candidate, now_unix_secs, now_unix_secs)?;
+        } else if source == QuotaSource::HubRpc {
+            // Only Hub Proto3 elides zero fractions with an active reset.
+            let BucketReset::Future { .. } =
+                resolve_bucket_reset(&candidate, now_unix_secs, now_unix_secs)
+            else {
+                return None;
+            };
+            candidate.remaining_fraction = Some(0.0);
+        } else {
+            // An identified CLI bucket with no balance supersedes the cached reading.
+            self.id
+                .trimmed()
+                .or(self.bucket_id.trimmed())
+                .or(self.window.trimmed())?;
         }
         Some(candidate)
     }
@@ -726,7 +731,6 @@ struct ExtractedAccount {
     email: Option<String>,
     plan_tier: Option<String>,
     ultra_tier_label: Option<String>,
-    ai_credits: Option<i64>,
     credit_buckets: Vec<(String, i64)>,
 }
 
@@ -800,7 +804,7 @@ fn extract_tier_and_account(user_status: &Value) -> ExtractedAccount {
         })
     };
 
-    let (mut ai_credits, mut credit_buckets) = (None, Vec::new());
+    let mut credit_buckets = Vec::new();
     for entry in tier.iter().flat_map(|t| &t.available_credits.0) {
         let (Some(kind), Some(amount)) = (entry.credit_type.0.as_deref(), entry.credit_amount.0)
         else {
@@ -810,9 +814,6 @@ fn extract_tier_and_account(user_status: &Value) -> ExtractedAccount {
         if key.is_empty() {
             continue;
         }
-        if key == "google_one_ai" || (ai_credits.is_none() && is_primary_ai_credits_key(&key)) {
-            ai_credits = Some(amount);
-        }
         credit_buckets.push((key, amount));
     }
 
@@ -821,7 +822,6 @@ fn extract_tier_and_account(user_status: &Value) -> ExtractedAccount {
             .map(str::to_string),
         plan_tier,
         ultra_tier_label,
-        ai_credits,
         credit_buckets,
     }
 }
@@ -861,6 +861,7 @@ fn insert_pool_bucket(
 
 fn collect_summary_buckets(
     raw_summary: &Value,
+    source: QuotaSource,
     quota: &mut BTreeMap<String, QuotaBucket>,
     now_unix_secs: u64,
 ) {
@@ -868,7 +869,7 @@ fn collect_summary_buckets(
         return;
     };
     let mut push = |group_name: &str, group_desc: &str, b: &RpcBucketDto| {
-        let Some(norm) = b.to_quota_bucket(now_unix_secs) else {
+        let Some(norm) = b.to_quota_bucket(source, now_unix_secs) else {
             return;
         };
         let slug = classify_pool_slug(
@@ -926,7 +927,7 @@ fn infer_fallback_model_pools(
         .filter_map(from_json_obj::<RpcModelConfigDto>)
     {
         let Some(norm) = from_json_obj::<RpcBucketDto>(&cfg.quota_info)
-            .and_then(|q| q.to_quota_bucket(now_unix_secs))
+            .and_then(|q| q.to_quota_bucket(QuotaSource::HubRpc, now_unix_secs))
         else {
             continue;
         };
@@ -982,7 +983,7 @@ pub fn parse_hub_quota_responses(
 ) -> QuotaSnapshot {
     let mut quota = BTreeMap::new();
     if let Some(raw_summary) = quota_summary_resp.map(unwrap_rpc_response) {
-        collect_summary_buckets(raw_summary, &mut quota, now_unix_secs);
+        collect_summary_buckets(raw_summary, QuotaSource::HubRpc, &mut quota, now_unix_secs);
     }
     let user_status = user_status_resp
         .map(unwrap_rpc_response)
@@ -1006,9 +1007,8 @@ pub fn parse_hub_quota_responses(
         plan_tier: account.plan_tier,
         ultra_tier_label: account.ultra_tier_label,
         email: account.email,
-        ai_credits: account.ai_credits,
         quota,
-        history: BTreeMap::new(),
+        ..Default::default()
     };
     snap.normalize_and_prune_quota(now_unix_secs, now_unix_secs);
     snap.record_bucket_samples(now_unix_secs);
@@ -1030,7 +1030,7 @@ pub fn parse_agy_usage_json(raw: &Value, now_unix_secs: u64) -> Option<QuotaSnap
         .or_else(|| raw.get("data"))
         .unwrap_or(raw);
     let mut quota = BTreeMap::new();
-    collect_summary_buckets(data, &mut quota, now_unix_secs);
+    collect_summary_buckets(data, QuotaSource::AgyCli, &mut quota, now_unix_secs);
     let mut snap = QuotaSnapshot {
         updated_at: now_unix_secs,
         source: QuotaSource::AgyCli,
@@ -1149,7 +1149,10 @@ pub(crate) fn fetch_or_load_quota_snapshot_with_probe<F>(
 where
     F: FnOnce(&OsStr) -> Result<QuotaSnapshot, String>,
 {
-    let cached = cache_dir.and_then(|dir| load_quota_snapshot(dir).ok().flatten());
+    let mut cached = cache_dir.and_then(|dir| load_quota_snapshot(dir).ok().flatten());
+    if let Some(snap) = &mut cached {
+        snap.normalize_and_prune_quota(snap.updated_at, now_unix_secs);
+    }
     if !force_refresh
         && cached.as_ref().is_some_and(|snap| {
             snap.source.is_live_probe()
@@ -1551,6 +1554,32 @@ mod tests {
         assert_eq!(extract_window_slug("24-hour").as_deref(), Some("24h"));
         assert_eq!(extract_window_slug("five hour").as_deref(), Some("5h"));
         assert_eq!(extract_window_slug("5 hrs").as_deref(), Some("5h"));
+    }
+
+    #[test]
+    fn agy_usage_replaces_stale_balances_and_preserves_counted_buckets() {
+        let now = 1_795_000_000;
+        let mut usage = json!({
+            "status": "SUCCESS",
+            "command": { "name": "usage", "data": { "groups": [{
+                "name": "Gemini Models",
+                "buckets": [
+                    {"id": "gemini-5h", "remaining_fraction": 0.4, "reset_time": "2026-11-18T14:00:00Z"},
+                    {"id": "gemini-weekly", "remaining_amount": 0}
+                ]
+            }]}}
+        });
+        let mut cached = parse_agy_usage_json(&usage, now - 60).unwrap();
+        usage["command"]["data"]["groups"][0]["buckets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("remaining_fraction");
+        let update = parse_agy_usage_json(&usage, now).unwrap();
+        cached.merge_quota_observation(update, now);
+        let summary = crate::agy::quota::view::summarize_quota_snapshot(&cached, now);
+        assert!(summary.pools[0].short_window.is_none());
+        assert_amt(&cached, "gemini-weekly", 0);
+        assert_eq!(cached.history["gemini-5h"].samples.len(), 1);
     }
 
     #[test]

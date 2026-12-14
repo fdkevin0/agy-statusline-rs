@@ -17,7 +17,7 @@ use super::{
     DailyUsage, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
     StatsReport, ACTIVITY_WEEKS,
 };
-use crate::agy::quota::view::{classify_credit_severity, format_quota_pct, QuotaSeverity};
+use crate::agy::quota::view::{classify_credit_severity, QuotaSeverity};
 use crate::stats::CreditSeverity;
 use crate::sys::fmt::{
     format_duration_compact, format_tokens_string as fmt_tok, sanitize_inline_text,
@@ -478,9 +478,7 @@ pub(super) fn format_quota_window_brief(
     win: &QuotaWindowReport,
     is_long_window: bool,
 ) -> String {
-    let metric = win
-        .remaining_amount
-        .map_or_else(|| format_quota_pct(win.remaining_pct), |a| a.to_string());
+    let metric = win.format_remaining();
     let display_label = if win.label.eq_ignore_ascii_case(pool_name) {
         if is_long_window {
             "7d"
@@ -496,7 +494,7 @@ pub(super) fn format_quota_window_brief(
     if let Some(ref reset) = win.reset_compact {
         let _ = write!(out, " ({reset})");
     }
-    if win.remaining_amount.is_none() && win.will_exhaust_before_reset && win.remaining_pct > 0.0 {
+    if win.show_exhaustion_warning() {
         out.push_str(" !");
     }
     out

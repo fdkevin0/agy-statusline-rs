@@ -114,15 +114,8 @@ fn model_info(id: Option<&str>, display: Option<&str>, effort: Option<&str>) -> 
     }
 }
 
-fn ctx_usage(
-    window_size: Option<u64>,
-    used_pct: Option<f64>,
-    input: i64,
-    cache_read: i64,
-) -> ContextWindow {
+fn ctx_usage(input: i64, cache_read: i64) -> ContextWindow {
     ContextWindow {
-        context_window_size: window_size,
-        used_percentage: used_pct,
         current_usage: Some(CurrentUsage {
             input_tokens: Some(input),
             output_tokens: None,
@@ -153,7 +146,10 @@ fn base_compaction_payload(width: usize) -> StatuslinePayload {
             Some("Gemini 3.1 Pro Preview"),
             Some("high"),
         )),
-        context_window: Some(ctx_usage(None, None, 56_000, 200_000)),
+        context_window: Some(ContextWindow {
+            used_percentage: Some(50.0),
+            ..ctx_usage(56_000, 200_000)
+        }),
         cost: Some(CostInfo {
             total_usd: Some(0.42),
             subagent_usd: None,
@@ -179,7 +175,7 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
             dirty: Some(true),
         }),
         context_window: Some(ContextWindow {
-            used_percentage: Some(42.5),
+            used_percentage: Some(0.2),
             current_usage: Some(CurrentUsage {
                 input_tokens: Some(200),
                 output_tokens: Some(50),
@@ -201,7 +197,6 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
         last_turn_speed: Some(64.0),
         e2e_speed: Some(45.0),
         ttft_secs: Some(1.4),
-        max_context_tokens: Some(512_000),
         ..Default::default()
     };
     let git = GitInfo {
@@ -217,7 +212,7 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
     assert!(pl_text.contains("\u{e0b0}"));
     assert!(pl_text.contains("Gemini 4 · high"));
     assert!(pl_text.contains("~$0.14"));
-    assert!(pl_text.contains("(1K/512K)"));
+    assert!(pl_text.contains("0.2%"));
 
     let mut pill_cfg = LayoutConfig::preset_full();
     pill_cfg.style = VisualStyle::Pill;
@@ -249,19 +244,32 @@ fn renders_all_three_styles_and_drops_overflow_when_responsive() {
 }
 
 #[test]
-fn recomputes_used_pct_from_sniffed_compaction_threshold() {
-    let payload = StatuslinePayload {
-        context_window: Some(ctx_usage(Some(2_000_000), Some(10.9), 56_000, 200_000)),
-        ..Default::default()
-    };
-    let meta = ConversationMetrics {
-        speed: Some(80.0),
-        max_context_tokens: Some(512_000),
-        ..Default::default()
-    };
-    let mut cfg = LayoutConfig::preset_minimal();
-    cfg.theme = ThemeStyle::Mono;
-    assert!(render(&payload, &meta, &GitInfo::default(), &cfg).contains("ctx 50.0% (512K)"));
+fn context_uses_reported_percentages_and_session_totals_even_near_zero() {
+    let payload = serde_json::from_str(r#"{"context_window":{
+        "context_window_size":1000000, "used_percentage":0.16, "remaining_percentage":99.84,
+        "current_usage":{"input_tokens":1200}, "total_input_tokens":87700, "total_output_tokens":2300
+    }}"#).unwrap();
+    let cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxPct, WidgetId::CtxTokens]);
+    assert_eq!(
+        render_default(&payload, &cfg),
+        "ctx ········ 0.2% · ctx 0.2% · 90K tok\n"
+    );
+}
+
+#[test]
+fn context_respects_remaining_percentage_before_the_first_response() {
+    let mut cfg = mono_cfg(&[WidgetId::CtxPct]);
+    cfg.ctx_remaining = true;
+    let startup = serde_json::from_str(
+        r#"{"context_window":{"context_window_size":0,"used_percentage":0,"remaining_percentage":0,"current_usage":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(render_default(&startup, &cfg), "rem 0.0%\n");
+
+    let remaining =
+        serde_json::from_str(r#"{"context_window":{"remaining_percentage":57.5}}"#).unwrap();
+    cfg.ctx_remaining = false;
+    assert_eq!(render_default(&remaining, &cfg), "ctx 42.5%\n");
 }
 
 #[test]
@@ -375,37 +383,20 @@ fn model_structural_effort_matching_works_for_arbitrary_tiers() {
 
 #[test]
 fn context_overflow_above_100_pct_renders_true_pct_and_crit_remaining_zero() {
-    let payload = StatuslinePayload {
-        context_window: Some(ctx_usage(Some(2_000_000), Some(26.8), 36_000, 500_000)),
-        ..Default::default()
-    };
-    let meta = ConversationMetrics {
-        max_context_tokens: Some(512_000),
-        ..Default::default()
-    };
-
-    let mut cfg_used = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxPct]);
-    cfg_used.bar_length = 8;
+    let payload = serde_json::from_str(r#"{"context_window":{"used_percentage":104.7}}"#).unwrap();
+    let widgets = [WidgetId::CtxBar, WidgetId::CtxPct];
     assert_eq!(
-        render(&payload, &meta, &GitInfo::default(), &cfg_used),
-        "ctx ████████ 104.7% (536K/512K) · ctx 104.7% (512K)\n"
+        render_default(&payload, &mono_cfg(&widgets)),
+        "ctx ████████ 104.7% · ctx 104.7%\n"
     );
 
-    let mut cfg_rem = color_cfg(&[WidgetId::CtxBar, WidgetId::CtxPct]);
+    let mut cfg_rem = color_cfg(&widgets);
     cfg_rem.ctx_remaining = true;
-    cfg_rem.bar_length = 8;
-    let rem_text = render(&payload, &meta, &GitInfo::default(), &cfg_rem);
+    let rem_text = render_default(&payload, &cfg_rem);
     let crit_code = format!("\x1b[38;5;{}m", palette_for(ThemeStyle::Default).error);
     assert!(rem_text.contains(&crit_code));
-    assert!(rem_text.contains("rem ████████ 0.0% (0/512K)"));
-    assert!(rem_text.contains("rem 0.0% (512K)"));
-
-    // Non-overflow remaining mode renders (remaining/limit) in ctx_bar.
-    let payload_half = StatuslinePayload {
-        context_window: Some(ctx_usage(Some(200_000), None, 15_000, 70_000)),
-        ..Default::default()
-    };
-    assert!(render_default(&payload_half, &cfg_rem).contains("57.5% (115K/200K)"));
+    assert!(rem_text.contains("rem ████████ 0.0%"));
+    assert!(rem_text.contains("rem 0.0%"));
 }
 
 #[test]
@@ -598,44 +589,17 @@ fn non_finite_and_negative_floats_fail_closed_in_cost_speed_and_ttft() {
 }
 
 #[test]
-fn write_statusline_falls_back_to_estimated_context_tokens() {
-    let cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxTokens]);
-    let payload_no_usage = StatuslinePayload {
-        context_window: Some(ContextWindow {
-            context_window_size: Some(200_000),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let meta_est = ConversationMetrics {
-        estimated_context_tokens: Some(128_000),
-        max_context_tokens: Some(512_000),
-        ..Default::default()
-    };
-
-    let rendered_est = render(&payload_no_usage, &meta_est, &GitInfo::default(), &cfg);
-    assert!(rendered_est.contains("25.0% (128K/512K)"));
-    assert!(rendered_est.contains("· 128K/512K"));
-
-    // Actual current_usage takes precedence over estimated_context_tokens.
-    let payload_with_usage = StatuslinePayload {
-        context_window: Some(ctx_usage(None, None, 56_000, 200_000)),
-        ..Default::default()
-    };
-    assert!(
-        render(&payload_with_usage, &meta_est, &GitInfo::default(), &cfg)
-            .contains("50.0% (256K/512K)")
-    );
-
-    // Zero estimated_context_tokens falls back to showing only the limit in ctx_bar.
-    let meta_zero = ConversationMetrics {
-        estimated_context_tokens: Some(0),
-        max_context_tokens: Some(512_000),
-        ..Default::default()
-    };
-    assert!(
-        render(&payload_no_usage, &meta_zero, &GitInfo::default(), &cfg).contains("0.0% (512K)")
-    );
+fn missing_context_percentages_stay_unknown_even_with_raw_capacity_and_usage() {
+    let payload = serde_json::from_str(
+        r#"{"context_window":{
+        "context_window_size":200000, "current_usage":{"input_tokens":85000}
+    }}"#,
+    )
+    .unwrap();
+    let mut cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxTokens]);
+    assert_eq!(render_default(&payload, &cfg), "ctx --\n");
+    cfg.ctx_remaining = true;
+    assert_eq!(render_default(&payload, &cfg), "rem --\n");
 }
 
 #[test]
@@ -703,7 +667,7 @@ fn stage2_quota_strips_timer_before_dropping_widgets() {
 }
 
 #[test]
-fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
+fn stage3_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
     let cfg = mono_cfg(&[
         WidgetId::State,
         WidgetId::Model,
@@ -721,7 +685,6 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
     };
     let meta = ConversationMetrics {
         speed: Some(82.0),
-        max_context_tokens: Some(512_000),
         ..Default::default()
     };
 
@@ -731,7 +694,6 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
     assert!(out.contains("~$0.42"));
     assert!(out.contains("ctx 50.0%"));
     assert!(out.contains("5h 84%"));
-    assert!(!out.contains("512K"));
     assert!(!out.contains('█'));
     assert!(visible_line_width(&out) <= 90);
 
@@ -743,7 +705,7 @@ fn stage3_88col_row_compacts_ctx_bar_instead_of_dropping_speed_cost_vcs() {
 }
 
 #[test]
-fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
+fn stage4_abbreviates_models_while_preserving_ctx_pct() {
     let cfg = mono_cfg(&[
         WidgetId::Model,
         WidgetId::CtxPct,
@@ -752,11 +714,9 @@ fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
     ]);
     let meta = ConversationMetrics {
         speed: Some(75.0),
-        max_context_tokens: Some(512_000),
         ..Default::default()
     };
 
-    // Stage 3 strips (512K); Stage 4 abbreviates "Gemini " -> "G" & caps Model at 20 cols.
     let out = render(
         &base_compaction_payload(56),
         &meta,
@@ -765,7 +725,6 @@ fn stage3_ctx_pct_strips_limit_suffix_and_stage4_abbreviates_models() {
     );
     assert!(out.contains("G3.1 Pro Preview"));
     assert!(out.contains("ctx 50.0%"));
-    assert!(!out.contains("(512K)"));
     assert!(out.contains("75 tok/s"));
     assert!(out.contains("~$0.42"));
     assert!(visible_line_width(&out) <= 56);

@@ -19,10 +19,8 @@ use crate::agy::model::{
     display_includes_effort, is_orchestrator_model_id, is_orchestrator_placeholder_label,
     split_parenthetical_effort_suffix, split_sanitized_model_and_effort,
 };
-use crate::agy::quota::view::resolve_credit_views;
 use crate::agy::quota::{
-    is_primary_ai_credits_key, load_quota_snapshot, save_quota_snapshot, BucketHistory,
-    QuotaSnapshot, QuotaSource,
+    load_quota_snapshot, save_quota_snapshot, BucketHistory, QuotaSnapshot, QuotaSource,
 };
 use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings, RoleSpec};
 use crate::config::layout::{LayoutConfig, WidgetId};
@@ -126,14 +124,14 @@ pub struct CurrentUsage {
     pub cache_creation_input_tokens: Option<i64>,
 }
 
-/// Context window capacity and consumption metrics.
+/// Context usage and cumulative session token counts.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(default)]
 pub struct ContextWindow {
-    /// Maximum context window token capacity.
-    pub context_window_size: Option<u64>,
-    /// Percentage of the context window currently consumed (`0.0..=100.0`).
+    /// Percentage of the active auto-compaction budget consumed.
     pub used_percentage: Option<f64>,
+    /// Percentage remaining. AGY can report both percentages as zero before model selection.
+    pub remaining_percentage: Option<f64>,
     /// Cumulative input tokens over the session.
     pub total_input_tokens: Option<u64>,
     /// Cumulative output tokens over the session.
@@ -162,9 +160,9 @@ pub struct SubagentInfo {
     pub name: Option<String>,
     /// Subagent role label.
     pub role: Option<String>,
-    /// Subagent model identifier or display name (AGY `>= 1.5.3`).
+    /// Subagent model identifier or display name.
     pub model: Option<String>,
-    /// Subagent lifecycle status (`running`, `completed`, etc.).
+    /// Subagent lifecycle status (`running`, `waiting`, `completed`).
     pub status: Option<String>,
 }
 
@@ -184,7 +182,7 @@ pub struct StatuslinePayload {
     pub conversation_title: Option<String>,
     /// Filesystem path to the active conversation transcript (`transcript.jsonl`).
     pub transcript_path: Option<String>,
-    /// AGY CLI version string (`"1.5.25"`).
+    /// AGY CLI version string (`"1.5.30"`).
     pub version: Option<String>,
     /// Product name string (e.g. `"Antigravity"`).
     pub product: Option<String>,
@@ -206,7 +204,7 @@ pub struct StatuslinePayload {
     pub artifact_count: Option<u64>,
     /// Background task count.
     pub task_count: Option<u64>,
-    /// Whether a tool execution is awaiting user confirmation.
+    /// Whether the agent or any of its children is awaiting tool confirmation.
     pub tool_confirmation_pending: Option<bool>,
     /// Number of queued user inputs waiting to be processed.
     pub pending_input_count: Option<u64>,
@@ -232,29 +230,24 @@ pub struct StatuslinePayload {
     pub quota: Option<BTreeMap<String, QuotaBucket>>,
 }
 
-/// Returns the number of active subagents (`status != "completed"`).
-pub(crate) fn subagent_count(payload: &StatuslinePayload) -> usize {
-    active_subagents(payload).count()
-}
-
-/// Returns the role, name, or model of the sole active subagent when `subagent_count(payload) == 1`.
-pub(crate) fn single_active_subagent_label(payload: &StatuslinePayload) -> Option<&str> {
-    let mut iter = active_subagents(payload);
-    let first = iter.next()?;
-    if iter.next().is_some() {
-        return None;
-    }
-    trimmed_non_empty(first.role.as_deref())
-        .or_else(|| trimmed_non_empty(first.name.as_deref()))
-        .or_else(|| trimmed_non_empty(first.model.as_deref()))
-}
-
-fn active_subagents(payload: &StatuslinePayload) -> impl Iterator<Item = &SubagentInfo> {
-    payload.subagents.iter().flatten().filter(|item| {
+/// Count running and waiting children, showing a label only for a sole active child.
+fn active_subagent_summary(payload: &StatuslinePayload) -> (usize, Option<&str>) {
+    let mut active = payload.subagents.iter().flatten().filter(|item| {
         item.status
             .as_deref()
             .is_none_or(|status| !status.eq_ignore_ascii_case("completed"))
-    })
+    });
+    let Some(first) = active.next() else {
+        return (0, None);
+    };
+    let count = 1 + active.count();
+    if count > 1 {
+        return (count, None);
+    }
+    let label = trimmed_non_empty(first.role.as_deref())
+        .or_else(|| trimmed_non_empty(first.name.as_deref()))
+        .or_else(|| trimmed_non_empty(first.model.as_deref()));
+    (1, label)
 }
 
 fn first_workspace_candidate(payload: &StatuslinePayload, prefer_project: bool) -> Option<&str> {
@@ -304,7 +297,7 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
         "session_id": "8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
         "conversation_title": "Add AGY payload widgets",
         "transcript_path": "/tmp/agy/logs/transcript.jsonl",
-        "version": "1.5.25",
+        "version": "1.5.30",
         "product": "Antigravity",
         "cycle_mode": "plan",
         "plan_tier": "Pro",
@@ -320,7 +313,8 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
         "subagents": [{}, {}],
         "task_count": 3,
         "context_window": {
-            "used_percentage": 42.5,
+            "used_percentage": 42.58,
+            "remaining_percentage": 57.42,
             "total_input_tokens": 48000,
             "total_output_tokens": 4200,
             "current_usage": {
@@ -349,7 +343,6 @@ pub(crate) fn sample_preview_metadata() -> ConversationMetrics {
         e2e_speed: Some(46.0),
         ttft_secs: Some(1.4),
         thinking_tokens: Some(4_200),
-        max_context_tokens: Some(512_000),
         ..Default::default()
     }
 }
@@ -431,8 +424,6 @@ pub struct StatuslineRuntime<'a> {
     pub now_unix_secs: u64,
     /// Execution budget for incremental SQLite conversation cost scanning.
     pub cost_scan_budget: ScanBudget,
-    /// Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value (`700000`, `800K`, `0.5M`, or `80%`).
-    pub auto_compact_override: Option<&'a str>,
     /// Cached OAuth quota fallback policy (`SuppressApiKeySession` when `GEMINI_API_KEY` is set).
     pub quota_fallback: QuotaFallbackMode,
 }
@@ -446,7 +437,6 @@ impl std::fmt::Debug for StatuslineRuntime<'_> {
             .field("pricing", &self.pricing)
             .field("now_unix_secs", &self.now_unix_secs)
             .field("cost_scan_budget", &self.cost_scan_budget)
-            .field("auto_compact_override", &self.auto_compact_override)
             .field("quota_fallback", &self.quota_fallback)
             .finish()
     }
@@ -462,7 +452,6 @@ impl<'a> StatuslineRuntime<'a> {
             pricing: PricingSource::Disabled,
             now_unix_secs: 0,
             cost_scan_budget: ScanBudget::Unlimited,
-            auto_compact_override: None,
             quota_fallback: QuotaFallbackMode::AllowCached,
         }
     }
@@ -619,20 +608,9 @@ pub(crate) fn resolve_active_model(
     ResolvedModel::from_payload(model_info)
 }
 
-fn extract_payload_ai_credits(
-    quota: &BTreeMap<String, QuotaBucket>,
-    now_unix_secs: u64,
-) -> Option<i64> {
-    resolve_credit_views(quota, now_unix_secs, now_unix_secs)
-        .into_iter()
-        .find(|c| is_primary_ai_credits_key(&c.key))
-        .map(|c| c.remaining_amount)
-}
-
 #[derive(Default)]
 struct StatuslineQuotaState {
-    fallback_quota: Option<BTreeMap<String, QuotaBucket>>,
-    fallback_snapshot_ts: Option<u64>,
+    fallback: Option<(BTreeMap<String, QuotaBucket>, u64)>,
     history: Option<BTreeMap<String, BucketHistory>>,
     plan_tier_override: Option<String>,
     ai_credits_fallback: Option<i64>,
@@ -642,13 +620,11 @@ impl StatuslineQuotaState {
     fn from_snapshot(
         snap: QuotaSnapshot,
         use_quota: bool,
-        keep_history: bool,
         plan_tier_override: Option<String>,
     ) -> Self {
         Self {
-            fallback_quota: use_quota.then_some(snap.quota),
-            fallback_snapshot_ts: use_quota.then_some(snap.updated_at),
-            history: (keep_history && !snap.history.is_empty()).then_some(snap.history),
+            fallback: use_quota.then_some((snap.quota, snap.updated_at)),
+            history: (!snap.history.is_empty()).then_some(snap.history),
             plan_tier_override,
             ai_credits_fallback: snap.ai_credits,
         }
@@ -657,7 +633,7 @@ impl StatuslineQuotaState {
 
 fn record_stdin_quota_observation(
     dir: &Path,
-    prev: Option<QuotaSnapshot>,
+    prev: Option<&QuotaSnapshot>,
     quota_map: &BTreeMap<String, QuotaBucket>,
     payload_tier: Option<&str>,
     payload_email: Option<&str>,
@@ -668,88 +644,22 @@ fn record_stdin_quota_observation(
         source: QuotaSource::Stdin,
         plan_tier: payload_tier.map(str::to_string),
         email: payload_email.map(str::to_string),
-        ai_credits: extract_payload_ai_credits(quota_map, now_unix_secs),
         quota: quota_map.clone(),
         ..Default::default()
     };
-    let (merged, should_save, retained_fresher) = if let Some(existing) = prev {
-        let mut updated = existing.clone();
-        let retained = updated.merge_quota_observation(incoming, now_unix_secs);
-        let dirty = updated.needs_persist(Some(&existing));
-        (updated, dirty, retained)
-    } else {
-        let mut fresh = incoming;
-        fresh.normalize_and_prune_quota(now_unix_secs, now_unix_secs);
-        fresh.record_bucket_samples(now_unix_secs);
-        (fresh, true, false)
-    };
-    if should_save {
+    let mut merged = prev.cloned().unwrap_or_else(|| QuotaSnapshot {
+        updated_at: now_unix_secs,
+        ..Default::default()
+    });
+    let retained_fresher = merged.merge_quota_observation(incoming, now_unix_secs);
+    if merged.needs_persist(prev) {
         let _ = save_quota_snapshot(dir, &merged);
     }
-    let use_quota = retained_fresher && merged.has_active_quota(now_unix_secs);
     let tier = (merged.ultra_tier_label.is_some() || payload_tier.is_none())
         .then(|| merged.display_plan_tier())
         .flatten();
-    StatuslineQuotaState::from_snapshot(merged, use_quota, true, tier)
-}
-
-fn resolve_cached_quota_fallback(
-    dir: &Path,
-    prev: Option<QuotaSnapshot>,
-    payload_tier: Option<&str>,
-    payload_email: Option<&str>,
-    has_observation: bool,
-    needs_fallback: bool,
-    now_unix_secs: u64,
-) -> StatuslineQuotaState {
-    let active_snap = match prev {
-        Some(mut existing) => {
-            if has_observation
-                && existing.merge_account_metadata(
-                    QuotaSource::Stdin,
-                    payload_email,
-                    payload_tier,
-                    None,
-                    None,
-                    now_unix_secs,
-                )
-            {
-                let _ = save_quota_snapshot(dir, &existing);
-            }
-            Some(existing)
-        }
-        None if has_observation => {
-            let fresh = QuotaSnapshot {
-                updated_at: now_unix_secs,
-                source: QuotaSource::Stdin,
-                plan_tier: payload_tier.map(str::to_string),
-                email: payload_email.map(str::to_string),
-                ..Default::default()
-            };
-            let _ = save_quota_snapshot(dir, &fresh);
-            Some(fresh)
-        }
-        None => None,
-    };
-
-    let Some(snap) = active_snap else {
-        return StatuslineQuotaState::default();
-    };
-    if now_unix_secs.saturating_sub(snap.updated_at) > MAX_QUOTA_FALLBACK_AGE_SECS {
-        return StatuslineQuotaState::default();
-    }
-
-    let tier = (payload_tier.is_none() || snap.should_preserve_ultra_tier(payload_tier))
-        .then(|| snap.display_plan_tier())
-        .flatten();
-    if !needs_fallback {
-        return StatuslineQuotaState {
-            plan_tier_override: tier,
-            ..Default::default()
-        };
-    }
-    let use_quota = snap.has_active_quota(now_unix_secs);
-    StatuslineQuotaState::from_snapshot(snap, use_quota, use_quota, tier)
+    // A newer window with an unknown balance still supersedes the rejected payload.
+    StatuslineQuotaState::from_snapshot(merged, retained_fresher, tier)
 }
 
 fn resolve_statusline_quota_state(
@@ -781,25 +691,44 @@ fn resolve_statusline_quota_state(
     }
 
     let prev = load_quota_snapshot(dir).ok().flatten();
-    match payload_quota {
-        Some(quota_map) => record_stdin_quota_observation(
+    if let Some(quota_map) = payload_quota {
+        return record_stdin_quota_observation(
             dir,
-            prev,
+            prev.as_ref(),
             quota_map,
             payload_tier,
             payload_email,
             now_unix_secs,
-        ),
-        None => resolve_cached_quota_fallback(
-            dir,
-            prev,
-            payload_tier,
-            payload_email,
-            has_observation,
-            needs_fallback,
-            now_unix_secs,
-        ),
+        );
     }
+
+    let mut snap = prev.unwrap_or_else(|| QuotaSnapshot {
+        updated_at: now_unix_secs,
+        ..Default::default()
+    });
+    if has_observation
+        && snap.merge_account_metadata(
+            QuotaSource::Stdin,
+            payload_email,
+            payload_tier,
+            None,
+            None,
+            now_unix_secs,
+        )
+    {
+        let _ = save_quota_snapshot(dir, &snap);
+    }
+    if !needs_fallback
+        || now_unix_secs.saturating_sub(snap.updated_at) > MAX_QUOTA_FALLBACK_AGE_SECS
+    {
+        return StatuslineQuotaState::default();
+    }
+
+    let tier = (payload_tier.is_none() || snap.should_preserve_ultra_tier(payload_tier))
+        .then(|| snap.display_plan_tier())
+        .flatten();
+    snap.normalize_and_prune_quota(snap.updated_at, now_unix_secs);
+    StatuslineQuotaState::from_snapshot(snap, true, tier)
 }
 
 fn probe_git(payload: &StatuslinePayload, git_probe: &dyn GitProbe, cfg: &LayoutConfig) -> GitInfo {
@@ -858,14 +787,7 @@ fn resolve_conversation_state(
 ) -> ResolvedConversationState {
     let conv_id = trimmed_non_empty(payload.conversation_id.as_deref());
     let cli_dir = runtime.conversations.local_cli_dir();
-    let needs_metrics = cfg.has_any(&[
-        WidgetId::Speed,
-        WidgetId::Ttft,
-        WidgetId::Thinking,
-        WidgetId::CtxBar,
-        WidgetId::CtxPct,
-        WidgetId::CtxTokens,
-    ]);
+    let needs_metrics = cfg.has_any(&[WidgetId::Speed, WidgetId::Ttft, WidgetId::Thinking]);
     let wants_orch = cfg.has_any(&[WidgetId::Model, WidgetId::Quota5h, WidgetId::QuotaWeekly])
         && payload
             .model
@@ -1061,13 +983,8 @@ pub fn process_statusline<W: Write>(
     );
     let extras = RenderExtras {
         estimated_cost: conv_state.estimated_cost,
-        quota_override: quota_state.fallback_quota.as_ref(),
-        quota_snapshot_ts: quota_state.fallback_snapshot_ts,
-        quota_history: quota_state.history.as_ref(),
-        plan_tier_override: quota_state.plan_tier_override.as_deref(),
-        ai_credits_fallback: quota_state.ai_credits_fallback,
+        quota: quota_state,
         resolved_model: conv_state.resolved_model.as_ref(),
-        auto_compact_override: runtime.auto_compact_override,
     };
 
     write_statusline_with(

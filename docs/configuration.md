@@ -1,6 +1,6 @@
 # Configuration & Reference
 
-Requires **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`** to aggregate desktop `~/.gemini/antigravity` conversations).
+Requires **Antigravity CLI `>= 1.5.30`** (and **Antigravity Desktop `>= 2.35.0`** to aggregate desktop `~/.gemini/antigravity` conversations).
 
 **Sections:** [CLI Commands](#cli-commands) · [Presets & Settings](#presets--settings) · [Widgets (33)](#widgets-33) · [Styles, Themes & Compaction](#styles-themes--compaction) · [Interactive TUI Controls](#interactive-tui-controls) · [Pricing, Storage & Cache Files](#pricing-storage--cache-files)
 
@@ -10,9 +10,8 @@ Requires **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`*
 | :--- | :--- | :--- |
 | `XDG_CONFIG_HOME` | Root for `agy-statusline/config.json` | `<home>/.config` |
 | `XDG_CACHE_HOME` | Root for `agy-statusline/` cache files | `<home>/.cache` |
-| `ANTIGRAVITY_CLI_HOME` | AGY CLI data & `settings.json` directory | `<home>/.gemini/antigravity-cli` |
+| `ANTIGRAVITY_CLI_HOME` | Overrides the data and `settings.json` directory for `agy-statusline`. AGY 1.5.30 on Linux still reads its default path. | `<home>/.gemini/antigravity-cli` |
 | `ANTIGRAVITY_DATA_DIR` | Optional comma-separated extra AGY roots scanned by `stats`, `conversations` & `doctor` (also probes `<dir>/daemon` for Hub RPC) | *(unset)* |
-| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | Optional AGY auto-compaction budget override (`700000`, `800K`, `0.5M`, or `80%`, clamped to model context window) reflected by `ctx_bar` / `ctx_pct` / `ctx_tokens` | *(unset)* |
 | `GEMINI_API_KEY` | When non-empty, suppresses cached OAuth `quota_snapshot.json` quota/plan/credits fallback on the statusline and skips `agy usage --json` fallback in `stats`/`doctor` | *(unset)* |
 | `NO_COLOR` | Disables ANSI color escapes when non-empty | *(unset)* |
 
@@ -28,7 +27,7 @@ Requires **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`*
 | `agy-statusline doctor` | Inspect `config.json`, `NO_COLOR`, `agy --version`, `git`/`curl`, AGY hook wiring, all AGY roots' `conversations/*.db` counts (`Conversations (<source>)`), pricing cache, live Hub RPC / `agy usage --json` / cached `quota_snapshot.json` pools & AI credits, and render a live sample preview. |
 | `agy-statusline stats [<CONVERSATION_ID>]` | Local CLI + Desktop usage dashboard in host local timezone (interactive TUI on a TTY). Flags: `--days <N>` (`>= 1`, global only), `--metric <total\|cost\|io\|output\|turns>` (non-JSON), `--all` (all turns statically for a single conversation), `--tui\|--plain\|--json`, `--ascii`. `<CONVERSATION_ID>` accepts a full UUID or unique `>=4`-char hex prefix. |
 | `agy-statusline conversations [QUERY]` | *(Aliases: `conv`, `sessions`)* Full-screen fuzzy conversation browser (interactive TUI on a TTY). Flags: `--subagents`, `--cwd` (current dir + Git worktrees), `--group` (group by workspace), `--limit <N>` (`>= 1`, non-TUI), `--tui\|--plain\|--json`, `--ascii`. |
-| `agy-statusline conversations clean-empty` | *(Alias: `prune`)* Safely delete idle, childless empty conversation DBs (`0` steps and `0` generation turns) plus empty `brain/<uuid>/` skeletons and stale cost shards. Flags: `--dry-run`, `-y`/`--yes`, `--min-age <SECS>` (default `600`), `--json`. |
+| `agy-statusline conversations clean-empty` | Alias `prune`. Deletes idle, childless conversation DBs with no steps or generation turns, empty `brain/<uuid>/` skeletons and stale cost shards. Skips sessions with a held or inaccessible `presence/<uuid>.lock`, including Remote Control sessions. Rechecks the lock and database fingerprint before deletion. Supports `--dry-run`, `-y`/`--yes`, `--min-age <SECS>` (default `600`) and `--json`. |
 | `agy-statusline pricing [status\|sync]` | Show pricing cache status (`status`, default) or refresh from `models.dev` (`sync`, or `sync --if-stale` to refresh only when missing/expired past 24h TTL). |
 | `agy-statusline version` | Print `agy-statusline <version>` (also `--version` / `-V`). |
 
@@ -42,6 +41,8 @@ Requires **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`*
 | `powerline` | `Powerline` / `Catppuccin` | Replace | **R1:** `state`, `mode`, `model`, `directory`, `vcs`<br>**R2:** `ctx_bar`, `cache_hit`, `speed`, `cost`, `quota_5h` |
 | `minimal` | `Plain` / `Default` | Replace | **R1:** `state`, `model`, `vcs`, `ctx_pct`, `cache_hit`, `speed` |
 | `addon` | `Pill` (`Space`) / `Default` | Stack | **R1:** `cache_hit`, `cache_read`, `speed`, `cost` |
+
+`agy-statusline apply` preserves AGY's [built-in usage indicators](https://antigravity.google/docs/cli/statusline/#built-in-usage-indicators) (`usageIndicators` in `settings.json`). If enabled, the context percentage stays on the prompt divider. Use `apply --stack` to keep AGY's built-in quota and reset indicators visible too.
 
 ### `config.json` Options
 
@@ -68,25 +69,25 @@ Requires **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`*
 
 | ID | Prio | Description | Source & Behavior |
 | :--- | :---: | :--- | :--- |
-| `state` | 5 | Agent state | `tool_confirmation_pending` -> `CONFIRM`; else `agent_state` (`READY`, `THINKING`, `WORKING`, `TOOL`, `REVIEW`, `AUTH`, `INIT`, `DONE`, `ERROR`, or uppercased fallback) |
+| `state` | 5 | Agent state | `CONFIRM` when `tool_confirmation_pending` is true, including child approvals. Otherwise shows `agent_state` (`READY`, `THINKING`, `WORKING`, `TOOL`, `REVIEW`, `AUTH`, `INIT`, `DONE`, `ERROR`, or uppercased fallback) |
 | `model` | 4 | Model + effort | `model.display_name` + `model.effort` (dedupes trailing `(<effort>)` / `(<effort> thinking)` suffixes and `x`/`extra` equivalence); for custom Orchestrator placeholders, tracks live active Planner (`Orch·P`) vs Executor (`Orch·E`) from `<agy_cli_dir>/conversations/<id>.db` with `<agy_cli_dir>/settings.json` global fallback (omitting role prefixes when Planner and Executor match in single-agent mode) |
 | `directory` | 2 | Workspace dir | Basename of `workspace.project_dir` -> `workspace.current_dir` -> `cwd` |
 | `vcs` | 3 | VCS branch + diff | `vcs.branch` -> `vcs.client` -> `.git/HEAD`; dirty `*`; optional cached `+ins -del` when `show_git_diff` is on |
 | `worktree` | 2 | Git worktree | `.git` `gitdir:` pointer -> `wt:<name>` (`wt:main` when `smart_hide: false`) |
-| `ctx_bar` | 4 | Context bar | Progress bar + `%` + `(current/limit)`; resolves effective limit from `AGY_CLI_AUTO_COMPACT_OVERRIDE` (clamped to window) -> SQLite `max_context_tokens` -> payload size; bar clamps `0..=100%`, `%` shows overflow |
-| `ctx_pct` | 4 | Context % | Same context calculation without the bar (`ctx` or `rem`) |
-| `ctx_tokens` | 2 | Session tokens | `current/limit` or cumulative `total_input_tokens + total_output_tokens` (`K`/`M`/`B`) |
-| `cache_hit` | 3 | Cache hit % | `cache_read / (input + cache_read + cache_creation)`; warns `<50%` / alerts `<20%` when context `>= 10K` |
+| `ctx_bar` | 4 | Context bar | Uses AGY's `used_percentage` and `remaining_percentage` against the active auto-compaction ceiling. The bar caps at 100% and the number can show overflow. |
+| `ctx_pct` | 4 | Context % | AGY's used or remaining percentage without the bar (`ctx` or `rem`) |
+| `ctx_tokens` | 2 | Session tokens | Cumulative `total_input_tokens + total_output_tokens` for the session (e.g. `360K tok`). Hidden when zero or unavailable. |
+| `cache_hit` | 3 | Cache hit % | `cache_read / (input + cache_read + cache_creation)`. Warns below 50% and alerts below 20% for prompts of at least 10K tokens. |
 | `cache_read` | 1 | Cache read tokens | `current_usage.cache_read_input_tokens` (`K`/`M`/`B`) |
 | `speed` | 3 | Output speed | SQLite `gen_metadata` (last 9 non-fork turns, `>= 0.01s`, `< 10,000 tok/s`) + recent retry badge (`! 429`, `! 503`, etc.) |
 | `ttft` | 1 | First token latency | Latest turn TTFT from SQLite `gen_metadata`; hidden when absent if `smart_hide` |
 | `thinking` | 1 | Thinking tokens | Latest turn thinking tokens from SQLite `gen_metadata`; hidden when absent/zero if `smart_hide` |
 | `cost` | 3 | Session cost | Payload `cost.total_usd`, else native/catalog estimate across active DB + descendant subagents; appends `(sub $...)` and `(N unpriced)` |
 | `mode` | 3 | Cycle mode | Uppercased `cycle_mode` (`PLAN`/`AUTO`/`EDIT`), plus `>200K` badge when `exceeds_200k_tokens` |
-| `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from payload or `<=6h` `quota_snapshot.json`; model token-affinity matching (dynamically tracking active Orchestrator `Planner`/`Executor` role when configured/observed rather than wrapper slug), Proto3 `0%` recovery, burn-rate ETA (`!<eta>`/`!`), and AI credits surfacing (positive low `<=50` warn; `<=0` suppressed while windowed quota remains available) |
+| `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from the payload or a snapshot up to 6h old. Matches the active model or Orchestrator role, shows burn-rate ETA (`!<eta>`/`!`) and warns on low AI credits (`1..=50`). Hides nonpositive credits while windowed quota remains available. |
 | `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching (tracking active Orchestrator role), burn-rate ETA, and credit fallback (suppressing `<=0` while windowed quota remains available) |
 | `artifacts` | 1 | Artifact count | `art <n>`; hidden at `0` if `smart_hide` |
-| `subagents` | 1 | Active subagents | Non-completed `subagents` count (`sub <n>`, plus single active `(<role\|name\|model>)` fallback up to 20 cols); hidden at `0` if `smart_hide` |
+| `subagents` | 1 | Active subagents | Counts all non-completed children, including `waiting`. Shows a single child's role, name or model up to 20 columns. Hidden at `0` if `smart_hide`. |
 | `tasks` | 1 | Task count | `tasks <n>`; hidden at `0` if `smart_hide` |
 | `queue` | 2 | Queued inputs | `queue <n>`; hidden at `0` if `smart_hide` |
 | `vim` | 2 | Vim mode | `vim <MODE>`; hidden when absent if `smart_hide` |
@@ -102,13 +103,28 @@ Requires **Antigravity CLI `>= 1.5.25`** (and **Antigravity Desktop `>= 2.35.0`*
 | `transcript` | 1 | Transcript file | `log:<filename>` |
 | `spacer` | 5 | Flex spacer | Layout primitive; 1 spacer aligns `Left \| Right`, 2 spacers align `Left \| Center \| Right` |
 
+AGY [1.5.30](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md#1530) accounts for model switches and `AGY_CLI_AUTO_COMPACT_OVERRIDE` in its percentages. The context widgets use only the statusline payload and omit the numeric limit. If AGY supplies just one percentage, the other is derived from it. When both are missing, `ctx_bar` and `ctx_pct` show `--`.
+
+In `statusLine` and `agy usage --json`, a bucket missing both `remaining_fraction` and `remaining_amount` supersedes its cached balance without adding a burn-rate sample. Explicit zeroes and counts are preserved. Only Hub RPC recovers omitted Proto3 zero fractions from a future reset.
+
+### Quota windows in `stats --json`
+
+Each active `short_window` or `long_window` in `quota.pools[]` has a `label`, an optional `reset_compact`, and exactly one balance field.
+
+| Balance | Example | Additional fields |
+| :--- | :--- | :--- |
+| Count | `"remaining_amount": 450` | None |
+| Percentage | `"remaining_pct": 0.0` | `pace_behind`, `will_exhaust_before_reset` and, when available, `burn_rate_pct_per_hr` and `eta_secs` |
+
+**Migration** — Count windows no longer include a placeholder `remaining_pct: 0.0` or pacing flags. To read both old and new reports, check for the presence of `remaining_amount` first, including zero. Rust callers can match `QuotaWindowReport.capacity` on `QuotaCapacity::Credits` or `QuotaCapacity::Percent`.
+
 ## Styles, Themes & Compaction
 
 - **Styles**: `Plain`, `Pill` (256-color capsules; rounded caps in `Nerd` mode), `Powerline` (`` / `>` segments).
 - **Themes**: `Default`, `Nord`, `Catppuccin`, `Tokyo Night`, `Gruvbox`, `Light`, `Mono`.
 - **Glyph Modes**: `Unicode`, `Nerd Font`, `ASCII`.
 - **Responsive Compaction Order** (applied before dropping lowest-priority widgets):
-  1. `vcs` diff strip -> 2. `vcs` 20-col cap -> 3. `subagents` label strip -> 4. `cost` suffix strip -> 5. `speed` retry strip -> 6. `quota_*` reset/ETA/credit suffix strip -> 7. `ctx_*` limit strip -> 8. `ctx_bar` collapse to `%` -> 9. `model` leading-word abbreviation -> 10. `model` effort strip -> 11. `model` 20-col cap -> 12. `account` `@domain` strip -> 13. `title` 16-col cap.
+  1. `vcs` diff strip -> 2. `vcs` 20-col cap -> 3. `subagents` label strip -> 4. `cost` suffix strip -> 5. `speed` retry strip -> 6. `quota_*` reset/ETA/credit suffix strip -> 7. `ctx_bar` collapse to `%` -> 8. `model` leading-word abbreviation -> 9. `model` effort strip -> 10. `model` 20-col cap -> 11. `account` `@domain` strip -> 12. `title` 16-col cap.
 
 ## Interactive TUI Controls
 

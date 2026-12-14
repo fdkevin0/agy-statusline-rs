@@ -14,8 +14,7 @@ use crate::agy::db::list_safe_conversation_dbs_in_dir;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with};
 use crate::agy::paths;
 use crate::agy::quota::view::{
-    classify_credit_severity, format_quota_pct, summarize_quota_snapshot, CreditSeverity,
-    QuotaCapacity, QuotaWindowView,
+    classify_credit_severity, summarize_quota_snapshot, CreditSeverity, QuotaWindowView,
 };
 use crate::agy::quota::{
     inspect_quota_snapshot_file, is_primary_ai_credits_key, SnapshotFileState,
@@ -159,10 +158,7 @@ fn inspect_conversations_dir(conv_dir: &Path) -> String {
 }
 
 fn format_quota_window_brief(view: &QuotaWindowView) -> String {
-    let metric = match view.capacity {
-        QuotaCapacity::Credits(amt) => amt.to_string(),
-        QuotaCapacity::Percent { remaining_pct, .. } => format_quota_pct(remaining_pct),
-    };
+    let metric = view.format_remaining();
     match view.reset_compact.as_deref() {
         Some(reset) => format!("{} {metric} ({reset})", view.label),
         None => format!("{} {metric}", view.label),

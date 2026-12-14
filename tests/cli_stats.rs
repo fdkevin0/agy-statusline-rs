@@ -14,8 +14,8 @@ use agy_statusline::sys::time::unix_secs_to_utc_date;
 #[cfg(target_os = "linux")]
 use common::run_pty;
 use common::{
-    assert_stdout, isolated_agy_cmd, run_agy, run_agy_err, run_agy_json, seed_alpha_rate,
-    seed_summaries_db, unix_now_secs, ConvDbBuilder, TestGenSpec, TestRetrySpec,
+    assert_stdout, isolated_agy_cmd, run_agy, run_agy_err, run_agy_json, run_statusline_stdin,
+    seed_alpha_rate, seed_summaries_db, unix_now_secs, ConvDbBuilder, TestGenSpec, TestRetrySpec,
 };
 
 const ROOT_UUID: &str = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
@@ -367,6 +367,31 @@ fn cli_conversations_lists_filters_json_and_rejects_non_tty_tui() {
 
     let stderr = run_agy_err(home, &["conversations", "--tui"]);
     assert!(stderr.contains("requires a TTY"), "{stderr}");
+}
+
+#[test]
+fn cli_stats_json_distinguishes_zero_count_from_zero_percent_in_one_quota_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    run_statusline_stdin(
+        dir.path(),
+        &[],
+        r#"{"quota":{"3p-5h":{"remaining_amount":0},"3p-weekly":{"remaining_fraction":0.0}}}"#,
+    );
+
+    let report: serde_json::Value = run_agy_json(dir.path(), &["stats", "--json"]);
+    assert_eq!(
+        report["quota"]["pools"],
+        serde_json::json!([{
+            "name": "Claude/3P",
+            "short_window": {"label": "3p 5h", "remaining_amount": 0},
+            "long_window": {
+                "label": "3p 7d",
+                "remaining_pct": 0.0,
+                "pace_behind": false,
+                "will_exhaust_before_reset": false
+            }
+        }])
+    );
 }
 
 #[test]

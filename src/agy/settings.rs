@@ -38,7 +38,7 @@ impl RoleSpec {
     }
 }
 
-/// Custom Orchestrator role configuration persisted in AGY `settings.json` (`>= 1.5.14`).
+/// Custom Orchestrator role configuration persisted in AGY `settings.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OrchestratorSettings {
     /// Custom planner role spec (omitted when using AGY's default).
@@ -49,7 +49,7 @@ pub(crate) struct OrchestratorSettings {
 
 impl OrchestratorSettings {
     /// Returns `true` when both `planner` and `executor` resolve to the same model and
-    /// thinking effort (`AGY >= 1.5.17` single-agent direct execution).
+    /// thinking effort for single-agent execution.
     pub(crate) fn is_degenerate_single_agent(&self) -> bool {
         let (Some(p), Some(e)) = (&self.planner, &self.executor) else {
             return false;

@@ -1,7 +1,7 @@
 //! Protobuf decoder for AGY generation, step, and trajectory metadata backed by `prost`.
 //!
 //! Extracts turn timing, token counts, usage identities, retry attempts, model
-//! metadata, timestamps, and context window metadata from
+//! metadata, and timestamps from
 //! `CortexStepGeneratorMetadata` (`gen_metadata.data`), `CortexStepMetadata`
 //! (`steps.metadata`), and `trajectory_metadata_blob.data`.
 //!
@@ -23,9 +23,6 @@
 //!     - `model_cost`: field `5` (`float` USD)
 //!     - `chat_start_metadata` (`ChatStartMetadata`): field `9`
 //!       - `created_at` (`google.protobuf.Timestamp`): field `4` (`seconds=1`)
-//!       - `context_window_metadata` (`ContextWindowMetadata`): field `10`
-//!         - `estimated_tokens_used`: field `1`
-//!         - `max_context_tokens`: field `4`
 //!     - `time_to_first_token` (`google.protobuf.Duration`): field `11` (`seconds=1`, `nanos=2`)
 //!     - `streaming_duration` (`google.protobuf.Duration`): field `12` (`seconds=1`, `nanos=2`)
 //!     - `retries` (repeated `RetryAttempt` -> `usage=2`, `error=3`, `reason_code=5`, `retry_delay=7`): field `17`
@@ -173,16 +170,6 @@ impl ModelUsage {
 struct ChatStartMetadata {
     #[prost(message, optional, tag = "4")]
     created_at: Option<ProtoTimestamp>,
-    #[prost(message, optional, tag = "10")]
-    context_window_metadata: Option<ContextWindowMetadata>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct ContextWindowMetadata {
-    #[prost(int64, tag = "1")]
-    estimated_tokens_used: i64,
-    #[prost(int64, tag = "4")]
-    max_context_tokens: i64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -587,10 +574,6 @@ pub struct GenMetadataRecord {
     pub model_cost_usd: Option<f64>,
     /// Optional chat start timestamp seconds (`chat(1).chat_start_metadata(9).created_at(4).seconds(1)`).
     pub chat_start_created_at_secs: Option<i64>,
-    /// Server-issued `max_context_tokens` when `> 0`.
-    pub max_context_tokens: Option<u64>,
-    /// Server-estimated `estimated_tokens_used` when `> 0`.
-    pub estimated_context_tokens: Option<u64>,
     /// Time-to-first-token in seconds (`chat(1).time_to_first_token(11)`), if in `(0, MAX_TTFT_SECS)`.
     pub ttft_secs: Option<f64>,
     /// Streaming decode duration in seconds (`chat(1).streaming_duration(12)`).
@@ -714,11 +697,6 @@ pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
         chat.model
     };
     let (retry_usages, retry_attempts) = decode_retry_attempts(chat.retries);
-    let pos_u64 = |v: i64| u64::try_from(v).ok().filter(|&n| n > 0);
-    let start = chat.chat_start_metadata;
-    let cw = start
-        .as_ref()
-        .and_then(|s| s.context_window_metadata.as_ref());
 
     Some(GenMetadataRecord {
         step_indices: blob.step_indices,
@@ -732,12 +710,10 @@ pub fn extract_gen_metadata_record(data: &[u8]) -> Option<GenMetadataRecord> {
             .model_cost
             .map(f64::from)
             .filter(|&c| c.is_finite() && c > 0.0),
-        chat_start_created_at_secs: start
-            .as_ref()
-            .and_then(|s| s.created_at.as_ref())
-            .and_then(ProtoTimestamp::valid_secs),
-        max_context_tokens: cw.and_then(|c| pos_u64(c.max_context_tokens)),
-        estimated_context_tokens: cw.and_then(|c| pos_u64(c.estimated_tokens_used)),
+        chat_start_created_at_secs: chat
+            .chat_start_metadata
+            .and_then(|start| start.created_at)
+            .and_then(|ts| ts.valid_secs()),
         ttft_secs: chat
             .time_to_first_token
             .and_then(|d| d.to_secs())
@@ -879,8 +855,6 @@ pub(crate) struct GenBlobSpec<'a> {
     pub(crate) retries: Vec<UsageSpec<'a>>,
     pub(crate) retry_records: Vec<RetrySpec<'a>>,
     pub(crate) created_at_secs: Option<i64>,
-    pub(crate) estimated_context_tokens: i64,
-    pub(crate) max_context_tokens: i64,
     pub(crate) ttft_secs: i64,
     pub(crate) ttft_nanos: i64,
     pub(crate) dur_secs: i64,
@@ -928,14 +902,8 @@ pub(crate) fn encode_gen_blob(spec: GenBlobSpec<'_>) -> Vec<u8> {
                 message_id: spec.message_id.map(str::to_string),
             }),
             model_cost: spec.model_cost,
-            chat_start_metadata: Some(ChatStartMetadata {
-                created_at: spec
-                    .created_at_secs
-                    .map(|seconds| ProtoTimestamp { seconds }),
-                context_window_metadata: Some(ContextWindowMetadata {
-                    estimated_tokens_used: spec.estimated_context_tokens,
-                    max_context_tokens: spec.max_context_tokens,
-                }),
+            chat_start_metadata: spec.created_at_secs.map(|seconds| ChatStartMetadata {
+                created_at: Some(ProtoTimestamp { seconds }),
             }),
             time_to_first_token: Some(ProtoDuration {
                 seconds: spec.ttft_secs,
@@ -1128,17 +1096,6 @@ mod tests {
     }
 
     #[test]
-    fn max_context_tokens_valid_and_invalid() {
-        let spec = GenBlobSpec {
-            max_context_tokens: 512_000,
-            ..Default::default()
-        };
-        assert_eq!(gen_rec(spec).max_context_tokens, Some(512_000));
-        assert_eq!(gen_rec(GenBlobSpec::default()).max_context_tokens, None);
-        assert_eq!(extract_gen_metadata_record(&[]), None);
-    }
-
-    #[test]
     fn turn_metrics_extracts_ttft_and_short_decode() {
         let spec = GenBlobSpec {
             output_tok: 100,
@@ -1200,25 +1157,6 @@ mod tests {
             ..Default::default()
         });
         assert_eq!((r2.output_tokens, r2.thinking_tokens), (150, 40));
-    }
-
-    #[test]
-    fn estimated_context_tokens_valid_and_invalid() {
-        let spec = GenBlobSpec {
-            estimated_context_tokens: 64_000,
-            max_context_tokens: 512_000,
-            ..Default::default()
-        };
-        let rec = gen_rec(spec);
-        assert_eq!(
-            (rec.estimated_context_tokens, rec.max_context_tokens),
-            (Some(64_000), Some(512_000))
-        );
-        assert_eq!(
-            gen_rec(GenBlobSpec::default()).estimated_context_tokens,
-            None
-        );
-        assert_eq!(extract_gen_metadata_record(&[]), None);
     }
 
     #[test]

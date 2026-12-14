@@ -133,7 +133,6 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
                 model_cost: Some(9.00),
                 input_tok: 50_000,
                 output_tok: 500,
-                max_context_tokens: 900_000,
                 dur_secs: 1,
                 ttft_ms: 500,
                 ..Default::default()
@@ -150,17 +149,15 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
                 model_cost: Some(0.25),
                 input_tok: 1_000,
                 output_tok: 100,
-                max_context_tokens: 256_000,
                 dur_secs: 2,
                 ttft_ms: 500,
                 ..Default::default()
             },
         );
 
-    // 1. Speed/context reader excludes cloned parent row.
+    // 1. Speed reader excludes cloned parent row.
     let meta = SqliteConversationReader::new(&cli_dir).conversation_metrics(fork_id);
     assert_eq!(meta.speed, Some(50.0));
-    assert_eq!(meta.max_context_tokens, Some(256_000));
 
     // 2. Statusline CLI fallback session cost excludes cloned parent row ($0.25, NOT $9.25).
     let mut cfg = LayoutConfig::preset_addon();
@@ -222,7 +219,6 @@ fn global_scan_cache_hit_dynamic_pricing_wal_invalidation_and_pruning() {
                 origin_cascade_id: Some(conv_id),
                 input_tok: 1_000_000,
                 output_tok: 200,
-                max_context_tokens: 512_000,
                 dur_secs: 2,
                 ttft_ms: 500,
                 retries: &retries,
@@ -265,7 +261,6 @@ fn global_scan_cache_hit_dynamic_pricing_wal_invalidation_and_pruning() {
             origin_cascade_id: Some(conv_id),
             input_tok: 1_000_000,
             output_tok: 200,
-            max_context_tokens: 512_000,
             dur_secs: 2,
             ttft_ms: 500,
             ..Default::default()

@@ -292,26 +292,16 @@ fn cost_strip_suffix_runs_before_ctx_bar_compaction() {
     let mut cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::Cost]);
     cfg.bar_length = 8;
 
-    let mut payload = base_compaction_payload(40);
+    let mut payload = base_compaction_payload(30);
     payload.cost = Some(CostInfo {
         total_usd: Some(0.42),
         subagent_usd: Some(0.12),
         estimated: Some(true),
     });
-    let meta = ConversationMetrics {
-        max_context_tokens: Some(512_000),
-        ..Default::default()
-    };
-
-    // Uncompacted: 51 cols -> After CostStripSuffix: 39 cols.
-    let out = render(&payload, &meta, &GitInfo::default(), &cfg);
-    assert!(
-        out.contains("ctx ████···· 50.0% (256K/512K)"),
-        "out: {out:?}"
+    assert_eq!(
+        render_default(&payload, &cfg),
+        "ctx ████···· 50.0% · ~$0.42\n"
     );
-    assert!(out.contains("~$0.42"), "out: {out:?}");
-    assert!(!out.contains("sub $0.12"), "out: {out:?}");
-    assert!(visible_line_width(&out) <= 40, "out: {out:?}");
 }
 
 #[test]
@@ -352,7 +342,7 @@ fn cache_hit_outlives_directory_on_narrow_row() {
             current_dir: Some("/work/agy-statusline".to_string()),
             project_dir: None,
         }),
-        context_window: Some(ctx_usage(None, None, 200, 800)),
+        context_window: Some(ctx_usage(200, 800)),
         terminal_width: Some(25),
         ..Default::default()
     };
@@ -367,7 +357,6 @@ fn preset_full_fits_realistic_session_uncompacted_at_120_cols() {
     payload.version = Some("1.5.16".to_string());
     let meta = ConversationMetrics {
         speed: Some(82.0),
-        max_context_tokens: Some(512_000),
         ..Default::default()
     };
     let git = GitInfo {
@@ -402,10 +391,7 @@ fn preset_full_fits_realistic_session_uncompacted_at_120_cols() {
         "row2 width {} > 120: {row2:?}",
         row2.width()
     );
-    assert!(
-        row2.contains("ctx ████···· 50.0% (256K/512K)"),
-        "row2: {row2:?}"
-    );
+    assert!(row2.contains("ctx ████···· 50.0%"), "row2: {row2:?}");
     assert!(row2.contains("cache 78.1%"), "row2: {row2:?}");
     assert!(row2.contains("82 tok/s"), "row2: {row2:?}");
     assert!(row2.contains("~$0.42"), "row2: {row2:?}");
@@ -434,7 +420,10 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let mut cfg = color_cfg(&[WidgetId::Quota5h, WidgetId::QuotaWeekly]);
     cfg.responsive = true;
     let extras = RenderExtras {
-        quota_history: Some(&history),
+        quota: StatuslineQuotaState {
+            history: Some(history),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let empty_meta = ConversationMetrics::default();
@@ -528,7 +517,7 @@ fn renders_burn_rate_eta_credit_severity_retry_anomaly_and_cache_hit_warnings() 
     let render_cache = |input, cache_read| {
         render_default(
             &StatuslinePayload {
-                context_window: Some(ctx_usage(None, None, input, cache_read)),
+                context_window: Some(ctx_usage(input, cache_read)),
                 ..Default::default()
             },
             &cache_cfg,
@@ -724,7 +713,7 @@ fn ascii_cache_read_uses_distinct_prefix_from_quota_reset() {
     let mut cfg = mono_cfg(&[WidgetId::CacheRead, WidgetId::Quota5h]);
     cfg.glyph_mode = GlyphMode::Ascii;
     let payload = StatuslinePayload {
-        context_window: Some(ctx_usage(None, None, 200, 800)),
+        context_window: Some(ctx_usage(200, 800)),
         quota: Some(quota_map([("gemini-5h", bucket_pct(0.80, 3_600))])),
         ..Default::default()
     };
