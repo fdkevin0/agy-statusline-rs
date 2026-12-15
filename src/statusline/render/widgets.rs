@@ -7,13 +7,10 @@ use std::path::Path;
 use crate::agy::db::{OrchestratorPhase, RetryAnomalySummary};
 use crate::agy::protobuf::RetryStatusClass;
 use crate::config::layout::{GlyphMode, WidgetId};
-use crate::statusline::metrics::{
-    format_quota_pct, CreditSeverity, QuotaCapacity, QuotaSeverity, QuotaWindowView,
-};
+use crate::statusline::metrics::{CreditSeverity, QuotaCapacity, QuotaSeverity, QuotaWindowView};
 use crate::statusline::theme::Palette;
 use crate::statusline::{
-    project_display_name, single_active_subagent_label, subagent_count, ModelEffort, ResolvedModel,
-    StatuslinePayload,
+    active_subagent_summary, project_display_name, ModelEffort, ResolvedModel, StatuslinePayload,
 };
 use crate::sys::fmt::{
     format_duration_compact, format_tokens, format_tokens_string as format_tok_str,
@@ -23,8 +20,6 @@ use crate::sys::fmt::{
 use super::{
     build_progress_bar_with_chars, CompactStage, CreditPlacement, RenderContext, Renderer, Segment,
 };
-
-const CACHE_HIT_MIN_CONTEXT_TOKENS: u64 = 10_000;
 
 fn clean_str(s: Option<&str>) -> Option<String> {
     s.map(sanitize_inline_text).filter(|s| !s.is_empty())
@@ -200,28 +195,8 @@ impl Renderer<'_> {
                 }
                 None => self.smart_muted(widget, "wt:main"),
             },
-            WidgetId::CtxBar => Some(self.render_ctx_bar(ctx)),
-            WidgetId::CtxPct => {
-                let (tag, disp_pct) = ctx_display_metrics(ctx.used_pct, self.cfg.ctx_remaining);
-                let base = format!("{tag} {disp_pct:.1}%");
-                let full = ctx.eff_limit.map_or_else(
-                    || base.clone(),
-                    |lim| format!("{base} ({})", format_tok_str(lim)),
-                );
-                Some(
-                    Segment::plain(widget, full, ctx_color(ctx.used_pct, pal), false)
-                        .with_fallback_opt(CompactStage::CtxDropLimit, ctx.eff_limit.map(|_| base)),
-                )
-            }
+            WidgetId::CtxBar | WidgetId::CtxPct => Some(self.render_context(widget, ctx)),
             WidgetId::CtxTokens => {
-                if let (Some(cur), Some(lim)) = (ctx.cur_ctx, ctx.eff_limit) {
-                    return Some(Segment::plain(
-                        widget,
-                        format!("{}/{}", format_tok_str(cur), format_tok_str(lim)),
-                        pal.muted,
-                        false,
-                    ));
-                }
                 let cw = payload.context_window.as_ref()?;
                 let total = cw
                     .total_input_tokens
@@ -237,24 +212,25 @@ impl Renderer<'_> {
                 })
             }
             WidgetId::CacheHit => {
-                let text = ctx.cache.map_or_else(
-                    || format!("{} --", glyphs.cache_label),
-                    |(pct, _)| format!("{} {pct:.1}%", glyphs.cache_label),
-                );
-                let non_trivial = ctx
-                    .cur_ctx
-                    .is_some_and(|tok| tok >= CACHE_HIT_MIN_CONTEXT_TOKENS);
-                let (fg, bold) = match ctx.cache {
-                    Some((pct, _)) if non_trivial && pct < 20.0 => (pal.error, true),
-                    Some((pct, _)) if non_trivial && pct < 50.0 => (pal.thinking, false),
-                    Some(_) => (pal.cache, false),
-                    None => (pal.muted, false),
+                let Some(cache) = ctx.cache else {
+                    return Some(Segment::plain(
+                        widget,
+                        format!("{} --", glyphs.cache_label),
+                        pal.muted,
+                        false,
+                    ));
+                };
+                let text = format!("{} {:.1}%", glyphs.cache_label, cache.hit_pct);
+                let (fg, bold) = match cache.hit_pct {
+                    pct if cache.large_prompt && pct < 20.0 => (pal.error, true),
+                    pct if cache.large_prompt && pct < 50.0 => (pal.thinking, false),
+                    _ => (pal.cache, false),
                 };
                 Some(Segment::plain(widget, text, fg, bold))
             }
-            WidgetId::CacheRead => ctx.cache.map(|(_, read)| {
+            WidgetId::CacheRead => ctx.cache.map(|cache| {
                 let mut buf = format!("{} ", glyphs.cache_read);
-                format_tokens(read, &mut buf);
+                format_tokens(cache.read_tokens, &mut buf);
                 Segment::plain(widget, buf, pal.cache, false)
             }),
             WidgetId::Speed => Some(self.render_speed(ctx)),
@@ -311,12 +287,12 @@ impl Renderer<'_> {
                 false,
             ),
             WidgetId::Subagents => {
-                let n = subagent_count(payload);
+                let (n, label) = active_subagent_summary(payload);
                 if self.cfg.smart_hide && n == 0 {
                     return None;
                 }
                 let base = format!("sub {n}");
-                Some(match clean_str(single_active_subagent_label(payload)) {
+                Some(match clean_str(label) {
                     Some(clean) => {
                         let short = truncate_to_width(&clean, 20, glyphs.ellipsis);
                         Segment::plain(widget, format!("{base} ({short})"), pal.muted, false)
@@ -448,39 +424,29 @@ impl Renderer<'_> {
         )
     }
 
-    fn render_ctx_bar(&self, ctx: &RenderContext<'_>) -> Segment {
-        let bar =
-            build_progress_bar_with_chars(ctx.used_pct, self.cfg.bar_length, self.glyphs.bar_chars);
-        let (tag, disp_pct) = ctx_display_metrics(ctx.used_pct, self.cfg.ctx_remaining);
-        let compact_pct = format!("{tag} {disp_pct:.1}%");
-        let without_limit = format!("{tag} {bar} {disp_pct:.1}%");
-        let full = match (ctx.cur_ctx, ctx.eff_limit) {
-            (Some(cur), Some(lim)) => {
-                let shown = if self.cfg.ctx_remaining {
-                    lim.saturating_sub(cur)
-                } else {
-                    cur
-                };
-                format!(
-                    "{without_limit} ({}/{})",
-                    format_tok_str(shown),
-                    format_tok_str(lim)
-                )
-            }
-            (None, Some(lim)) => format!("{without_limit} ({})", format_tok_str(lim)),
-            (_, None) => without_limit.clone(),
+    fn render_context(&self, widget: WidgetId, ctx: &RenderContext<'_>) -> Segment {
+        let tag = if self.cfg.ctx_remaining { "rem" } else { "ctx" };
+        let Some((used, remaining)) = ctx.context_pct else {
+            return Segment::plain(widget, format!("{tag} --"), self.pal.muted, false);
         };
+        let pct = if self.cfg.ctx_remaining {
+            remaining
+        } else {
+            used
+        };
+        let compact = format!("{tag} {pct:.1}%");
+        let color = ctx_color(used, self.pal);
+        if widget == WidgetId::CtxPct {
+            return Segment::plain(widget, compact, color, false);
+        }
+        let bar = build_progress_bar_with_chars(used, self.cfg.bar_length, self.glyphs.bar_chars);
         Segment::plain(
-            WidgetId::CtxBar,
-            full,
-            ctx_color(ctx.used_pct, self.pal),
-            ctx.used_pct >= 85.0,
+            widget,
+            format!("{tag} {bar} {pct:.1}%"),
+            color,
+            used >= 85.0,
         )
-        .with_fallback_opt(
-            CompactStage::CtxDropLimit,
-            ctx.eff_limit.map(|_| without_limit),
-        )
-        .with_fallback(CompactStage::CtxCollapseBar, compact_pct)
+        .with_fallback(CompactStage::CtxCollapseBar, compact)
     }
 
     fn render_speed(&self, ctx: &RenderContext<'_>) -> Segment {
@@ -543,30 +509,20 @@ impl Renderer<'_> {
             }
             return self.smart_muted(widget, format!("{fallback_label} --"));
         };
-        let core = match q.capacity {
-            QuotaCapacity::Credits(amt) => format!("{} {amt}", q.label),
-            QuotaCapacity::Percent { remaining_pct, .. } => {
-                format!("{} {}", q.label, format_quota_pct(remaining_pct))
-            }
-        };
+        let core = format!("{} {}", q.label, q.format_remaining());
         let (mut fg, mut bold) = quota_severity_style(q.severity(), pal);
         let mut full = core.clone();
         if let Some(reset) = &q.reset_compact {
             let _ = write!(full, " {}{reset}", self.glyphs.reset);
         }
-        if let QuotaCapacity::Percent {
-            remaining_pct,
-            burn,
-            will_exhaust_before_reset: true,
-            ..
-        } = q.capacity
-        {
-            if remaining_pct > 0.0 {
-                full.push_str(" !");
-                if let Some(eta) = burn
-                    .eta_secs
-                    .filter(|&e| e > 0 && burn.burn_rate_pct_per_hr.is_some())
-                {
+        if q.show_exhaustion_warning() {
+            full.push_str(" !");
+            if let QuotaCapacity::Percent {
+                eta_secs: Some(eta),
+                ..
+            } = q.capacity
+            {
+                if eta > 0 {
                     full.push_str(&format_duration_compact(eta as u64));
                 }
             }
@@ -651,14 +607,6 @@ fn ctx_color(pct: f64, pal: &Palette) -> u8 {
         pal.thinking
     } else {
         pal.ready
-    }
-}
-
-fn ctx_display_metrics(used_pct: f64, ctx_remaining: bool) -> (&'static str, f64) {
-    if ctx_remaining {
-        ("rem", (100.0 - used_pct).max(0.0))
-    } else {
-        ("ctx", used_pct)
     }
 }
 

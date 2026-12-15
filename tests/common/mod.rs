@@ -304,8 +304,6 @@ struct ChatModelMetadata {
     usage: Option<ModelUsage>,
     #[prost(float, optional, tag = "5")]
     model_cost: Option<f32>,
-    #[prost(message, optional, tag = "9")]
-    chat_start_metadata: Option<ChatStartMetadata>,
     #[prost(message, optional, tag = "11")]
     time_to_first_token: Option<ProtoDuration>,
     #[prost(message, optional, tag = "12")]
@@ -333,20 +331,6 @@ struct ModelUsage {
     thinking_tokens: u64,
     #[prost(uint64, tag = "10")]
     response_output_tokens: u64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct ChatStartMetadata {
-    #[prost(message, optional, tag = "10")]
-    context_window_metadata: Option<ContextWindowMetadata>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct ContextWindowMetadata {
-    #[prost(int64, tag = "1")]
-    estimated_tokens_used: i64,
-    #[prost(int64, tag = "4")]
-    max_context_tokens: i64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -454,8 +438,6 @@ pub(crate) struct TestGenSpec<'a> {
     pub output_tok: u64,
     pub thinking_tok: u64,
     pub resp_out_tok: u64,
-    pub max_context_tokens: i64,
-    pub estimated_context_tokens: i64,
     pub dur_secs: u64,
     pub ttft_ms: u64,
     pub retries: &'a [TestRetrySpec<'a>],
@@ -493,12 +475,6 @@ pub(crate) fn build_gen_blob(spec: TestGenSpec<'_>) -> Vec<u8> {
                 response_output_tokens: spec.resp_out_tok,
             }),
             model_cost: spec.model_cost,
-            chat_start_metadata: Some(ChatStartMetadata {
-                context_window_metadata: Some(ContextWindowMetadata {
-                    estimated_tokens_used: spec.estimated_context_tokens,
-                    max_context_tokens: spec.max_context_tokens,
-                }),
-            }),
             time_to_first_token: Some(ProtoDuration {
                 seconds: (spec.ttft_ms / 1_000) as i64,
                 nanos: ((spec.ttft_ms % 1_000) * 1_000_000) as i64,

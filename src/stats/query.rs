@@ -23,12 +23,11 @@ use super::scan::{
 use super::{
     activity_week_mondays, build_weekly_usage, finalize_models, load_pricing_blocking,
     ConversationListItem, ConversationStatus, DailyUsage, ModelAccumulator, ModelStats,
-    PeriodSummary, QuotaCreditReport, QuotaPoolReport, QuotaWindowReport, SqliteStats,
-    StatsQuotaReport, StatsReport, WindowSummaries, DAYS_PER_WEEK,
+    PeriodSummary, SqliteStats, StatsQuotaReport, StatsReport, WindowSummaries, DAYS_PER_WEEK,
 };
 use crate::agy::db::compute_median;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
-use crate::agy::quota::view::{summarize_quota_snapshot, QuotaCapacity, QuotaWindowView};
+use crate::agy::quota::view::summarize_quota_snapshot;
 use crate::sys::time::{civil_date_from_unix_day, format_day, unix_secs_to_utc_date, TimeZoneSpec};
 
 pub(super) const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -276,30 +275,6 @@ pub(super) struct StatsDataset {
     pub(super) has_desktop: bool,
 }
 
-fn quota_view_to_report(v: QuotaWindowView) -> QuotaWindowReport {
-    let mut report = QuotaWindowReport {
-        label: v.label,
-        reset_compact: v.reset_compact,
-        ..Default::default()
-    };
-    match v.capacity {
-        QuotaCapacity::Percent {
-            remaining_pct,
-            pace_behind,
-            burn,
-            will_exhaust_before_reset,
-        } => {
-            report.remaining_pct = remaining_pct;
-            report.pace_behind = pace_behind;
-            report.burn_rate_pct_per_hr = burn.burn_rate_pct_per_hr;
-            report.eta_secs = burn.eta_secs;
-            report.will_exhaust_before_reset = will_exhaust_before_reset;
-        }
-        QuotaCapacity::Credits(amt) => report.remaining_amount = Some(amt),
-    }
-    report
-}
-
 fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<StatsQuotaReport> {
     let snap = res.snapshot;
     let summary = summarize_quota_snapshot(&snap, now_unix_secs);
@@ -310,26 +285,8 @@ fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<S
         age_secs: now_unix_secs.saturating_sub(snap.updated_at),
         plan_tier: snap.display_plan_tier(),
         ai_credits: snap.ai_credits,
-        pools: summary
-            .pools
-            .into_iter()
-            .map(|p| QuotaPoolReport {
-                name: p.name,
-                short_window: p.short_window.map(quota_view_to_report),
-                long_window: p.long_window.map(quota_view_to_report),
-            })
-            .collect(),
-        credits: summary
-            .credits
-            .into_iter()
-            .map(|c| QuotaCreditReport {
-                key: c.key,
-                label: c.label,
-                remaining_amount: c.remaining_amount,
-                reset_compact: c.reset_compact,
-                severity: c.severity,
-            })
-            .collect(),
+        pools: summary.pools,
+        credits: summary.credits,
     };
     report.has_visible_content().then_some(report)
 }

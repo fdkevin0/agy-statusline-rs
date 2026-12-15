@@ -2,7 +2,7 @@
 //!
 //! Queries `<agy_cli_dir>/conversations/<conversation_id>.db` for recent
 //! `gen_metadata` rows and extracts decode/e2e speed, TTFT, thinking tokens,
-//! and context window metadata.
+//! and retry anomalies.
 
 use std::fs;
 use std::io::{self, Read};
@@ -53,10 +53,6 @@ pub struct ConversationMetrics {
     pub e2e_speed: Option<f64>,
     /// Latest turn time-to-first-token in seconds.
     pub ttft_secs: Option<f64>,
-    /// Server-issued compression context threshold (`max_context_tokens`).
-    pub max_context_tokens: Option<u64>,
-    /// Server-estimated context tokens used (`estimated_tokens_used`) from `gen_metadata`.
-    pub estimated_context_tokens: Option<u64>,
     /// Thinking output tokens from the latest completed turn.
     pub thinking_tokens: Option<u64>,
     /// Recent retry anomaly summary (`429`/`503`/timeout/5xx) sniffed from `gen_metadata`.
@@ -65,7 +61,7 @@ pub struct ConversationMetrics {
 
 /// Trait abstracting conversation generation metrics lookup for testability.
 pub trait ConversationReader {
-    /// Returns conversation generation speed, TTFT, and context window metrics.
+    /// Returns conversation generation speed, TTFT, thinking tokens, and retry anomalies.
     fn conversation_metrics(&self, conversation_id: &str) -> ConversationMetrics;
 }
 
@@ -795,10 +791,6 @@ pub(crate) fn query_conversation_snapshot_for_id(
             if let Some(tm) = rec.turn_metrics() {
                 turns.push(tm);
             }
-            metrics.max_context_tokens = metrics.max_context_tokens.or(rec.max_context_tokens);
-            metrics.estimated_context_tokens = metrics
-                .estimated_context_tokens
-                .or(rec.estimated_context_tokens);
             for attempt in rec.retry_attempts.iter().rev() {
                 record_retry_anomaly(&mut retry_summary, attempt);
             }
@@ -1097,26 +1089,19 @@ mod tests {
     }
 
     #[test]
-    fn populates_estimated_context_and_thinking_tokens() {
+    fn reads_thinking_tokens_from_the_latest_complete_turn() {
         let (dir, conn, uuid) = create_temp_conv_db();
-        let s1 = GenBlobSpec {
+        let spec = GenBlobSpec {
             output_tok: 350,
             thinking_tok: 250,
             dur_secs: 2,
             ..Default::default()
         };
-        let s2 = GenBlobSpec {
-            estimated_context_tokens: 64_000,
-            max_context_tokens: 512_000,
-            ..Default::default()
-        };
-        insert_gen_spec(&conn, 1, s1);
-        insert_gen_spec(&conn, 2, s2);
+        insert_gen_spec(&conn, 1, spec);
+        insert_gen_spec(&conn, 2, GenBlobSpec::default());
         drop(conn);
 
         let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
-        assert_eq!(m.estimated_context_tokens, Some(64_000));
-        assert_eq!(m.max_context_tokens, Some(512_000));
         assert_eq!((m.thinking_tokens, m.speed), (Some(250), Some(175.0)));
     }
 
@@ -1257,8 +1242,6 @@ mod tests {
                 output_tok: 200,
                 dur_secs: 2,
                 ttft_secs: 1,
-                max_context_tokens: 256_000,
-                estimated_context_tokens: 32_000,
                 retry_records: vec![r1, r2],
                 ..Default::default()
             },
@@ -1270,8 +1253,6 @@ mod tests {
                 origin_cascade_id: Some(PARENT_UUID),
                 output_tok: 900,
                 dur_secs: 1,
-                max_context_tokens: 999_000,
-                estimated_context_tokens: 888_000,
                 retry_records: vec![r3],
                 ..Default::default()
             },
@@ -1279,11 +1260,7 @@ mod tests {
         drop(conn);
 
         let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
-        assert_eq!(m.speed, Some(100.0));
-        assert_eq!(
-            (m.max_context_tokens, m.estimated_context_tokens),
-            (Some(256_000), Some(32_000))
-        );
+        assert_eq!((m.speed, m.ttft_secs), (Some(100.0), Some(1.0)));
         let a = m.retry_anomaly.unwrap();
         assert_eq!(
             (a.retry_count, a.retries_429, a.retries_503, a.retries_other),
@@ -1351,15 +1328,11 @@ mod tests {
             GenBlobSpec {
                 output_tok: 120,
                 dur_secs: 2,
-                max_context_tokens: 200_000,
                 ..gen_for(9, e_disp, e_resp)
             },
         );
         let (snap_meta, snap_turn) = query_conversation_snapshot_from_conn(&db.0, true, true);
-        assert_eq!(
-            (snap_meta.speed, snap_meta.max_context_tokens),
-            (Some(60.0), Some(200_000))
-        );
+        assert_eq!(snap_meta.speed, Some(60.0));
         assert_eq!(
             snap_turn,
             orch_turn(Some(OrchestratorPhase::Executor), e_disp, e_resp)

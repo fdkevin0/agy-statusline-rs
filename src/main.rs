@@ -580,7 +580,6 @@ fn main() -> ExitCode {
         cache_dir: cache_dir.clone(),
     };
     let cli_dir = agy_paths::cli_dir();
-    let auto_compact_override = env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE").ok();
     let gemini_api_key_set =
         env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let runtime = StatuslineRuntime {
@@ -592,7 +591,6 @@ fn main() -> ExitCode {
         pricing: PricingSource::Effective(SyncMode::SpawnIfStale),
         now_unix_secs: unix_now_secs(),
         cost_scan_budget: ScanBudget::Deadline(Instant::now() + STATUSLINE_COST_SCAN_BUDGET),
-        auto_compact_override: auto_compact_override.as_deref(),
         quota_fallback: if gemini_api_key_set {
             QuotaFallbackMode::SuppressApiKeySession
         } else {

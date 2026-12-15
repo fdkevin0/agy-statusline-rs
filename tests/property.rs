@@ -24,7 +24,8 @@ fn overflow_fixture(term_width: usize) -> (StatuslinePayload, ConversationMetric
         "model": { "id": "gemini-4", "display_name": "Gemini 4", "effort": "high" },
         "workspace": { "current_dir": "/work/very-long-workspace-name" },
         "context_window": {
-            "used_percentage": 42.5,
+            "used_percentage": 39.26,
+            "remaining_percentage": 60.74,
             "current_usage": {
                 "input_tokens": 50_000, "output_tokens": 100,
                 "cache_read_input_tokens": 150_000, "cache_creation_input_tokens": 1_000
@@ -43,7 +44,6 @@ fn overflow_fixture(term_width: usize) -> (StatuslinePayload, ConversationMetric
         last_turn_speed: Some(90.0),
         e2e_speed: Some(60.0),
         ttft_secs: Some(1.2),
-        max_context_tokens: Some(512_000),
         ..Default::default()
     };
     let git = GitInfo {

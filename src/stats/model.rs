@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::agy::protobuf::{RetryAttemptRecord, RetryStatusClass};
 use crate::agy::quota::is_primary_ai_credits_key;
-use crate::agy::quota::view::{classify_quota_severity, QuotaSeverity};
+pub use crate::agy::quota::view::{
+    CreditView as QuotaCreditReport, QuotaCapacity, QuotaPoolSummary as QuotaPoolReport,
+    QuotaWindowView as QuotaWindowReport,
+};
 pub use crate::agy::quota::CreditSeverity;
 
 /// Aggregated retry, error-step, and compaction-checkpoint diagnostics extracted from SQLite DBs.
@@ -107,78 +110,10 @@ impl ScanDiagnostics {
     }
 }
 
-/// Serializable window summary for a single quota pool in `stats --json`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct QuotaWindowReport {
-    /// Window label (e.g. `"5h"`, `"7d"`, `"3p 5h"`).
-    pub label: String,
-    /// Remaining quota percentage (`0.0..=100.0`).
-    pub remaining_pct: f64,
-    /// Remaining discrete credit amount when fraction is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remaining_amount: Option<i64>,
-    /// Compact reset countdown (e.g. `"3h10m"`), if known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_compact: Option<String>,
-    /// Whether remaining quota is lagging behind remaining window time.
-    #[serde(default)]
-    pub pace_behind: bool,
-    /// Observed consumption rate in percentage points per hour (`%/hr`), if history exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub burn_rate_pct_per_hr: Option<f64>,
-    /// Projected seconds until exhaustion at current burn rate, if history exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eta_secs: Option<i64>,
-    /// Whether burn rate projects exhaustion before reset (falling back to `pace_behind`).
-    #[serde(default)]
-    pub will_exhaust_before_reset: bool,
-}
-
-impl QuotaWindowReport {
-    /// Returns the unified warning severity band for this quota window report.
-    pub(crate) fn severity(&self) -> QuotaSeverity {
-        classify_quota_severity(
-            self.remaining_pct,
-            self.remaining_amount,
-            self.pace_behind,
-            self.will_exhaust_before_reset,
-        )
-    }
-}
-
-/// Serializable multi-pool quota entry (`Gemini`, `Argon`, `Carbon`, `Claude/3P`, etc.).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct QuotaPoolReport {
-    /// Display name of the pool (`"Gemini"`, `"Argon"`, `"Carbon"`, `"Claude/3P"`, etc.).
-    pub name: String,
-    /// Short-window (`< 24h`) bucket summary, if active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short_window: Option<QuotaWindowReport>,
-    /// Multi-day (`>= 24h`) bucket summary, if active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub long_window: Option<QuotaWindowReport>,
-}
-
-/// Serializable non-windowed credit balance entry (`AI credits`, `Prompt credits`, etc.).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuotaCreditReport {
-    /// Canonical bucket key.
-    pub key: String,
-    /// Display credit label.
-    pub label: String,
-    /// Remaining credit units.
-    pub remaining_amount: i64,
-    /// Compact reset countdown, if known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_compact: Option<String>,
-    /// Warning severity (`"ok"`, `"low"`, or `"critical"`).
-    pub severity: CreditSeverity,
-}
-
 /// Live or cached multi-pool quota and AI credits summary exposed on [`StatsReport`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatsQuotaReport {
-    /// Data origin (`"hub_rpc"` or `"stdin"`).
+    /// Data origin (`"hub_rpc"`, `"agy_cli"` or `"stdin"`).
     pub source: String,
     /// `true` when returned from `quota_snapshot.json` rather than a fresh live Hub RPC call.
     pub from_cache: bool,

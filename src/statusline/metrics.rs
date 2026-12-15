@@ -1,22 +1,28 @@
-//! Statusline-specific payload metric derivation (cache hit rate, context tokens, and model-aware quota lookup).
+//! Statusline-specific payload metric derivation (cache hit rate, context percentages, and model-aware quota lookup).
 
 use std::collections::BTreeMap;
 
 pub(crate) use crate::agy::quota::view::{
-    classify_credit_severity, format_quota_pct, resolve_primary_credit_from_map, CreditSeverity,
-    CreditView, QuotaCapacity, QuotaSeverity, QuotaWindowView,
+    classify_credit_severity, resolve_primary_credit_from_map, CreditSeverity, CreditView,
+    QuotaCapacity, QuotaSeverity, QuotaWindowView,
 };
 #[cfg(test)]
 use crate::agy::quota::view::{
-    resolve_credit_views, summarize_quota_pools_with_history, QuotaPoolKind,
+    format_quota_pct, resolve_credit_views, summarize_quota_pools_with_history,
 };
 use crate::agy::quota::{BucketHistory, QuotaBucket};
 use crate::statusline::{ResolvedModel, StatuslinePayload};
-/// Computes prompt cache hit percentage and cached token count from `current_usage`.
-///
-/// Includes `cache_creation_input_tokens` (when present) in the denominator so
-/// incremental cache writes are accurately accounted for.
-pub(crate) fn valid_cache_usage(payload: &StatuslinePayload) -> Option<(f64, u64)> {
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CacheUsage {
+    pub hit_pct: f64,
+    pub read_tokens: u64,
+    pub large_prompt: bool,
+}
+
+/// Include cache writes in both the hit-rate denominator and the warning threshold.
+pub(super) fn valid_cache_usage(payload: &StatuslinePayload) -> Option<CacheUsage> {
+    const MIN_WARNING_TOKENS: f64 = 10_000.0;
     let u = payload.context_window.as_ref()?.current_usage?;
     let read = u.cache_read_input_tokens?;
     let input = u.input_tokens.unwrap_or(0);
@@ -24,78 +30,25 @@ pub(crate) fn valid_cache_usage(payload: &StatuslinePayload) -> Option<(f64, u64
     if input < 0 || read < 0 || create < 0 {
         return None;
     }
-    let total = (input as f64) + (read as f64) + (create as f64);
-    (total > 0.0).then(|| (100.0 * (read as f64) / total, read as u64))
-}
-
-/// Returns total active context tokens from `current_usage`.
-pub(crate) fn current_context_tokens(payload: &StatuslinePayload) -> Option<u64> {
-    let u = payload.context_window.as_ref()?.current_usage?;
-    let fields = [
-        u.input_tokens,
-        u.cache_read_input_tokens,
-        u.cache_creation_input_tokens,
-    ];
-    fields.iter().any(Option::is_some).then(|| {
-        fields.into_iter().fold(0u64, |acc, v| {
-            acc.saturating_add(v.unwrap_or(0).max(0) as u64)
-        })
+    let total = input as f64 + read as f64 + create as f64;
+    (total > 0.0).then(|| CacheUsage {
+        hit_pct: 100.0 * read as f64 / total,
+        read_tokens: read as u64,
+        large_prompt: total >= MIN_WARNING_TOKENS,
     })
 }
 
-/// Parses AGY's `AGY_CLI_AUTO_COMPACT_OVERRIDE` value (`700000`, `800K`, `0.5M`, or `80%`)
-/// and clamps it to `window_size` when known (`AGY >= 1.5.15`).
-pub(crate) fn parse_auto_compact_override(raw: &str, window_size: Option<u64>) -> Option<u64> {
-    let trimmed = raw.trim();
-    let win = window_size.filter(|&w| w > 0);
-    let parsed = if let Some(s) = trimmed.strip_suffix('%') {
-        let pct = s
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|p| p.is_finite() && *p > 0.0 && *p <= 100.0)?;
-        round_positive_u64((win? as f64) * (pct / 100.0))?
-    } else if let Some(s) = trimmed.strip_suffix(['K', 'k']) {
-        parse_scaled_token_count(s, 1_000.0)?
-    } else if let Some(s) = trimmed.strip_suffix(['M', 'm']) {
-        parse_scaled_token_count(s, 1_000_000.0)?
-    } else {
-        trimmed.parse::<u64>().ok().filter(|&v| v > 0)?
-    };
-    Some(win.map_or(parsed, |w| parsed.min(w)))
-}
-
-fn parse_scaled_token_count(num_str: &str, multiplier: f64) -> Option<u64> {
-    let val = num_str
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)?;
-    round_positive_u64(val * multiplier)
-}
-
-/// Converts a positive finite `f64` within the exact IEEE-754 integer range (`< 2^53`) to `u64`.
-fn round_positive_u64(val: f64) -> Option<u64> {
-    const MAX_EXACT_F64_INT: f64 = (1u64 << 53) as f64;
-    let rounded = val.round();
-    (1.0..MAX_EXACT_F64_INT)
-        .contains(&rounded)
-        .then_some(rounded as u64)
-}
-
-/// Resolves the effective context compaction budget in tokens:
-/// explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` (clamped to `window_size`),
-/// falling back to SQLite `gen_metadata.max_context_tokens`, then `window_size`.
-pub(crate) fn resolve_effective_context_limit(
-    window_size: Option<u64>,
-    db_max_context: Option<u64>,
-    env_override: Option<&str>,
-) -> Option<u64> {
-    let win = window_size.filter(|&v| v > 0);
-    env_override
-        .and_then(|raw| parse_auto_compact_override(raw, win))
-        .or_else(|| db_max_context.filter(|&v| v > 0))
-        .or(win)
+/// AGY reports both percentages as zero before model selection. Only derive a missing value.
+pub(super) fn context_percentages(payload: &StatuslinePayload) -> Option<(f64, f64)> {
+    let window = payload.context_window.as_ref()?;
+    let remaining = window
+        .remaining_percentage
+        .filter(|v| (0.0..=100.0).contains(v));
+    let used = window
+        .used_percentage
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| remaining.map(|v| 100.0 - v))?;
+    Some((used, remaining.unwrap_or_else(|| (100.0 - used).max(0.0))))
 }
 
 /// Resolves both the active short-window (`< 24h`) and multi-day (`>= 24h`) quota buckets
@@ -218,46 +171,20 @@ mod tests {
     fn pct_of(view: &QuotaWindowView) -> f64 {
         match view.capacity {
             QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct,
-            QuotaCapacity::Credits(amt) => panic!("expected Percent capacity, got Credits({amt})"),
-        }
-    }
-
-    fn credits_of(view: &QuotaWindowView) -> Option<i64> {
-        match view.capacity {
-            QuotaCapacity::Credits(amt) => Some(amt),
-            QuotaCapacity::Percent { .. } => None,
+            QuotaCapacity::Credits {
+                remaining_amount: amt,
+            } => panic!("expected Percent capacity, got Credits({amt})"),
         }
     }
 
     fn pace_behind_of(view: &QuotaWindowView) -> bool {
-        match view.capacity {
-            QuotaCapacity::Percent { pace_behind, .. } => pace_behind,
-            QuotaCapacity::Credits(_) => false,
-        }
-    }
-
-    fn will_exhaust_of(view: &QuotaWindowView) -> bool {
-        match view.capacity {
+        matches!(
+            view.capacity,
             QuotaCapacity::Percent {
-                will_exhaust_before_reset,
+                pace_behind: true,
                 ..
-            } => will_exhaust_before_reset,
-            QuotaCapacity::Credits(_) => false,
-        }
-    }
-
-    fn burn_rate_of(view: &QuotaWindowView) -> Option<f64> {
-        match view.capacity {
-            QuotaCapacity::Percent { burn, .. } => burn.burn_rate_pct_per_hr,
-            QuotaCapacity::Credits(_) => None,
-        }
-    }
-
-    fn eta_secs_of(view: &QuotaWindowView) -> Option<i64> {
-        match view.capacity {
-            QuotaCapacity::Percent { burn, .. } => burn.eta_secs,
-            QuotaCapacity::Credits(_) => None,
-        }
+            }
+        )
     }
 
     fn resolve_5h(payload: &StatuslinePayload, now: u64) -> Option<QuotaWindowView> {
@@ -276,52 +203,11 @@ mod tests {
     #[test]
     fn cache_usage_accounts_for_cache_creation_and_missing_field() {
         let with_create = payload_usage(Some(200), Some(50), Some(800), Some(1000));
-        assert_eq!(valid_cache_usage(&with_create), Some((40.0, 800)));
+        let cache = valid_cache_usage(&with_create).unwrap();
+        assert_eq!((cache.hit_pct, cache.read_tokens), (40.0, 800));
 
         let without_create = payload_usage(Some(200), None, Some(800), None);
-        assert_eq!(valid_cache_usage(&without_create), Some((80.0, 800)));
-    }
-
-    #[test]
-    fn resolves_auto_compact_override_formats_and_clamps_to_window() {
-        assert_eq!(
-            parse_auto_compact_override("700000", Some(1_000_000)),
-            Some(700_000)
-        );
-        assert_eq!(
-            parse_auto_compact_override(" 800K ", Some(1_000_000)),
-            Some(800_000)
-        );
-        assert_eq!(
-            parse_auto_compact_override("0.5m", Some(1_000_000)),
-            Some(500_000)
-        );
-        assert_eq!(
-            parse_auto_compact_override("80%", Some(1_000_000)),
-            Some(800_000)
-        );
-        assert_eq!(
-            parse_auto_compact_override("2M", Some(1_000_000)),
-            Some(1_000_000)
-        );
-        assert_eq!(parse_auto_compact_override("700000", None), Some(700_000));
-        assert_eq!(parse_auto_compact_override("80%", None), None);
-        assert_eq!(parse_auto_compact_override("0", Some(1_000_000)), None);
-        assert_eq!(parse_auto_compact_override("120%", Some(1_000_000)), None);
-        assert_eq!(parse_auto_compact_override("bogus", Some(1_000_000)), None);
-
-        assert_eq!(
-            resolve_effective_context_limit(Some(1_000_000), Some(900_000), Some("800K")),
-            Some(800_000)
-        );
-        assert_eq!(
-            resolve_effective_context_limit(Some(1_000_000), Some(900_000), Some("invalid")),
-            Some(900_000)
-        );
-        assert_eq!(
-            resolve_effective_context_limit(Some(1_000_000), None, None),
-            Some(1_000_000)
-        );
+        assert_eq!(valid_cache_usage(&without_create).unwrap().hit_pct, 80.0);
     }
 
     #[test]
@@ -463,7 +349,7 @@ mod tests {
         let unknown_3p = payload_quota(Some("deepseek-r1"), Some("DeepSeek R1"), base_quota);
         let g5 = resolve_5h(&unknown_3p, 0).unwrap();
         assert_eq!(g5.label, "3p 5h");
-        assert_eq!(format_quota_pct(pct_of(&g5)), "0.4%");
+        assert_eq!(g5.format_remaining(), "0.4%");
         assert_eq!(resolve_weekly(&unknown_3p, 0).unwrap().label, "3p 7d");
 
         // Custom 24h / 1h / credit-only buckets work dynamically.
@@ -477,8 +363,12 @@ mod tests {
         );
         let c_short = resolve_5h(&custom, 0).unwrap();
         assert_eq!(c_short.label, "1h");
-        assert_eq!(credits_of(&c_short), Some(450));
-        assert!(!pace_behind_of(&c_short));
+        assert_eq!(
+            c_short.capacity,
+            QuotaCapacity::Credits {
+                remaining_amount: 450
+            }
+        );
         assert_eq!(resolve_weekly(&custom, 0).unwrap().label, "24h");
     }
 
@@ -498,12 +388,6 @@ mod tests {
 
         let third_party = payload_quota(Some("beta/model-5-5"), None, quota);
         assert_label_pct(&resolve_weekly(&third_party, 0).unwrap(), "3p 7d", 55.0);
-    }
-
-    #[test]
-    fn current_context_tokens_saturates_on_i64_max() {
-        let payload = payload_usage(Some(i64::MAX), None, Some(i64::MAX), Some(i64::MAX));
-        assert_eq!(current_context_tokens(&payload), Some(u64::MAX));
     }
 
     #[test]
@@ -625,24 +509,17 @@ mod tests {
     }
 
     #[test]
-    fn proto3_zero_omission_with_future_reset_resolves_to_zero_percent() {
+    fn quota_skips_missing_balances_but_renders_explicit_zero() {
         let now = 1_795_000_000u64;
         let payload = payload_quota(
             Some("gemini-4-pro"),
             None,
             quota_map([
-                (
-                    "gemini-5h",
-                    QuotaBucket {
-                        reset_in_seconds: Some(7_200),
-                        disabled: Some(false),
-                        ..Default::default()
-                    },
-                ),
+                ("gemini-5h", bucket_pct(0.0, 7_200)),
                 (
                     "gemini-weekly",
                     QuotaBucket {
-                        reset_in_seconds: Some(0),
+                        reset_in_seconds: Some(7_200),
                         ..Default::default()
                     },
                 ),
@@ -652,11 +529,17 @@ mod tests {
         let (short, weekly) = resolve_quota_views(&payload, now);
         let q5 = short.unwrap();
         assert_eq!(q5.label, "5h");
-        assert_eq!(pct_of(&q5), 0.0);
-        assert_eq!(credits_of(&q5), None);
         assert_eq!(q5.reset_compact.as_deref(), Some("2h"));
-        assert!(pace_behind_of(&q5));
-        assert!(will_exhaust_of(&q5));
+        assert_eq!(
+            q5.capacity,
+            QuotaCapacity::Percent {
+                remaining_pct: 0.0,
+                pace_behind: true,
+                will_exhaust_before_reset: true,
+                burn_rate_pct_per_hr: None,
+                eta_secs: None,
+            }
+        );
         assert_eq!(weekly, None);
     }
 
@@ -667,9 +550,10 @@ mod tests {
             ("prompt_credits", bucket_credits(0, None)),
             ("flow_credits", bucket_credits(250, None)),
             ("google_one_ai", bucket_credits(-5, None)),
+            ("org_prepaid_credits", QuotaBucket::default()),
         ]);
 
-        let views = resolve_credit_views(&quota, 1_700_000_000, 1_700_000_000);
+        let views: Vec<_> = resolve_credit_views(&quota, 1_700_000_000, 1_700_000_000).collect();
         assert_eq!(views.len(), 4);
         assert_eq!(
             (
@@ -723,48 +607,23 @@ mod tests {
 
         let summary =
             summarize_quota_pools_with_history(&quota, None, 1_700_000_000, 1_700_000_000);
-        assert_eq!(summary.pools.len(), 5);
+        let [gemini, argon, carbon, neon, third_party]: [_; 5] = summary.pools.try_into().unwrap();
         assert_eq!(
-            (
-                summary.pools[0].kind,
-                summary.pools[0].name.as_str(),
-                summary.pools[0].short_window.is_some(),
-                summary.pools[0].long_window.is_some()
-            ),
-            (QuotaPoolKind::ProviderBase, "Gemini", true, true)
+            [
+                &gemini.name,
+                &argon.name,
+                &carbon.name,
+                &neon.name,
+                &third_party.name
+            ],
+            ["Gemini", "Argon", "Carbon", "Neon", "Claude/3P"]
         );
-        assert_eq!(
-            (
-                summary.pools[1].kind,
-                summary.pools[1].name.as_str(),
-                summary.pools[1].long_window.is_some()
-            ),
-            (QuotaPoolKind::ProviderQualified, "Argon", true)
-        );
-        assert_eq!(
-            (
-                summary.pools[2].kind,
-                summary.pools[2].name.as_str(),
-                summary.pools[2].long_window.is_some()
-            ),
-            (QuotaPoolKind::ProviderQualified, "Carbon", true)
-        );
-        assert_eq!(
-            (
-                summary.pools[3].kind,
-                summary.pools[3].name.as_str(),
-                summary.pools[3].short_window.is_some()
-            ),
-            (QuotaPoolKind::ProviderQualified, "Neon", true)
-        );
-        assert_eq!(
-            (
-                summary.pools[4].kind,
-                summary.pools[4].name.as_str(),
-                summary.pools[4].short_window.is_some()
-            ),
-            (QuotaPoolKind::ThirdParty, "Claude/3P", true)
-        );
+        assert_label_pct(gemini.short_window.as_ref().unwrap(), "5h", 80.0);
+        assert_label_pct(gemini.long_window.as_ref().unwrap(), "7d", 90.0);
+        assert_label_pct(argon.long_window.as_ref().unwrap(), "argon", 55.0);
+        assert_label_pct(carbon.long_window.as_ref().unwrap(), "carbon", 30.0);
+        assert_label_pct(neon.short_window.as_ref().unwrap(), "neon 5h", 65.0);
+        assert_label_pct(third_party.short_window.as_ref().unwrap(), "3p 5h", 45.0);
         assert_eq!(summary.credits.len(), 1);
         assert_eq!(
             (
@@ -798,16 +657,27 @@ mod tests {
         )
         .0
         .unwrap();
-        assert!((burn_rate_of(&q_with_hist).unwrap() - 20.0).abs() < 1e-6);
-        assert_eq!(eta_secs_of(&q_with_hist), Some(10_800));
-        assert!(will_exhaust_of(&q_with_hist));
+        assert!(matches!(
+            q_with_hist.capacity,
+            QuotaCapacity::Percent {
+                burn_rate_pct_per_hr: Some(19.999_999..=20.000_001),
+                eta_secs: Some(10_800),
+                will_exhaust_before_reset: true,
+                ..
+            }
+        ));
 
         let q_no_hist = resolve_5h(&payload, 4_600).unwrap();
         assert_eq!(
-            (burn_rate_of(&q_no_hist), eta_secs_of(&q_no_hist)),
-            (None, None)
+            q_no_hist.capacity,
+            QuotaCapacity::Percent {
+                remaining_pct: 60.0,
+                pace_behind: true,
+                will_exhaust_before_reset: true,
+                burn_rate_pct_per_hr: None,
+                eta_secs: None,
+            }
         );
-        assert_eq!(will_exhaust_of(&q_no_hist), pace_behind_of(&q_no_hist));
     }
 
     #[test]

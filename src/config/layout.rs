@@ -142,7 +142,7 @@ define_widgets! {
     CtxBar => ("ctx_bar", "Context Progress Bar", 4),
     /// Context usage/remaining percentage only (`ctx 42.5%`).
     CtxPct => ("ctx_pct", "Context % Only", 4),
-    /// Current/limit or cumulative session tokens.
+    /// Cumulative session input and output tokens.
     CtxTokens => ("ctx_tokens", "Session Tokens", 2),
     /// Cache hit percentage (`◈ cache 80.0%`).
     CacheHit => ("cache_hit", "Cache Hit %", 3),
@@ -177,7 +177,7 @@ define_widgets! {
     Battle => ("battle", "Battle Mode", 1),
     /// Sandbox status (`sandbox ON` / `sandbox ON+net` / `sandbox off`).
     Sandbox => ("sandbox", "Sandbox Status", 1),
-    /// AGY CLI version (`v1.5.25`).
+    /// AGY CLI version (`v1.5.30`).
     Version => ("version", "AGY Version", 1),
     /// Account subscription tier (`Pro`, `Ultra`, etc.).
     Plan => ("plan", "Plan Tier", 1),

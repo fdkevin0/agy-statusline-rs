@@ -10,8 +10,10 @@ use serde::Serialize;
 
 use super::summaries::{load_root_safety_index, try_table_columns, RootSafetyIndex};
 use super::{discover_sqlite_db_targets, format_local_minute};
-use crate::agy::db::{read_db_with_seqlock, safe_sqlite_metadata, sidecar_path};
-use crate::sys::fs::{is_real_dir, modified_timestamp};
+use crate::agy::db::{
+    inspect_ready_sqlite_db, read_db_with_seqlock, sidecar_path, DbFileFingerprint,
+};
+use crate::sys::fs::{is_real_dir, safe_regular_metadata, BoundedReadError};
 use crate::sys::time::TimeZoneSpec;
 
 /// Default grace period (10 minutes) protecting freshly created conversations from cleanup.
@@ -62,6 +64,8 @@ pub(crate) struct EmptyConversationCandidate {
     root: PathBuf,
     #[serde(skip)]
     db_path: PathBuf,
+    #[serde(skip)]
+    fingerprint: DbFileFingerprint,
 }
 
 /// Summary of an empty-conversation scan or cleanup run.
@@ -77,7 +81,7 @@ pub(crate) struct CleanEmptyReport {
     pub(crate) failed: usize,
     /// Conversations skipped because they were modified within `min_age_secs`.
     pub(crate) skipped_recent: usize,
-    /// Conversations skipped because they appear active (running status or non-empty `-wal`).
+    /// Conversations skipped due to an active status, non-empty WAL, or unavailable presence lock.
     pub(crate) skipped_active: usize,
     /// Conversations skipped because other conversations reference them as a parent.
     pub(crate) skipped_with_children: usize,
@@ -191,6 +195,20 @@ fn has_non_empty_wal(db_path: &Path) -> bool {
     fs::symlink_metadata(&wal).is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
 }
 
+/// An idle AGY session can hold a presence lock even with no active turn or WAL writes.
+fn try_lock_presence(root: &Path, id: &str) -> io::Result<Option<fs::File>> {
+    let path = root.join("presence").join(format!("{id}.lock"));
+    match safe_regular_metadata(&path) {
+        Ok(_) => {}
+        Err(BoundedReadError::Missing) => return Ok(None),
+        Err(BoundedReadError::Io(err)) => return Err(err),
+        Err(_) => return Err(io::ErrorKind::InvalidInput.into()),
+    }
+    let file = fs::File::open(path)?;
+    file.try_lock()?;
+    Ok(Some(file))
+}
+
 fn is_within_grace_period(mtime_secs: i64, now_unix_secs: u64, min_age_secs: u64) -> bool {
     min_age_secs > 0
         && (mtime_secs <= 0
@@ -227,7 +245,10 @@ pub(in crate::stats) fn scan_empty_conversations(
             report.skipped_with_children += 1;
             continue;
         }
-        if safety.active_ids.contains(&target.conversation_id) || has_non_empty_wal(&target.path) {
+        if safety.active_ids.contains(&target.conversation_id)
+            || has_non_empty_wal(&target.path)
+            || try_lock_presence(&target.root, &target.conversation_id).is_err()
+        {
             report.skipped_active += 1;
             continue;
         }
@@ -238,12 +259,11 @@ pub(in crate::stats) fn scan_empty_conversations(
             continue;
         }
 
-        let is_empty =
+        let Some((true, Some(fingerprint))) =
             read_db_with_seqlock(&target.path, |conn| Some(is_conversation_db_empty(conn)))
-                .is_some_and(|(empty, _)| empty);
-        if !is_empty {
+        else {
             continue;
-        }
+        };
 
         let brain_dir = target.root.join("brain").join(&target.conversation_id);
         let has_empty_brain_dir = collect_empty_brain_dirs(&brain_dir).is_some();
@@ -259,6 +279,7 @@ pub(in crate::stats) fn scan_empty_conversations(
             has_empty_brain_dir,
             root: target.root,
             db_path: target.path,
+            fingerprint,
         });
     }
 
@@ -277,21 +298,23 @@ fn delete_candidate(
     now_unix_secs: u64,
     min_age_secs: u64,
 ) -> Option<DeletedEntry> {
-    let meta = safe_sqlite_metadata(&cand.db_path)?;
-    if has_non_empty_wal(&cand.db_path)
-        || is_within_grace_period(modified_timestamp(&meta).0, now_unix_secs, min_age_secs)
+    // A session may have opened, written data and closed since the preview.
+    let _presence = try_lock_presence(&cand.root, &cand.conversation_id).ok()?;
+    let current = inspect_ready_sqlite_db(&cand.db_path)?.fingerprint;
+    if current != cand.fingerprint
+        || current.wal_size_bytes > 0
+        || is_within_grace_period(current.db_mtime_secs, now_unix_secs, min_age_secs)
     {
         return None;
     }
 
-    let db_bytes = meta.len();
     fs::remove_file(&cand.db_path).ok()?;
 
     let precompact = cand
         .root
         .join("conversations_precompact")
         .join(format!("{}.db", cand.conversation_id));
-    let mut freed_bytes = db_bytes;
+    let mut freed_bytes = current.db_size_bytes;
     for path in [
         sidecar_path(&cand.db_path, "-wal"),
         sidecar_path(&cand.db_path, "-shm"),
@@ -430,7 +453,6 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
     }
 
     if opts.mode == CleanEmptyMode::DryRun {
-        report.dry_run = true;
         return if opts.json {
             write_json_report(&report, out)
         } else {
@@ -542,6 +564,37 @@ mod tests {
         )
         .unwrap();
         out
+    }
+
+    #[test]
+    fn clean_empty_rechecks_presence_after_preview_and_ignores_unlocked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "11111111-1111-1111-1111-111111111111";
+        let conversations = root.path().join("conversations");
+        fs::create_dir(&conversations).unwrap();
+        create_conv_db(&conversations, id, 0);
+        let roots = [("cli", root.path().to_owned())];
+        let scan = || scan_empty_conversations(&roots, &TimeZoneSpec::utc(), 2_000_000_000, 0);
+        let preview = scan();
+        let candidate = &preview.conversations[0];
+
+        let presence = root.path().join("presence");
+        fs::create_dir(&presence).unwrap();
+        let lock = fs::File::create_new(presence.join(format!("{id}.lock"))).unwrap();
+        assert_eq!(scan().matched, 1);
+        lock.try_lock_shared().unwrap();
+        let active = scan();
+        assert_eq!((active.matched, active.skipped_active), (0, 1));
+        assert!(delete_candidate(candidate, None, 2_000_000_000, 0).is_none());
+        assert!(candidate.db_path.exists());
+
+        Connection::open(&candidate.db_path)
+            .unwrap()
+            .execute("INSERT INTO steps (idx, step_type) VALUES (1, 1)", [])
+            .unwrap();
+        drop(lock);
+        assert!(delete_candidate(candidate, None, 2_000_000_000, 0).is_none());
+        assert!(candidate.db_path.exists());
     }
 
     #[test]

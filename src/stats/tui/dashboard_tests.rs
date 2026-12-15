@@ -4,7 +4,9 @@ use crate::stats::test_util::{
     buf_text, click, click_rect, hit_rect, mouse, rclick_rect, rect_text, sample_dashboard_dataset,
     test_term, ASCII_PAL, PLAIN_PAL,
 };
-use crate::stats::{QuotaPoolReport, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport};
+use crate::stats::{
+    QuotaCapacity, QuotaPoolReport, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
+};
 
 fn make_screen_with(ds: StatsDataset, days: Option<u32>, metric: StatsMetric) -> DashboardScreen {
     let mut screen = DashboardScreen::init(days, metric);
@@ -54,9 +56,14 @@ fn daily_hdr_rect(screen: &DashboardScreen, col: DailyCol) -> Rect {
 fn qwin(label: &str, remaining_pct: f64, reset: &str) -> QuotaWindowReport {
     QuotaWindowReport {
         label: label.to_string(),
-        remaining_pct,
+        capacity: QuotaCapacity::Percent {
+            remaining_pct,
+            pace_behind: false,
+            burn_rate_pct_per_hr: None,
+            eta_secs: None,
+            will_exhaust_before_reset: false,
+        },
         reset_compact: Some(reset.to_string()),
-        ..Default::default()
     }
 }
 

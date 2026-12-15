@@ -37,7 +37,6 @@ fn run_at(cache_dir: &Path, now: u64, json: &str, cfg: &LayoutConfig) -> String 
         pricing: PricingSource::Disabled,
         now_unix_secs: now,
         cost_scan_budget: ScanBudget::Unlimited,
-        auto_compact_override: None,
         quota_fallback: QuotaFallbackMode::AllowCached,
     };
     run_statusline(json, &rt, cfg)
@@ -128,7 +127,7 @@ fn parses_negative_reset_credit_bucket_disabled_and_subagent_status() {
             }
         }"#,
     );
-    assert_eq!(subagent_count(&payload), 2);
+    assert_eq!(active_subagent_summary(&payload), (2, None));
 
     let quota = payload.quota.unwrap();
     assert_eq!(quota["pool-5h"].remaining_amount, Some(420));
@@ -195,7 +194,17 @@ fn skips_conversation_metrics_read_when_no_sqlite_widget_active() {
     let rt = StatuslineRuntime::minimal(&reader, &git);
     let json = r#"{"agent_state":"idle","conversation_id":"8d0371e1-5a05-423b-a8bc-ed75995f9a8b"}"#;
 
-    run_statusline(json, &rt, &ascii_cfg(&[WidgetId::State, WidgetId::Model]));
+    run_statusline(
+        json,
+        &rt,
+        &ascii_cfg(&[
+            WidgetId::State,
+            WidgetId::Model,
+            WidgetId::CtxBar,
+            WidgetId::CtxPct,
+            WidgetId::CtxTokens,
+        ]),
+    );
     assert_eq!(calls.get(), 0);
     run_statusline(json, &rt, &ascii_cfg(&[WidgetId::State, WidgetId::Speed]));
     assert_eq!(calls.get(), 1);
@@ -252,7 +261,6 @@ fn negative_payload_cost_triggers_fallback_estimation() {
         pricing: PricingSource::Catalog(&pricing),
         now_unix_secs: 0,
         cost_scan_budget: ScanBudget::Unlimited,
-        auto_compact_override: None,
         quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let json =
@@ -319,7 +327,6 @@ fn conversation_cost_cache_hits_skip_pricing_parse_and_invalidate_on_all_inputs(
         pricing: PricingSource::Effective(SyncMode::Offline),
         now_unix_secs: 1_700_000_000,
         cost_scan_budget: ScanBudget::Unlimited,
-        auto_compact_override: None,
         quota_fallback: QuotaFallbackMode::AllowCached,
     };
     let cfg = ascii_cfg(&[WidgetId::Speed, WidgetId::Cost]);
@@ -397,6 +404,44 @@ fn conversation_cost_cache_hits_skip_pricing_parse_and_invalidate_on_all_inputs(
         text_summaries.contains("~$17.50 (sub $10.50)"),
         "summaries invalidation: {text_summaries:?}"
     );
+}
+
+#[test]
+fn only_current_credit_windows_can_replace_the_cached_balance() {
+    let cache = tempfile::tempdir().unwrap();
+    let cfg = ascii_cfg(&[WidgetId::Quota5h]);
+    let now = 1_795_003_200;
+    let current = r#"{"quota":{"google_one_ai":{"remaining_amount":30,"reset_in_seconds":7200}}}"#;
+    let expired =
+        r#"{"quota":{"ai_credits":{"remaining_amount":100,"reset_time":"2020-01-01T00:00:00Z"}}}"#;
+    let older = r#"{"quota":{"ai_credits":{"remaining_amount":50,"reset_in_seconds":3600}}}"#;
+    assert_eq!(run_at(cache.path(), now, expired, &cfg), "");
+    assert_eq!(
+        run_at(cache.path(), now, current, &cfg),
+        "credits 30 r:2h\n"
+    );
+    run_at(cache.path(), now, expired, &cfg);
+    assert_eq!(run_at(cache.path(), now, "{}", &cfg), "credits 30 r:2h\n");
+    assert_eq!(run_at(cache.path(), now, older, &cfg), "credits 30 r:2h\n");
+    assert_eq!(run_at(cache.path(), now + 7200, "{}", &cfg), "");
+}
+
+#[test]
+fn unavailable_credits_supersede_the_cached_balance() {
+    let cache = tempfile::tempdir().unwrap();
+    let cfg = ascii_cfg(&[WidgetId::Quota5h]);
+    let available = r#"{"quota":{
+        "ai_credits":{"remaining_amount":90,"disabled":true},
+        "google_one_ai":{"remaining_amount":30}
+    }}"#;
+    let unavailable = r#"{"quota":{"ai_credits":{"reset_in_seconds":7200}}}"#;
+    let older = r#"{"quota":{"google_one_ai":{"remaining_amount":50,"reset_in_seconds":3600}}}"#;
+    assert_eq!(run_at(cache.path(), 1000, available, &cfg), "credits 30\n");
+    let snapshot = load_quota_snapshot(cache.path()).unwrap().unwrap();
+    assert_eq!(snapshot.ai_credits, Some(30));
+    assert_eq!(run_at(cache.path(), 1060, unavailable, &cfg), "");
+    assert_eq!(run_at(cache.path(), 1080, older, &cfg), "");
+    assert_eq!(run_at(cache.path(), 1120, "{}", &cfg), "");
 }
 
 #[test]
@@ -716,7 +761,6 @@ fn gemini_api_key_session_suppresses_stale_oauth_quota_fallback_while_honoring_e
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 300,
         cost_scan_budget: ScanBudget::Unlimited,
-        auto_compact_override: None,
         quota_fallback: QuotaFallbackMode::SuppressApiKeySession,
     };
 
@@ -750,22 +794,15 @@ fn gemini_api_key_session_suppresses_stale_oauth_quota_fallback_while_honoring_e
 
 #[test]
 fn subagent_model_falls_back_cleanly_when_role_and_name_are_absent() {
-    let model_only =
-        parse_payload(r#"{"subagents":[{"model":"gemini-4-flash","status":"running"}]}"#);
-    assert_eq!(
-        single_active_subagent_label(&model_only),
-        Some("gemini-4-flash")
-    );
-
     let role_wins = parse_payload(
         r#"{"subagents":[{"role":"planner","name":"worker-1","model":"gemini-4-carbon","status":"running"}]}"#,
     );
-    assert_eq!(single_active_subagent_label(&role_wins), Some("planner"));
+    assert_eq!(active_subagent_summary(&role_wins), (1, Some("planner")));
 
     let name_wins = parse_payload(
         r#"{"subagents":[{"name":"worker-1","model":"gemini-4-carbon","status":"running"}]}"#,
     );
-    assert_eq!(single_active_subagent_label(&name_wins), Some("worker-1"));
+    assert_eq!(active_subagent_summary(&name_wins), (1, Some("worker-1")));
 
     let (reader, git) = (StubReader(None), NoopGit);
     let rt = StatuslineRuntime::minimal(&reader, &git);

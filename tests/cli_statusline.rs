@@ -37,11 +37,11 @@ fn cache_has_tmp_files(cache_dir: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// SQLite gen_metadata boundary: median speed, estimated context, thinking tokens
+// SQLite speed and thinking metrics alongside AGY context data
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tier2_binary_reads_temp_sqlite_db_median_estimated_context_and_thinking() {
+fn tier2_binary_combines_sqlite_speed_and_thinking_with_agy_context() {
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join(".gemini/antigravity-cli");
 
@@ -80,27 +80,30 @@ fn tier2_binary_reads_temp_sqlite_db_median_estimated_context_and_thinking() {
                 dur_secs: 43,
                 ..Default::default()
             },
-        )
-        .gen(
-            7,
-            TestGenSpec {
-                estimated_context_tokens: 128_000,
-                max_context_tokens: 512_000,
-                ..Default::default()
-            },
         );
 
-    let stdin_json =
-        format!(r#"{{"conversation_id":"{uuid}","context_window":{{}},"terminal_width":120}}"#);
+    let stdin_json = serde_json::json!({
+        "conversation_id": uuid,
+        "context_window": {
+            "context_window_size": 1_000_000,
+            "current_usage": { "input_tokens": 56_000, "cache_read_input_tokens": 200_000 },
+            "used_percentage": 32.0, "remaining_percentage": 68.0,
+            "total_input_tokens": 320_000, "total_output_tokens": 40_000
+        },
+        "terminal_width": 120
+    })
+    .to_string();
     let stdout = run_statusline_stdin(dir.path(), &[], &stdin_json);
-    assert!(stdout.contains("25.0% (128K/512K)"), "stdout: {stdout}");
-    assert!(stdout.contains("· 128K/512K"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("ctx ██▒····· 32.0% · 360K tok"),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("55 tok/s"), "stdout: {stdout}");
     assert!(stdout.contains("◆ think 4.2K"), "stdout: {stdout}");
 }
 
 // ---------------------------------------------------------------------------
-// Quota wall-clock reset, XDG config loading, and end-to-end AGY 1.5.10 payload
+// Quota wall-clock reset, XDG config loading, and subagent approvals
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -130,7 +133,7 @@ fn cli_renders_quota_edge_cases_subagents_and_novel_models() {
     assert!(!row2.contains("3p 7d"), "expired 3p-weekly leaked: {row2}");
     assert!(!full_out.contains('↻'), "unexpected timer: {full_out}");
 
-    // 2) Isolated Mono/ASCII config: sub-0.1% quota + Carbon weekly + AGY 1.5.10 edge cases.
+    // 2) Sub-0.1% quota and Carbon weekly under an isolated Mono/ASCII config.
     let snap = dir.path().join("cache/agy-statusline/quota_snapshot.json");
     let _ = fs::remove_file(&snap);
     let mut cfg = LayoutConfig::preset_minimal();
@@ -160,11 +163,12 @@ fn cli_renders_quota_edge_cases_subagents_and_novel_models() {
     assert!(carbon_out.contains("carbon 32% r:"), "{carbon_out}");
 
     let _ = fs::remove_file(&snap);
-    let agy_1510_payload = serde_json::json!({
-        "agent_state": "completed",
+    let waiting_payload = serde_json::json!({
+        "agent_state": "idle",
+        "tool_confirmation_pending": true,
         "model": { "id": "deepseek-r2", "display_name": "DeepSeek R2 (Turbo)", "effort": "turbo" },
         "subagents": [
-            { "name": "worker-a", "status": "running" },
+            { "name": "worker-a", "status": "waiting" },
             { "name": "worker-b", "status": "completed" }
         ],
         "quota": {
@@ -176,8 +180,8 @@ fn cli_renders_quota_edge_cases_subagents_and_novel_models() {
     })
     .to_string();
     assert_eq!(
-        run_statusline_stdin(dir.path(), &[], &agy_1510_payload),
-        "* DONE * DeepSeek R2 (Turbo) * sub 1 (worker-a) * 3p 5h 450 * 3p 7d 72% r:2d\n"
+        run_statusline_stdin(dir.path(), &[], &waiting_payload),
+        "@ CONFIRM * DeepSeek R2 (Turbo) * sub 1 (worker-a) * 3p 5h 450 * 3p 7d 72% r:2d\n"
     );
 }
 

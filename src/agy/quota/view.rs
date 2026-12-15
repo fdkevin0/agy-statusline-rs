@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     canonicalize_bucket, is_primary_ai_credits_key, resolve_bucket_reset, BucketHistory,
-    BucketReset, BurnProjection, CanonicalBucketCapacity, QuotaBucket, QuotaSnapshot,
+    BucketReset, CanonicalBucketCapacity, QuotaBucket, QuotaSnapshot,
 };
 use crate::sys::fmt::{format_duration_compact, tokenize_alnum_lower};
 use crate::sys::time::{SECS_PER_DAY as SECS_PER_DAY_I64, SECS_PER_HOUR};
@@ -22,22 +22,32 @@ pub(crate) const STRUCTURAL_NOISE_TOKENS: &[&str] = &["wtu", "quota", "pool", "l
 /// Credit balance threshold (`1..=50`) below which low-credit warnings trigger.
 pub(crate) const LOW_CREDIT_WARN_THRESHOLD: i64 = 50;
 
-/// Typed remaining capacity for a windowed quota bucket.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum QuotaCapacity {
-    /// Percentage-based quota bucket (`0.0..=100.0`) with linear pacing and burn-rate projections.
+/// Each quota window reports either a count or a percentage with pacing data.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QuotaCapacity {
+    /// Matched first so old reports with a placeholder 0% preserve their count.
+    Credits {
+        /// Remaining credit count, including an explicit zero.
+        remaining_amount: i64,
+    },
+    /// Percentage of quota remaining and its depletion forecast.
     Percent {
         /// Remaining quota percentage (`0.0..=100.0`).
         remaining_pct: f64,
-        /// True when remaining quota is lagging behind remaining time by `> 15%`.
+        /// True when quota trails remaining time by more than 15 percentage points.
+        #[serde(default)]
         pace_behind: bool,
-        /// Historical burn-rate and depletion ETA projection.
-        burn: BurnProjection,
-        /// True when historical burn rate projects exhaustion before reset, falling back to `pace_behind`.
+        /// Observed consumption in percentage points per hour.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        burn_rate_pct_per_hr: Option<f64>,
+        /// Projected seconds until depletion at the observed burn rate.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eta_secs: Option<i64>,
+        /// Whether depletion is expected before reset, falling back to linear pacing.
+        #[serde(default)]
         will_exhaust_before_reset: bool,
     },
-    /// Discrete unit-based quota bucket (`remaining_amount >= 0`).
-    Credits(i64),
 }
 
 /// Unified warning severity band for windowed quota views across statusline, stats, and TUI.
@@ -53,63 +63,65 @@ pub(crate) enum QuotaSeverity {
     Critical,
 }
 
-/// Classifies a windowed quota bucket's severity using one canonical threshold policy.
-pub(crate) fn classify_quota_severity(
-    remaining_pct: f64,
-    remaining_amount: Option<i64>,
-    pace_behind: bool,
-    will_exhaust_before_reset: bool,
-) -> QuotaSeverity {
-    if let Some(amt) = remaining_amount {
-        return match classify_credit_severity(amt) {
-            CreditSeverity::Critical => QuotaSeverity::Critical,
-            CreditSeverity::Low => QuotaSeverity::Warn,
-            CreditSeverity::Ok => QuotaSeverity::Ok,
-        };
-    }
-    if remaining_pct <= 10.0 {
-        QuotaSeverity::Critical
-    } else if will_exhaust_before_reset {
-        QuotaSeverity::Exhausting
-    } else if remaining_pct <= 30.0 || pace_behind {
-        QuotaSeverity::Warn
-    } else {
-        QuotaSeverity::Ok
-    }
-}
-
-/// Resolved rate-limit view for `quota_5h` or `quota_weekly` widgets.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct QuotaWindowView {
-    /// Dynamic bucket label (e.g. `"5h"`, `"3p 5h"`, `"7d"`, `"3p 7d"`, `"24h"`).
-    pub(crate) label: String,
-    /// Typed remaining capacity (percentage with pacing/burn or discrete credit units).
-    pub(crate) capacity: QuotaCapacity,
-    /// Compact countdown until reset (e.g. `"3h10m"`), if positive remaining time is known.
-    pub(crate) reset_compact: Option<String>,
+/// A quota window shared by the statusline, doctor and usage reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowView {
+    /// Dynamic bucket label (e.g. `"5h"`, `"3p 5h"` or `"7d"`).
+    pub label: String,
+    /// Exactly one remaining balance, flattened in `stats --json`.
+    #[serde(flatten)]
+    pub capacity: QuotaCapacity,
+    /// Compact countdown until reset (e.g. `"3h10m"`), if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_compact: Option<String>,
 }
 
 impl QuotaWindowView {
-    /// Returns `true` when this windowed quota bucket still has remaining capacity.
-    pub(crate) fn has_remaining_capacity(&self) -> bool {
+    pub(crate) fn format_remaining(&self) -> String {
         match self.capacity {
-            QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct > 0.0,
-            QuotaCapacity::Credits(amt) => amt > 0,
+            QuotaCapacity::Credits { remaining_amount } => remaining_amount.to_string(),
+            QuotaCapacity::Percent { remaining_pct, .. } => format_quota_pct(remaining_pct),
         }
     }
 
-    /// Returns the unified warning severity band for this windowed quota view.
+    pub(crate) fn has_remaining_capacity(&self) -> bool {
+        match self.capacity {
+            QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct > 0.0,
+            QuotaCapacity::Credits { remaining_amount } => remaining_amount > 0,
+        }
+    }
+
+    pub(crate) fn show_exhaustion_warning(&self) -> bool {
+        matches!(self.capacity, QuotaCapacity::Percent {
+            remaining_pct, will_exhaust_before_reset: true, ..
+        } if remaining_pct > 0.0)
+    }
+
     pub(crate) fn severity(&self) -> QuotaSeverity {
         match self.capacity {
+            QuotaCapacity::Credits { remaining_amount } => {
+                match classify_credit_severity(remaining_amount) {
+                    CreditSeverity::Critical => QuotaSeverity::Critical,
+                    CreditSeverity::Low => QuotaSeverity::Warn,
+                    CreditSeverity::Ok => QuotaSeverity::Ok,
+                }
+            }
             QuotaCapacity::Percent {
                 remaining_pct,
                 pace_behind,
                 will_exhaust_before_reset,
                 ..
             } => {
-                classify_quota_severity(remaining_pct, None, pace_behind, will_exhaust_before_reset)
+                if remaining_pct <= 10.0 {
+                    QuotaSeverity::Critical
+                } else if will_exhaust_before_reset {
+                    QuotaSeverity::Exhausting
+                } else if remaining_pct <= 30.0 || pace_behind {
+                    QuotaSeverity::Warn
+                } else {
+                    QuotaSeverity::Ok
+                }
             }
-            QuotaCapacity::Credits(amt) => classify_quota_severity(0.0, Some(amt), false, false),
         }
     }
 }
@@ -128,23 +140,24 @@ pub enum CreditSeverity {
 }
 
 /// Resolved view for a non-windowed credit bucket (`ai_credits`, `prompt_credits`, `flow_credits`, `google_one_ai`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CreditView {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditView {
     /// Original quota map key.
-    pub(crate) key: String,
+    pub key: String,
     /// Human-readable credit label.
-    pub(crate) label: String,
+    pub label: String,
     /// Remaining credit units (may be `<= 0`).
-    pub(crate) remaining_amount: i64,
+    pub remaining_amount: i64,
     /// Compact countdown until reset, if present.
-    pub(crate) reset_compact: Option<String>,
-    /// Severity classification (`Ok`, `Low`, or `Critical`).
-    pub(crate) severity: CreditSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_compact: Option<String>,
+    /// Warning severity (`"ok"`, `"low"`, or `"critical"`).
+    pub severity: CreditSeverity,
 }
 
-/// Canonical model pool classification for multi-pool summaries (`doctor` and `stats`).
+/// Sort base pools before qualified and third-party pools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum QuotaPoolKind {
+enum QuotaPoolKind {
     ProviderBase,
     ProviderQualified,
     ThirdParty,
@@ -152,12 +165,16 @@ pub(crate) enum QuotaPoolKind {
 }
 
 /// Grouped short-window and multi-day quota views for a single model pool.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct QuotaPoolSummary {
-    pub(crate) kind: QuotaPoolKind,
-    pub(crate) name: String,
-    pub(crate) short_window: Option<QuotaWindowView>,
-    pub(crate) long_window: Option<QuotaWindowView>,
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaPoolSummary {
+    /// Display name of the pool.
+    pub name: String,
+    /// Short-window (`< 24h`) bucket, if active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_window: Option<QuotaWindowView>,
+    /// Multi-day (`>= 24h`) bucket, if active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_window: Option<QuotaWindowView>,
 }
 
 /// Complete grouped overview of all active quota pools and credit balances.
@@ -345,15 +362,19 @@ fn build_quota_view(
                 QuotaCapacity::Percent {
                     remaining_pct,
                     pace_behind,
-                    burn,
+                    burn_rate_pct_per_hr: burn.burn_rate_pct_per_hr,
+                    eta_secs: burn.eta_secs,
                     will_exhaust_before_reset,
                 },
                 rem_secs,
             )
         }
-        CanonicalBucketCapacity::Amount(amt) => {
-            (QuotaCapacity::Credits(amt), canon.remaining_reset_secs)
-        }
+        CanonicalBucketCapacity::Amount(amt) => (
+            QuotaCapacity::Credits {
+                remaining_amount: amt,
+            },
+            canon.remaining_reset_secs,
+        ),
     };
     Some(QuotaWindowView {
         label: synthesize_label(desc),
@@ -459,9 +480,16 @@ fn is_tighter_view(cand_view: &QuotaWindowView, cur_view: &QuotaWindowView) -> b
                 remaining_pct: b, ..
             },
         ) => a < b,
-        (QuotaCapacity::Percent { .. }, QuotaCapacity::Credits(_)) => true,
-        (QuotaCapacity::Credits(_), QuotaCapacity::Percent { .. }) => false,
-        (QuotaCapacity::Credits(a), QuotaCapacity::Credits(b)) => a < b,
+        (QuotaCapacity::Percent { .. }, QuotaCapacity::Credits { .. }) => true,
+        (QuotaCapacity::Credits { .. }, QuotaCapacity::Percent { .. }) => false,
+        (
+            QuotaCapacity::Credits {
+                remaining_amount: a,
+            },
+            QuotaCapacity::Credits {
+                remaining_amount: b,
+            },
+        ) => a < b,
     }
 }
 
@@ -507,41 +535,35 @@ pub(crate) fn resolve_credit_views(
     quota: &BTreeMap<String, QuotaBucket>,
     snapshot_ts: u64,
     now_unix_secs: u64,
-) -> Vec<CreditView> {
-    quota
-        .iter()
-        .filter_map(|(key, bucket)| {
-            if bucket.disabled == Some(true) || parse_bucket_descriptor(key).is_some() {
-                return None;
+) -> impl Iterator<Item = CreditView> + '_ {
+    quota.iter().filter_map(move |(key, bucket)| {
+        let amount = bucket.enabled_amount()?;
+        if parse_bucket_descriptor(key).is_some() {
+            return None;
+        }
+        let tokens = tokenize_alnum_lower(key);
+        let known_credit_key = tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "credit" | "credits" | "prepaid"))
+            || is_primary_ai_credits_key(key);
+        if !known_credit_key && bucket.remaining_fraction.is_some() {
+            return None;
+        }
+        let reset_compact = match resolve_bucket_reset(bucket, snapshot_ts, now_unix_secs) {
+            BucketReset::Future { remaining_secs, .. } => {
+                Some(format_duration_compact(remaining_secs))
             }
-            let tokens = tokenize_alnum_lower(key);
-            let known_credit_key = tokens
-                .iter()
-                .any(|t| matches!(t.as_str(), "credit" | "credits" | "prepaid"))
-                || is_primary_ai_credits_key(key);
-            let amount = match bucket.remaining_amount {
-                Some(amt) => amt,
-                None if known_credit_key && bucket.remaining_fraction.is_none() => 0,
-                None => return None,
-            };
-            if !known_credit_key && bucket.remaining_fraction.is_some() {
-                return None;
-            }
-            let reset_compact = match resolve_bucket_reset(bucket, snapshot_ts, now_unix_secs) {
-                BucketReset::Future { remaining_secs, .. } => {
-                    Some(format_duration_compact(remaining_secs))
-                }
-                BucketReset::Expired | BucketReset::None => None,
-            };
-            Some(CreditView {
-                key: key.clone(),
-                label: format_credit_label(&tokens),
-                remaining_amount: amount,
-                reset_compact,
-                severity: classify_credit_severity(amount),
-            })
+            BucketReset::Expired => return None,
+            BucketReset::None => None,
+        };
+        Some(CreditView {
+            key: key.clone(),
+            label: format_credit_label(&tokens),
+            remaining_amount: amount,
+            reset_compact,
+            severity: classify_credit_severity(amount),
         })
-        .collect()
+    })
 }
 
 /// Resolves the primary credit view from a quota map, preferring `ai_credits` /
@@ -551,12 +573,9 @@ pub(crate) fn resolve_primary_credit_from_map(
     snapshot_ts: u64,
     now_unix_secs: u64,
 ) -> Option<CreditView> {
-    let credits = resolve_credit_views(quota, snapshot_ts, now_unix_secs);
-    credits
-        .iter()
-        .find(|c| is_primary_ai_credits_key(&c.key))
-        .cloned()
-        .or_else(|| credits.into_iter().min_by_key(|c| c.remaining_amount))
+    // None sorts before any fallback amount, including negative balances.
+    resolve_credit_views(quota, snapshot_ts, now_unix_secs)
+        .min_by_key(|c| (!is_primary_ai_credits_key(&c.key)).then_some(c.remaining_amount))
 }
 
 fn title_case_words(words: &[String]) -> String {
@@ -605,9 +624,6 @@ fn for_each_active_window<'a>(
     mut on_view: impl FnMut(BucketDescriptor, QuotaWindowView),
 ) {
     for (key, desc, bucket) in descriptors {
-        if bucket.disabled == Some(true) {
-            continue;
-        }
         if let Some(view) = build_quota_view(
             &desc,
             bucket,
@@ -650,8 +666,7 @@ pub(crate) fn summarize_quota_pools_with_history(
 
     let pools = grouped
         .into_iter()
-        .map(|((kind, name), (short_w, long_w))| QuotaPoolSummary {
-            kind,
+        .map(|((_, name), (short_w, long_w))| QuotaPoolSummary {
             name,
             short_window: short_w.map(|((), v)| v),
             long_window: long_w.map(|((), v)| v),
@@ -659,7 +674,7 @@ pub(crate) fn summarize_quota_pools_with_history(
         .collect();
     QuotaSummary {
         pools,
-        credits: resolve_credit_views(quota, snapshot_ts, now_unix_secs),
+        credits: resolve_credit_views(quota, snapshot_ts, now_unix_secs).collect(),
     }
 }
 
@@ -723,7 +738,8 @@ mod tests {
             capacity: QuotaCapacity::Percent {
                 remaining_pct,
                 pace_behind: exhausting,
-                burn: BurnProjection::default(),
+                burn_rate_pct_per_hr: None,
+                eta_secs: None,
                 will_exhaust_before_reset: exhausting,
             },
             reset_compact: Some(reset.to_string()),
@@ -733,7 +749,9 @@ mod tests {
     fn cred_view(amount: i64) -> QuotaWindowView {
         QuotaWindowView {
             label: "1h".to_string(),
-            capacity: QuotaCapacity::Credits(amount),
+            capacity: QuotaCapacity::Credits {
+                remaining_amount: amount,
+            },
             reset_compact: None,
         }
     }
@@ -743,15 +761,6 @@ mod tests {
             remaining_fraction: Some(frac),
             reset_in_seconds: Some(reset_secs),
             ..Default::default()
-        }
-    }
-
-    fn pct_remaining(cap: QuotaCapacity) -> f64 {
-        match cap {
-            QuotaCapacity::Percent { remaining_pct, .. } => remaining_pct,
-            QuotaCapacity::Credits(amount) => {
-                panic!("expected percent quota capacity, got credits({amount})")
-            }
         }
     }
 
@@ -824,7 +833,28 @@ mod tests {
         .0
         .expect("active 5h quota view");
         assert_eq!(view.label, "5h");
-        assert!((pct_remaining(view.capacity) - 90.0).abs() < 1e-6);
+        assert!(matches!(
+            view.capacity,
+            QuotaCapacity::Percent {
+                remaining_pct: 90.0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn old_count_reports_drop_the_placeholder_percentage_and_pacing_flags() {
+        let window: QuotaWindowView = serde_json::from_str(
+            r#"{"label":"5h","remaining_pct":0.0,"remaining_amount":450,
+                "pace_behind":false,"will_exhaust_before_reset":false,"reset_compact":"20m"}"#,
+        )
+        .unwrap();
+        assert_eq!(window.severity(), QuotaSeverity::Ok);
+        assert_eq!(window.format_remaining(), "450");
+        assert_eq!(
+            serde_json::to_value(window).unwrap(),
+            serde_json::json!({"label":"5h","remaining_amount":450,"reset_compact":"20m"})
+        );
     }
 
     #[test]

@@ -5,22 +5,20 @@ mod fit;
 mod widgets;
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::io::{self, Write as IoWrite};
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::agy::db::{ConversationMetrics, RetryAnomalySummary};
-use crate::agy::quota::BucketHistory;
 use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, MIN_BAR_LENGTH};
 use crate::stats::ConversationCost;
 use crate::statusline::metrics::{
-    classify_credit_severity, current_context_tokens, resolve_effective_context_limit,
-    resolve_primary_credit_from_map, resolve_quota_views_for_map, valid_cache_usage,
-    CreditSeverity, CreditView, QuotaWindowView,
+    classify_credit_severity, context_percentages, resolve_primary_credit_from_map,
+    resolve_quota_views_for_map, valid_cache_usage, CacheUsage, CreditSeverity, CreditView,
+    QuotaWindowView,
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
-use crate::statusline::{valid_cost_usd, QuotaBucket, ResolvedModel, StatuslinePayload};
+use crate::statusline::{valid_cost_usd, ResolvedModel, StatuslinePayload, StatuslineQuotaState};
 use crate::sys::fmt::truncate_to_width;
 use crate::sys::git::GitInfo;
 use crate::sys::time::unix_now_secs;
@@ -49,7 +47,6 @@ define_compact_stages!(
     CostStripSuffix,
     SpeedStripRetry,
     QuotaStripReset,
-    CtxDropLimit,
     CtxCollapseBar,
     ModelAbbreviate,
     ModelDropEffort,
@@ -159,13 +156,8 @@ struct ResolvedCost {
 #[derive(Default)]
 pub(crate) struct RenderExtras<'a> {
     pub(crate) estimated_cost: Option<ConversationCost>,
-    pub(crate) quota_override: Option<&'a BTreeMap<String, QuotaBucket>>,
-    pub(crate) quota_snapshot_ts: Option<u64>,
-    pub(crate) quota_history: Option<&'a BTreeMap<String, BucketHistory>>,
-    pub(crate) plan_tier_override: Option<&'a str>,
-    pub(crate) ai_credits_fallback: Option<i64>,
+    pub(super) quota: StatuslineQuotaState,
     pub(crate) resolved_model: Option<&'a ResolvedModel>,
-    pub(crate) auto_compact_override: Option<&'a str>,
 }
 
 /// Resolved cross-widget placement for the primary AI credit reserve.
@@ -178,10 +170,8 @@ pub(super) enum CreditPlacement {
 }
 
 struct RenderContext<'a> {
-    cache: Option<(f64, u64)>,
-    used_pct: f64,
-    cur_ctx: Option<u64>,
-    eff_limit: Option<u64>,
+    cache: Option<CacheUsage>,
+    context_pct: Option<(f64, f64)>,
     speed: Option<f64>,
     retry_anomaly: Option<RetryAnomalySummary>,
     ttft_secs: Option<f64>,
@@ -196,9 +186,8 @@ struct RenderContext<'a> {
     git: &'a GitInfo,
 }
 
-/// Resolves whether the primary credit reserve should be surfaced (suppressing empty `<= 0`
-/// credits while active windowed quota buckets still have remaining capacity, matching AGY `>= 1.5.14`)
-/// and assigns it to at most one quota widget slot.
+/// Show credits in at most one slot. Suppress nonpositive balances while all active
+/// quota windows have remaining capacity.
 fn resolve_credit_placement(
     quota_5h: Option<&QuotaWindowView>,
     quota_weekly: Option<&QuotaWindowView>,
@@ -233,22 +222,19 @@ impl<'a> RenderContext<'a> {
         meta: &ConversationMetrics,
         git: &'a GitInfo,
         resolved_model: Option<&'a ResolvedModel>,
-        extras: &RenderExtras<'a>,
+        extras: &'a RenderExtras<'_>,
         now_unix_secs: u64,
         cfg: &LayoutConfig,
     ) -> Self {
-        let effective_quota = extras
-            .quota_override
-            .or_else(|| payload.quota.as_ref().filter(|q| !q.is_empty()));
-        let quota_ts = extras
-            .quota_override
-            .and(extras.quota_snapshot_ts)
-            .unwrap_or(now_unix_secs);
+        let (effective_quota, quota_ts) = match &extras.quota.fallback {
+            Some((quota, ts)) => (Some(quota), *ts),
+            None => (payload.quota.as_ref(), now_unix_secs),
+        };
         let (quota_5h, quota_weekly) = effective_quota.map_or((None, None), |q| {
             resolve_quota_views_for_map(
                 resolved_model,
                 q,
-                extras.quota_history,
+                extras.quota.history.as_ref(),
                 quota_ts,
                 now_unix_secs,
             )
@@ -256,7 +242,7 @@ impl<'a> RenderContext<'a> {
         let primary_credit = effective_quota
             .and_then(|q| resolve_primary_credit_from_map(q, quota_ts, now_unix_secs))
             .or_else(|| {
-                extras.ai_credits_fallback.map(|amt| CreditView {
+                extras.quota.ai_credits_fallback.map(|amt| CreditView {
                     key: "google_one_ai".to_string(),
                     label: "AI credits".to_string(),
                     remaining_amount: amt,
@@ -264,26 +250,6 @@ impl<'a> RenderContext<'a> {
                     severity: classify_credit_severity(amt),
                 })
             });
-        let cur_ctx = current_context_tokens(payload)
-            .or_else(|| meta.estimated_context_tokens.filter(|&v| v > 0));
-        let window_size = payload
-            .context_window
-            .as_ref()
-            .and_then(|c| c.context_window_size);
-        let eff_limit = resolve_effective_context_limit(
-            window_size,
-            meta.max_context_tokens,
-            extras.auto_compact_override,
-        );
-        let used_pct = match (cur_ctx, eff_limit) {
-            (Some(cur), Some(lim)) => (cur as f64) * 100.0 / (lim as f64),
-            _ => payload
-                .context_window
-                .as_ref()
-                .and_then(|c| c.used_percentage)
-                .filter(|v| v.is_finite())
-                .map_or(0.0, |v| v.max(0.0)),
-        };
         let speed = match cfg.speed_mode {
             SpeedMode::Weighted => meta.speed,
             SpeedMode::Median => meta.median_speed.or(meta.speed),
@@ -320,9 +286,7 @@ impl<'a> RenderContext<'a> {
         );
         Self {
             cache: valid_cache_usage(payload),
-            used_pct,
-            cur_ctx,
-            eff_limit,
+            context_pct: context_percentages(payload),
             speed,
             retry_anomaly: meta.retry_anomaly.filter(|r| r.retry_count > 0),
             ttft_secs: meta.ttft_secs.filter(|t| t.is_finite() && *t >= 0.0),
@@ -332,7 +296,7 @@ impl<'a> RenderContext<'a> {
             quota_weekly,
             primary_credit,
             credit_placement,
-            plan_tier_override: extras.plan_tier_override,
+            plan_tier_override: extras.quota.plan_tier_override.as_deref(),
             resolved_model,
             git,
         }
