@@ -74,8 +74,8 @@ Requires **Antigravity CLI `>= 1.5.30`** (and **Antigravity Desktop `>= 2.35.0`*
 | `directory` | 2 | Workspace dir | Basename of `workspace.project_dir` -> `workspace.current_dir` -> `cwd` |
 | `vcs` | 3 | VCS branch + diff | `vcs.branch` -> `vcs.client` -> `.git/HEAD`; dirty `*`; optional cached `+ins -del` when `show_git_diff` is on |
 | `worktree` | 2 | Git worktree | `.git` `gitdir:` pointer -> `wt:<name>` (`wt:main` when `smart_hide: false`) |
-| `ctx_bar` | 4 | Context bar | Uses AGY's `used_percentage` and `remaining_percentage` against the active auto-compaction ceiling. The bar caps at 100% and the number can show overflow. |
-| `ctx_pct` | 4 | Context % | AGY's used or remaining percentage without the bar (`ctx` or `rem`) |
+| `ctx_bar` | 4 | Context bar | Uses AGY's `used_percentage` and `remaining_percentage` against the active auto-compaction ceiling, plus used prompt tokens from `current_usage` (`(218K)` in `ctx` mode, `(218K used)` in `rem` mode) when positive. The bar caps at 100% and the number can show overflow. |
+| `ctx_pct` | 4 | Context (compact) | AGY's used or remaining percentage plus used prompt tokens without the bar (`ctx 42.6% (218K)` or `rem 57.4% (218K used)`) |
 | `ctx_tokens` | 2 | Session tokens | Cumulative `total_input_tokens + total_output_tokens` for the session (e.g. `360K tok`). Hidden when zero or unavailable. |
 | `cache_hit` | 3 | Cache hit % | `cache_read / (input + cache_read + cache_creation)`. Warns below 50% and alerts below 20% for prompts of at least 10K tokens. |
 | `cache_read` | 1 | Cache read tokens | `current_usage.cache_read_input_tokens` (`K`/`M`/`B`) |
@@ -103,7 +103,7 @@ Requires **Antigravity CLI `>= 1.5.30`** (and **Antigravity Desktop `>= 2.35.0`*
 | `transcript` | 1 | Transcript file | `log:<filename>` |
 | `spacer` | 5 | Flex spacer | Layout primitive; 1 spacer aligns `Left \| Right`, 2 spacers align `Left \| Center \| Right` |
 
-AGY [1.5.30](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md#1530) accounts for model switches and `AGY_CLI_AUTO_COMPACT_OVERRIDE` in its percentages. The context widgets use only the statusline payload and omit the numeric limit. If AGY supplies just one percentage, the other is derived from it. When both are missing, `ctx_bar` and `ctx_pct` show `--`.
+AGY [1.5.30](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md#1530) accounts for model switches and `AGY_CLI_AUTO_COMPACT_OVERRIDE` in its percentages. The context widgets use only the statusline payload, pairing AGY's percentage with used prompt tokens (`input + cache_read + cache_creation` from `current_usage`) and omitting the numeric limit. If AGY supplies just one percentage, the other is derived from it. When both are missing, `ctx_bar` and `ctx_pct` show `--`.
 
 In `statusLine` and `agy usage --json`, a bucket missing both `remaining_fraction` and `remaining_amount` supersedes its cached balance without adding a burn-rate sample. Explicit zeroes and counts are preserved. Only Hub RPC recovers omitted Proto3 zero fractions from a future reset.
 
@@ -124,7 +124,7 @@ Each active `short_window` or `long_window` in `quota.pools[]` has a `label`, an
 - **Themes**: `Default`, `Nord`, `Catppuccin`, `Tokyo Night`, `Gruvbox`, `Light`, `Mono`.
 - **Glyph Modes**: `Unicode`, `Nerd Font`, `ASCII`.
 - **Responsive Compaction Order** (applied before dropping lowest-priority widgets):
-  1. `vcs` diff strip -> 2. `vcs` 20-col cap -> 3. `subagents` label strip -> 4. `cost` suffix strip -> 5. `speed` retry strip -> 6. `quota_*` reset/ETA/credit suffix strip -> 7. `ctx_bar` collapse to `%` -> 8. `model` leading-word abbreviation -> 9. `model` effort strip -> 10. `model` 20-col cap -> 11. `account` `@domain` strip -> 12. `title` 16-col cap.
+  1. `vcs` diff strip -> 2. `vcs` 20-col cap -> 3. `subagents` label strip -> 4. `cost` suffix strip -> 5. `speed` retry strip -> 6. `quota_*` reset/ETA/credit suffix strip -> 7. `ctx_bar` collapse bar -> 8. `ctx_*` used-token suffix strip -> 9. `model` leading-word abbreviation -> 10. `model` effort strip -> 11. `model` 20-col cap -> 12. `account` `@domain` strip -> 13. `title` 16-col cap.
 
 ## Interactive TUI Controls
 

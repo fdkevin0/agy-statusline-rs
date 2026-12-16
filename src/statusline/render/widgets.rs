@@ -425,28 +425,39 @@ impl Renderer<'_> {
     }
 
     fn render_context(&self, widget: WidgetId, ctx: &RenderContext<'_>) -> Segment {
-        let tag = if self.cfg.ctx_remaining { "rem" } else { "ctx" };
-        let Some((used, remaining)) = ctx.context_pct else {
+        let Some(u) = ctx.context else {
+            let tag = if self.cfg.ctx_remaining { "rem" } else { "ctx" };
             return Segment::plain(widget, format!("{tag} --"), self.pal.muted, false);
         };
-        let pct = if self.cfg.ctx_remaining {
-            remaining
+        let (tag, pct, tail) = if self.cfg.ctx_remaining {
+            ("rem", u.remaining_pct, " used")
         } else {
-            used
+            ("ctx", u.used_pct, "")
         };
-        let compact = format!("{tag} {pct:.1}%");
-        let color = ctx_color(used, self.pal);
-        if widget == WidgetId::CtxPct {
-            return Segment::plain(widget, compact, color, false);
-        }
-        let bar = build_progress_bar_with_chars(used, self.cfg.bar_length, self.glyphs.bar_chars);
-        Segment::plain(
-            widget,
-            format!("{tag} {bar} {pct:.1}%"),
-            color,
-            used >= 85.0,
-        )
-        .with_fallback(CompactStage::CtxCollapseBar, compact)
+        let pct_only = format!("{tag} {pct:.1}%");
+        let suffix = u
+            .used_tokens
+            .map(|t| format!(" ({}{tail})", format_tok_str(t)));
+        let suf = suffix.as_deref().unwrap_or("");
+        let compact = format!("{pct_only}{suf}");
+        let color = ctx_color(u.used_pct, self.pal);
+        let seg = if widget == WidgetId::CtxPct {
+            Segment::plain(widget, compact, color, false)
+        } else {
+            let bar = build_progress_bar_with_chars(
+                u.used_pct,
+                self.cfg.bar_length,
+                self.glyphs.bar_chars,
+            );
+            Segment::plain(
+                widget,
+                format!("{tag} {bar} {pct:.1}%{suf}"),
+                color,
+                u.used_pct >= 85.0,
+            )
+            .with_fallback(CompactStage::CtxCollapseBar, compact)
+        };
+        seg.with_fallback_opt(CompactStage::CtxDropTokens, suffix.map(|_| pct_only))
     }
 
     fn render_speed(&self, ctx: &RenderContext<'_>) -> Segment {

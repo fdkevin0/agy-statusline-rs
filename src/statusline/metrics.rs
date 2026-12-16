@@ -1,4 +1,4 @@
-//! Statusline-specific payload metric derivation (cache hit rate, context percentages, and model-aware quota lookup).
+//! Statusline-specific payload metric derivation (cache hit rate, context usage, and model-aware quota lookup).
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,7 @@ use crate::agy::quota::view::{
     format_quota_pct, resolve_credit_views, summarize_quota_pools_with_history,
 };
 use crate::agy::quota::{BucketHistory, QuotaBucket};
-use crate::statusline::{ResolvedModel, StatuslinePayload};
+use crate::statusline::{CurrentUsage, ResolvedModel, StatuslinePayload};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CacheUsage {
@@ -20,35 +20,53 @@ pub(super) struct CacheUsage {
     pub large_prompt: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ContextUsage {
+    pub used_pct: f64,
+    pub remaining_pct: f64,
+    pub used_tokens: Option<u64>,
+}
+
+fn prompt_input_tokens(u: CurrentUsage) -> Option<u64> {
+    let fields = [
+        u.input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+    ];
+    let total = fields.into_iter().flatten().try_fold(0u64, |acc, v| {
+        Some(acc.saturating_add(u64::try_from(v).ok()?))
+    })?;
+    (total > 0).then_some(total)
+}
+
 /// Include cache writes in both the hit-rate denominator and the warning threshold.
 pub(super) fn valid_cache_usage(payload: &StatuslinePayload) -> Option<CacheUsage> {
-    const MIN_WARNING_TOKENS: f64 = 10_000.0;
+    const MIN_WARNING_TOKENS: u64 = 10_000;
     let u = payload.context_window.as_ref()?.current_usage?;
-    let read = u.cache_read_input_tokens?;
-    let input = u.input_tokens.unwrap_or(0);
-    let create = u.cache_creation_input_tokens.unwrap_or(0);
-    if input < 0 || read < 0 || create < 0 {
-        return None;
-    }
-    let total = input as f64 + read as f64 + create as f64;
-    (total > 0.0).then(|| CacheUsage {
-        hit_pct: 100.0 * read as f64 / total,
-        read_tokens: read as u64,
+    let read = u64::try_from(u.cache_read_input_tokens?).ok()?;
+    let total = prompt_input_tokens(u)?;
+    Some(CacheUsage {
+        hit_pct: 100.0 * (read as f64) / (total as f64),
+        read_tokens: read,
         large_prompt: total >= MIN_WARNING_TOKENS,
     })
 }
 
 /// AGY reports both percentages as zero before model selection. Only derive a missing value.
-pub(super) fn context_percentages(payload: &StatuslinePayload) -> Option<(f64, f64)> {
+pub(super) fn context_usage(payload: &StatuslinePayload) -> Option<ContextUsage> {
     let window = payload.context_window.as_ref()?;
     let remaining = window
         .remaining_percentage
         .filter(|v| (0.0..=100.0).contains(v));
-    let used = window
+    let used_pct = window
         .used_percentage
         .filter(|v| v.is_finite() && *v >= 0.0)
         .or_else(|| remaining.map(|v| 100.0 - v))?;
-    Some((used, remaining.unwrap_or_else(|| (100.0 - used).max(0.0))))
+    Some(ContextUsage {
+        used_pct,
+        remaining_pct: remaining.unwrap_or_else(|| (100.0 - used_pct).max(0.0)),
+        used_tokens: window.current_usage.and_then(prompt_input_tokens),
+    })
 }
 
 /// Resolves both the active short-window (`< 24h`) and multi-day (`>= 24h`) quota buckets
@@ -208,6 +226,33 @@ mod tests {
 
         let without_create = payload_usage(Some(200), None, Some(800), None);
         assert_eq!(valid_cache_usage(&without_create).unwrap().hit_pct, 80.0);
+    }
+
+    #[test]
+    fn context_usage_sums_prompt_tokens_and_rejects_zero_or_negative_usage() {
+        let with_pct = |mut p: StatuslinePayload, pct| {
+            p.context_window.as_mut().unwrap().used_percentage = Some(pct);
+            p
+        };
+        let u = context_usage(&with_pct(
+            payload_usage(Some(18_000), Some(500), Some(200_000), Some(1_000)),
+            42.5,
+        ))
+        .unwrap();
+        assert_eq!(
+            (u.used_pct, u.remaining_pct, u.used_tokens),
+            (42.5, 57.5, Some(219_000))
+        );
+        let zero = with_pct(payload_usage(Some(0), Some(200), Some(0), None), 0.0);
+        assert_eq!(context_usage(&zero).unwrap().used_tokens, None);
+        let neg = with_pct(payload_usage(Some(-1), None, Some(800), None), 10.0);
+        assert_eq!(
+            (
+                context_usage(&neg).unwrap().used_tokens,
+                valid_cache_usage(&neg).is_none()
+            ),
+            (None, true)
+        );
     }
 
     #[test]

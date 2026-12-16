@@ -138,10 +138,10 @@ define_widgets! {
     Vcs => ("vcs", "Git Branch + Diff", 3),
     /// Linked `git worktree` name (`⎇ wt:feat-x`).
     Worktree => ("worktree", "Git Worktree", 2),
-    /// Unicode context usage bar + percentage.
+    /// Unicode context usage bar, percentage, and used token count.
     CtxBar => ("ctx_bar", "Context Progress Bar", 4),
-    /// Context usage/remaining percentage only (`ctx 42.5%`).
-    CtxPct => ("ctx_pct", "Context % Only", 4),
+    /// Compact context percentage and used token count (`ctx 42.5% (218K)`).
+    CtxPct => ("ctx_pct", "Context (Compact)", 4),
     /// Cumulative session input and output tokens.
     CtxTokens => ("ctx_tokens", "Session Tokens", 2),
     /// Cache hit percentage (`◈ cache 80.0%`).

@@ -13,9 +13,9 @@ use crate::agy::db::{ConversationMetrics, RetryAnomalySummary};
 use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, MIN_BAR_LENGTH};
 use crate::stats::ConversationCost;
 use crate::statusline::metrics::{
-    classify_credit_severity, context_percentages, resolve_primary_credit_from_map,
-    resolve_quota_views_for_map, valid_cache_usage, CacheUsage, CreditSeverity, CreditView,
-    QuotaWindowView,
+    classify_credit_severity, context_usage, resolve_primary_credit_from_map,
+    resolve_quota_views_for_map, valid_cache_usage, CacheUsage, ContextUsage, CreditSeverity,
+    CreditView, QuotaWindowView,
 };
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, ResolvedModel, StatuslinePayload, StatuslineQuotaState};
@@ -48,6 +48,7 @@ define_compact_stages!(
     SpeedStripRetry,
     QuotaStripReset,
     CtxCollapseBar,
+    CtxDropTokens,
     ModelAbbreviate,
     ModelDropEffort,
     ModelTruncate,
@@ -171,7 +172,7 @@ pub(super) enum CreditPlacement {
 
 struct RenderContext<'a> {
     cache: Option<CacheUsage>,
-    context_pct: Option<(f64, f64)>,
+    context: Option<ContextUsage>,
     speed: Option<f64>,
     retry_anomaly: Option<RetryAnomalySummary>,
     ttft_secs: Option<f64>,
@@ -286,7 +287,7 @@ impl<'a> RenderContext<'a> {
         );
         Self {
             cache: valid_cache_usage(payload),
-            context_pct: context_percentages(payload),
+            context: context_usage(payload),
             speed,
             retry_anomaly: meta.retry_anomaly.filter(|r| r.retry_count > 0),
             ttft_secs: meta.ttft_secs.filter(|t| t.is_finite() && *t >= 0.0),
