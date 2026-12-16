@@ -292,7 +292,7 @@ fn cost_strip_suffix_runs_before_ctx_bar_compaction() {
     let mut cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::Cost]);
     cfg.bar_length = 8;
 
-    let mut payload = base_compaction_payload(30);
+    let mut payload = base_compaction_payload(35);
     payload.cost = Some(CostInfo {
         total_usd: Some(0.42),
         subagent_usd: Some(0.12),
@@ -300,7 +300,7 @@ fn cost_strip_suffix_runs_before_ctx_bar_compaction() {
     });
     assert_eq!(
         render_default(&payload, &cfg),
-        "ctx ████···· 50.0% · ~$0.42\n"
+        "ctx ████···· 50.0% (256K) · ~$0.42\n"
     );
 }
 
@@ -391,7 +391,7 @@ fn preset_full_fits_realistic_session_uncompacted_at_120_cols() {
         "row2 width {} > 120: {row2:?}",
         row2.width()
     );
-    assert!(row2.contains("ctx ████···· 50.0%"), "row2: {row2:?}");
+    assert!(row2.contains("ctx ████···· 50.0% (256K)"), "row2: {row2:?}");
     assert!(row2.contains("cache 78.1%"), "row2: {row2:?}");
     assert!(row2.contains("82 tok/s"), "row2: {row2:?}");
     assert!(row2.contains("~$0.42"), "row2: {row2:?}");

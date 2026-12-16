@@ -252,8 +252,28 @@ fn context_uses_reported_percentages_and_session_totals_even_near_zero() {
     let cfg = mono_cfg(&[WidgetId::CtxBar, WidgetId::CtxPct, WidgetId::CtxTokens]);
     assert_eq!(
         render_default(&payload, &cfg),
-        "ctx ········ 0.2% · ctx 0.2% · 90K tok\n"
+        "ctx ········ 0.2% (1.2K) · ctx 0.2% (1.2K) · 90K tok\n"
     );
+}
+
+#[test]
+fn context_disambiguates_used_tokens_in_remaining_mode_and_compacts_bar_before_tokens() {
+    let render_at = |w, c: &LayoutConfig| render_default(&base_compaction_payload(w), c);
+    let mut bar = mono_cfg(&[WidgetId::CtxBar]);
+    assert_eq!(render_at(30, &bar), "ctx ████···· 50.0% (256K)\n");
+    assert_eq!(render_at(20, &bar), "ctx 50.0% (256K)\n");
+    assert_eq!(render_at(12, &bar), "ctx 50.0%\n");
+
+    bar.ctx_remaining = true;
+    assert_eq!(render_at(35, &bar), "rem ████···· 50.0% (256K used)\n");
+    assert_eq!(render_at(24, &bar), "rem 50.0% (256K used)\n");
+    assert_eq!(render_at(12, &bar), "rem 50.0%\n");
+
+    let mut pct = mono_cfg(&[WidgetId::CtxPct]);
+    assert_eq!(render_at(20, &pct), "ctx 50.0% (256K)\n");
+    assert_eq!(render_at(12, &pct), "ctx 50.0%\n");
+    pct.ctx_remaining = true;
+    assert_eq!(render_at(24, &pct), "rem 50.0% (256K used)\n");
 }
 
 #[test]

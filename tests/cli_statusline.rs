@@ -95,7 +95,7 @@ fn tier2_binary_combines_sqlite_speed_and_thinking_with_agy_context() {
     .to_string();
     let stdout = run_statusline_stdin(dir.path(), &[], &stdin_json);
     assert!(
-        stdout.contains("ctx ██▒····· 32.0% · 360K tok"),
+        stdout.contains("ctx ██▒····· 32.0% (256K) · 360K tok"),
         "stdout: {stdout}"
     );
     assert!(stdout.contains("55 tok/s"), "stdout: {stdout}");
