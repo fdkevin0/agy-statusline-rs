@@ -83,7 +83,7 @@ Requires **Antigravity CLI `>= 1.5.30`** (and **Antigravity Desktop `>= 2.35.0`*
 | `ttft` | 1 | First token latency | Latest turn TTFT from SQLite `gen_metadata`; hidden when absent if `smart_hide` |
 | `thinking` | 1 | Thinking tokens | Latest turn thinking tokens from SQLite `gen_metadata`; hidden when absent/zero if `smart_hide` |
 | `cost` | 3 | Session cost | Payload `cost.total_usd`, else native/catalog estimate across active DB + descendant subagents; appends `(sub $...)` and `(N unpriced)` |
-| `mode` | 3 | Cycle mode | Uppercased `cycle_mode` (`PLAN`/`AUTO`/`EDIT`), plus `>200K` badge when `exceeds_200k_tokens` |
+| `mode` | 3 | Cycle mode | Uppercased `cycle_mode` (`PLAN`/`AUTO`/`ACCEPT-EDITS`) |
 | `quota_5h` | 4 | 5h quota + pace | Short-window (`<24h`) bucket from the payload or a snapshot up to 6h old. Matches the active model or Orchestrator role, shows burn-rate ETA (`!<eta>`/`!`) and warns on low AI credits (`1..=50`). Hides nonpositive credits while windowed quota remains available. |
 | `quota_weekly` | 3 | Weekly quota | Multi-day (`>=24h`) bucket with token-affinity matching (tracking active Orchestrator role), burn-rate ETA, and credit fallback (suppressing `<=0` while windowed quota remains available) |
 | `artifacts` | 1 | Artifact count | `art <n>`; hidden at `0` if `smart_hide` |
