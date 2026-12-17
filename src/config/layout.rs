@@ -156,7 +156,7 @@ define_widgets! {
     Thinking => ("thinking", "Thinking Tokens", 1),
     /// Estimated session cost (`$0.14`).
     Cost => ("cost", "Session Cost ($)", 3),
-    /// Active cycle mode (`◇ PLAN`, `◇ AUTO`, etc.) and `>200K` indicator.
+    /// Active cycle mode (`◇ PLAN`, `◇ AUTO`, `◇ ACCEPT-EDITS`, etc.).
     Mode => ("mode", "Cycle Mode (Plan/Auto)", 3),
     /// Rolling 5-hour quota remaining % + reset timer + pace warning.
     #[serde(rename = "quota_5h")]

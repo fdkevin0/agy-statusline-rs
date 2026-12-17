@@ -84,10 +84,7 @@ impl Renderer<'_> {
             WidgetId::Model => self.render_model(ctx),
             WidgetId::Mode => {
                 let mode = clean_str(payload.cycle_mode.as_deref())?;
-                let mut text = format!("{} {}", glyphs.mode, mode.to_ascii_uppercase());
-                if payload.exceeds_200k_tokens == Some(true) {
-                    text.push_str(" >200K");
-                }
+                let text = format!("{} {}", glyphs.mode, mode.to_ascii_uppercase());
                 let fg = match mode.to_ascii_lowercase().as_str() {
                     "plan" => pal.thinking,
                     "auto" => pal.ready,

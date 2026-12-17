@@ -357,7 +357,7 @@ fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
     assert!(!text.contains('\x1b'));
     assert_eq!(
         text,
-        "@ REVIEW * mode: PLAN >200K * $0.45 (sub $0.12) * 5h 84% r:3h10m * 7d 450 r:2d\n"
+        "@ REVIEW * mode: PLAN * $0.45 (sub $0.12) * 5h 84% r:3h10m * 7d 450 r:2d\n"
     );
 
     let completed = StatuslinePayload {
