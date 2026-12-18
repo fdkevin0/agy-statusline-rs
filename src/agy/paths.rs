@@ -130,7 +130,7 @@ pub fn roots() -> Vec<(&'static str, PathBuf)> {
 /// Resolves all candidate AGY `daemon/` directories from explicit environment inputs,
 /// deduplicating canonical/identical paths while preserving priority order:
 /// `$ANTIGRAVITY_CLI_HOME/daemon`, `$ANTIGRAVITY_DATA_DIR/*/daemon`, and
-/// `<home>/.gemini/{antigravity-cli,antigravity,antigravity-ide}/daemon`.
+/// `<home>/.gemini/{antigravity-cli,antigravity}/daemon`.
 pub fn daemon_dirs_from(
     home: Option<&Path>,
     antigravity_data_dir: Option<&OsStr>,
@@ -140,11 +140,7 @@ pub fn daemon_dirs_from(
         home,
         antigravity_data_dir,
         antigravity_cli_home,
-        &[
-            ("cli", "antigravity-cli"),
-            ("desktop", "antigravity"),
-            ("cli", "antigravity-ide"),
-        ],
+        &[("cli", "antigravity-cli"), ("desktop", "antigravity")],
         false,
         Some("daemon"),
     )
@@ -308,7 +304,6 @@ mod tests {
                 extra_daemon,
                 home.join(".gemini/antigravity-cli/daemon"),
                 home.join(".gemini/antigravity/daemon"),
-                home.join(".gemini/antigravity-ide/daemon"),
             ]
         );
     }

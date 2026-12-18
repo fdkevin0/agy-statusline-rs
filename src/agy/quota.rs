@@ -5,6 +5,7 @@ pub(crate) mod view;
 pub use view::CreditSeverity;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -63,6 +64,28 @@ const QUOTA_FRACTION_DIRTY_EPS: f64 = 1e-4;
 /// Tolerance (seconds) for relative `reset_in_seconds` jitter when checking dirty persistence.
 const RESET_JITTER_TOLERANCE_SECS: u64 = 5;
 
+fn non_consumer_auth_env(
+    gemini_key: Option<&OsStr>,
+    adc_auth: Option<&OsStr>,
+) -> Option<&'static str> {
+    if gemini_key.is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+        return Some("GEMINI_API_KEY");
+    }
+    let adc = adc_auth?.to_str()?.trim();
+    ["1", "true", "yes", "on"]
+        .iter()
+        .any(|t| adc.eq_ignore_ascii_case(t))
+        .then_some("AGY_ADC_AUTH")
+}
+
+/// Returns the active non-consumer auth env var (`"GEMINI_API_KEY"` or `"AGY_ADC_AUTH"`), if any.
+pub fn active_non_consumer_auth() -> Option<&'static str> {
+    non_consumer_auth_env(
+        std::env::var_os("GEMINI_API_KEY").as_deref(),
+        std::env::var_os("AGY_ADC_AUTH").as_deref(),
+    )
+}
+
 /// Origin of a persisted [`QuotaSnapshot`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +93,7 @@ pub enum QuotaSource {
     /// Captured from `agy` statusline stdin JSON payload.
     #[default]
     Stdin,
-    /// Fetched via loopback `daemon/hub_*.json` Connect RPC.
+    /// Fetched via loopback `daemon/hub_*.json` or `daemon/cli-server.json` Connect RPC.
     HubRpc,
     /// Fetched via non-hot-path `agy usage --json` CLI subprocess fallback.
     AgyCli,
@@ -1113,6 +1136,15 @@ mod tests {
         snap.record_bucket_samples(now);
         assert_eq!(canonicalize_bucket(&snap.quota["gemini-5h"], t0, now), None);
         assert!(snap.history.is_empty());
+
+        let zero = QuotaBucket {
+            remaining_fraction: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            canonicalize_bucket(&zero, now, now).and_then(CanonicalBucket::fraction),
+            Some(0.0)
+        );
     }
 
     #[test]
@@ -1206,5 +1238,18 @@ mod tests {
         assert!(snap.quota.is_empty());
         assert_eq!(snap.ai_credits, None);
         assert_eq!(snap.email.as_deref(), Some("other@example.com"));
+    }
+
+    #[test]
+    fn non_consumer_auth_detects_api_key_and_truthy_adc_values() {
+        let env = |k: Option<&str>, a: Option<&str>| {
+            non_consumer_auth_env(k.map(OsStr::new), a.map(OsStr::new))
+        };
+        assert_eq!(env(Some("k"), Some("true")), Some("GEMINI_API_KEY"));
+        assert_eq!(env(Some("  "), Some("true")), Some("AGY_ADC_AUTH"));
+        assert_eq!(env(None, Some("YES")), Some("AGY_ADC_AUTH"));
+        assert_eq!(env(None, Some("1")), Some("AGY_ADC_AUTH"));
+        assert_eq!(env(None, Some("false")), None);
+        assert_eq!(env(None, None), None);
     }
 }

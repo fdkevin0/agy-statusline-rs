@@ -76,6 +76,42 @@ pub(super) fn compute_geometry(cfg: &LayoutConfig, glyphs: &GlyphSet) -> StyleGe
     }
 }
 
+fn write_sgr<W: IoWrite>(idx: u8, base: u8, ansi16: bool, out: &mut W) -> io::Result<()> {
+    if ansi16 && idx < 16 {
+        let code = if idx < 8 { base + idx } else { base + 52 + idx };
+        write!(out, "\x1b[{code}m")
+    } else {
+        write!(out, "\x1b[{};5;{idx}m", base + 8)
+    }
+}
+
+fn ansi_color(idx: u8, ansi16: bool) -> Color {
+    use Color::*;
+    const ANSI16: [Color; 16] = [
+        Black,
+        Red,
+        Green,
+        Yellow,
+        Blue,
+        Magenta,
+        Cyan,
+        Gray,
+        DarkGray,
+        LightRed,
+        LightGreen,
+        LightYellow,
+        LightBlue,
+        LightMagenta,
+        LightCyan,
+        White,
+    ];
+    if ansi16 && idx < 16 {
+        ANSI16[usize::from(idx)]
+    } else {
+        Indexed(idx)
+    }
+}
+
 /// Backend-independent styled text run shared by ANSI terminal and `ratatui` renderers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StyledRun {
@@ -83,6 +119,7 @@ struct StyledRun {
     fg: Option<u8>,
     bg: Option<u8>,
     bold: bool,
+    reversed: bool,
 }
 
 impl StyledRun {
@@ -92,6 +129,7 @@ impl StyledRun {
             fg: None,
             bg: None,
             bold: false,
+            reversed: false,
         }
     }
 
@@ -101,38 +139,50 @@ impl StyledRun {
             fg: Some(fg),
             bg,
             bold,
+            reversed: false,
         }
     }
 
-    fn write_ansi<W: IoWrite>(&self, out: &mut W) -> io::Result<()> {
-        if self.fg.is_none() && self.bg.is_none() && !self.bold {
+    fn reversed(mut self) -> Self {
+        self.reversed = true;
+        self
+    }
+
+    fn write_ansi<W: IoWrite>(&self, ansi16: bool, out: &mut W) -> io::Result<()> {
+        if self.fg.is_none() && self.bg.is_none() && !self.bold && !self.reversed {
             return write!(out, "{}", self.text);
         }
         if let Some(bg) = self.bg {
-            write!(out, "\x1b[48;5;{bg}m")?;
+            write_sgr(bg, 40, ansi16, out)?;
         }
         if self.bold {
             write!(out, "\x1b[1m")?;
         }
+        if self.reversed {
+            write!(out, "\x1b[7m")?;
+        }
         if let Some(fg) = self.fg {
-            write!(out, "\x1b[38;5;{fg}m")?;
+            write_sgr(fg, 30, ansi16, out)?;
         }
         write!(out, "{}\x1b[0m", self.text)
     }
 
-    fn into_span(self) -> Span<'static> {
-        if self.fg.is_none() && self.bg.is_none() && !self.bold {
+    fn into_span(self, ansi16: bool) -> Span<'static> {
+        if self.fg.is_none() && self.bg.is_none() && !self.bold && !self.reversed {
             return Span::raw(self.text);
         }
         let mut style = Style::default();
         if let Some(fg) = self.fg {
-            style = style.fg(Color::Indexed(fg));
+            style = style.fg(ansi_color(fg, ansi16));
         }
         if let Some(bg) = self.bg {
-            style = style.bg(Color::Indexed(bg));
+            style = style.bg(ansi_color(bg, ansi16));
         }
         if self.bold {
             style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.reversed {
+            style = style.add_modifier(Modifier::REVERSED);
         }
         Span::styled(self.text, style)
     }
@@ -148,11 +198,24 @@ fn push_space_runs(runs: &mut Vec<StyledRun>, mut count: usize) {
 }
 
 impl Renderer<'_> {
-    fn segment_colors(&self, seg: &Segment, default_bg: u8) -> (u8, u8, bool) {
-        match seg.accent_bg {
+    fn segment_run(
+        &self,
+        seg: &Segment,
+        default_bg: u8,
+        text: impl Into<Cow<'static, str>>,
+    ) -> (u8, StyledRun) {
+        if self.cfg.theme == ThemeStyle::Terminal {
+            // Reversing the semantic ANSI 16-color against the terminal default bg
+            // preserves contrast on both dark and light themes.
+            let bg = seg.accent_bg.unwrap_or(seg.fg);
+            let bold = seg.accent_bg.is_some() || seg.bold;
+            return (bg, StyledRun::styled(text, bg, None, bold).reversed());
+        }
+        let (bg, fg, bold) = match seg.accent_bg {
             Some(bg) => (bg, self.pal.pl_accent_fg, true),
             None => (default_bg, seg.fg, seg.bold),
-        }
+        };
+        (bg, StyledRun::styled(text, fg, Some(bg), bold))
     }
 
     fn lower_row_groups(
@@ -219,39 +282,40 @@ impl Renderer<'_> {
                     if i > 0 {
                         runs.push(StyledRun::raw(" "));
                     }
-                    let (bg, fg, bold) = self.segment_colors(seg, pal.pill_bg);
                     if let Some((cap_l, cap_r)) = glyphs.pill_caps {
+                        let (bg, body) = self.segment_run(seg, pal.pill_bg, seg.text.clone());
                         runs.push(StyledRun::styled(cap_l, bg, None, false));
-                        runs.push(StyledRun::styled(seg.text.clone(), fg, Some(bg), bold));
+                        runs.push(body);
                         runs.push(StyledRun::styled(cap_r, bg, None, false));
                     } else {
-                        runs.push(StyledRun::styled(
-                            format!(" {} ", seg.text),
-                            fg,
-                            Some(bg),
-                            bold,
-                        ));
+                        let (_, body) =
+                            self.segment_run(seg, pal.pill_bg, format!(" {} ", seg.text));
+                        runs.push(body);
                     }
                 }
             }
             VisualStyle::Powerline => {
-                let mut prev_bg: Option<u8> = None;
+                let mut prev_bg = None;
                 for (i, seg) in segments.iter().enumerate() {
                     let default_bg = if i.is_multiple_of(2) {
                         pal.pl_bg_a
                     } else {
                         pal.pl_bg_b
                     };
-                    let (bg, fg, bold) = self.segment_colors(seg, default_bg);
+                    let (bg, body) = self.segment_run(seg, default_bg, format!(" {} ", seg.text));
                     if let Some(p_bg) = prev_bg {
-                        runs.push(StyledRun::styled(glyphs.pl_right, p_bg, Some(bg), false));
+                        if body.reversed && p_bg == bg {
+                            let thin = if glyphs.pl_right == "\u{e0b0}" {
+                                "\u{e0b1}"
+                            } else {
+                                glyphs.pl_right
+                            };
+                            runs.push(StyledRun::styled(thin, bg, None, false).reversed());
+                        } else {
+                            runs.push(StyledRun::styled(glyphs.pl_right, p_bg, Some(bg), false));
+                        }
                     }
-                    runs.push(StyledRun::styled(
-                        format!(" {} ", seg.text),
-                        fg,
-                        Some(bg),
-                        bold,
-                    ));
+                    runs.push(body);
                     prev_bg = Some(bg);
                 }
                 if let Some(last_bg) = prev_bg {
@@ -270,8 +334,9 @@ impl Renderer<'_> {
         if groups.is_empty() {
             return Ok(());
         }
+        let ansi16 = self.cfg.theme == ThemeStyle::Terminal;
         for run in self.lower_row_groups(groups, term_width) {
-            run.write_ansi(out)?;
+            run.write_ansi(ansi16, out)?;
         }
         writeln!(out)
     }
@@ -284,10 +349,11 @@ impl Renderer<'_> {
         if groups.is_empty() {
             return None;
         }
+        let ansi16 = self.cfg.theme == ThemeStyle::Terminal;
         let spans: Vec<Span<'static>> = self
             .lower_row_groups(groups, term_width)
             .into_iter()
-            .map(StyledRun::into_span)
+            .map(|r| r.into_span(ansi16))
             .collect();
         Some(Line::from(spans))
     }
@@ -298,23 +364,25 @@ mod tests {
     use super::*;
     use crate::config::layout::{GlyphMode, LayoutConfig, ThemeStyle, VisualStyle, WidgetId};
     use crate::statusline::render::{Renderer, Segment};
+    use crate::statusline::theme::palette_for;
 
-    fn sample_groups() -> Vec<Vec<Segment>> {
+    fn sample_groups(theme: ThemeStyle) -> Vec<Vec<Segment>> {
+        let pal = palette_for(theme);
         vec![
             vec![
-                Segment::accent(WidgetId::State, "THINKING".to_string(), 24),
-                Segment::plain(WidgetId::CtxPct, "ctx 42%".to_string(), 78, false),
+                Segment::accent(WidgetId::State, "THINKING".to_string(), pal.thinking),
+                Segment::plain(WidgetId::CtxPct, "ctx 42%".to_string(), pal.ready, false),
             ],
             vec![Segment::plain(
                 WidgetId::Vcs,
                 "main".to_string(),
-                111,
+                pal.vcs_clean,
                 false,
             )],
             vec![Segment::plain(
                 WidgetId::Cost,
                 "$0.42".to_string(),
-                220,
+                pal.cost,
                 true,
             )],
         ]
@@ -344,21 +412,32 @@ mod tests {
                     s.style.fg,
                     s.style.bg,
                     s.style.add_modifier.contains(Modifier::BOLD),
+                    s.style.add_modifier.contains(Modifier::REVERSED),
                 )
             })
             .collect();
+        let ansi16 = renderer.cfg.theme == ThemeStyle::Terminal;
         let run_styles: Vec<_> = runs
             .iter()
             .map(|r| {
                 (
                     r.text.as_ref(),
-                    r.fg.map(Color::Indexed),
-                    r.bg.map(Color::Indexed),
+                    r.fg.map(|c| ansi_color(c, ansi16)),
+                    r.bg.map(|c| ansi_color(c, ansi16)),
                     r.bold,
+                    r.reversed,
                 )
             })
             .collect();
         assert_eq!(span_styles, run_styles, "span styles mismatch for {label}");
+        assert!(
+            !ansi16
+                || line.spans.iter().all(|s| {
+                    !matches!(s.style.fg, Some(Color::Indexed(_)))
+                        && !matches!(s.style.bg, Some(Color::Indexed(_)))
+                }),
+            "Terminal theme emitted indexed ratatui color for {label}"
+        );
     }
 
     fn assert_ansi_ratatui_parity(style: VisualStyle, theme: ThemeStyle, glyph_mode: GlyphMode) {
@@ -369,7 +448,7 @@ mod tests {
         cfg.no_color = false;
 
         let renderer = Renderer::new(&cfg);
-        let groups = sample_groups();
+        let groups = sample_groups(theme);
         let prefix = format!("{style:?}/{theme:?}/{glyph_mode:?}");
         for n in 1..=3 {
             assert_group_slice_parity(&renderer, &groups[..n], &format!("{prefix} ({n} groups)"));
@@ -383,6 +462,56 @@ mod tests {
         assert_ansi_ratatui_parity(VisualStyle::Pill, ThemeStyle::Default, GlyphMode::Unicode);
         assert_ansi_ratatui_parity(VisualStyle::Pill, ThemeStyle::Default, GlyphMode::Nerd);
         assert_ansi_ratatui_parity(VisualStyle::Powerline, ThemeStyle::Default, GlyphMode::Nerd);
+        assert_ansi_ratatui_parity(VisualStyle::Plain, ThemeStyle::Terminal, GlyphMode::Unicode);
+        assert_ansi_ratatui_parity(VisualStyle::Pill, ThemeStyle::Terminal, GlyphMode::Nerd);
+        assert_ansi_ratatui_parity(
+            VisualStyle::Powerline,
+            ThemeStyle::Terminal,
+            GlyphMode::Nerd,
+        );
+    }
+
+    #[test]
+    fn terminal_theme_emits_ansi16_sgr_and_thin_chevron() {
+        let chk = |style, groups: &[Vec<Segment>], sgr: &str| {
+            let mut cfg = LayoutConfig::preset_minimal();
+            (cfg.style, cfg.theme, cfg.glyph_mode) = (style, ThemeStyle::Terminal, GlyphMode::Nerd);
+            let mut out = Vec::new();
+            Renderer::new(&cfg)
+                .write_row_groups(groups, Some(80), &mut out)
+                .unwrap();
+            let ansi = String::from_utf8(out).unwrap();
+            assert!(
+                !ansi.contains("\x1b[38;5;") && !ansi.contains("\x1b[48;5;") && ansi.contains(sgr),
+                "{style:?}: expected {sgr:?} without 256-color SGR: {ansi:?}"
+            );
+        };
+        let g = sample_groups(ThemeStyle::Terminal);
+        chk(
+            VisualStyle::Plain,
+            &g[..1],
+            "\x1b[1m\x1b[33mTHINKING\x1b[0m\x1b[90m · \x1b[0m",
+        );
+        chk(
+            VisualStyle::Pill,
+            &g[..1],
+            "\x1b[33m\u{e0b6}\x1b[0m\x1b[1m\x1b[7m\x1b[33mTHINKING\x1b[0m\x1b[33m\u{e0b4}\x1b[0m",
+        );
+        chk(
+            VisualStyle::Powerline,
+            &g[..1],
+            "\x1b[42m\x1b[33m\u{e0b0}\x1b[0m",
+        );
+        let pal = palette_for(ThemeStyle::Terminal);
+        let same = vec![vec![
+            Segment::plain(WidgetId::Cost, "$0.14".into(), pal.cost, false),
+            Segment::plain(WidgetId::Quota5h, "5h 84%".into(), pal.ready, false),
+        ]];
+        chk(
+            VisualStyle::Powerline,
+            &same,
+            "\x1b[7m\x1b[32m\u{e0b1}\x1b[0m",
+        );
     }
 
     #[test]

@@ -1,13 +1,14 @@
-//! Pure-Rust Git branch/worktree probing and bounded, cached diff statistics.
+//! Pure-Rust Git branch/worktree probing, VCS common-root resolution, and bounded, cached diff statistics.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use crate::sys::fs::{
     atomic_write_cache, canonical_or_self, collect_regular_files_with_mtime, evict_oldest_files,
-    modified_timestamp, read_bounded_file_to_string, read_bounded_regular_file,
+    is_real_dir, modified_timestamp, read_bounded_file_to_string, read_bounded_regular_file,
 };
 use crate::sys::process::run_command_stdout_bounded;
 use crate::sys::time::{unix_now_secs, SECS_PER_DAY, SECS_PER_HOUR};
@@ -75,46 +76,81 @@ impl GitProbe for SystemGitProbe {
     }
 }
 
-/// Resolves the `.git` directory path and optional linked worktree name for `dir`.
-fn resolve_git_repo(dir: &Path) -> Option<(PathBuf, Option<String>)> {
-    let mut cur = Some(dir);
-    while let Some(d) = cur {
-        let dot_git = d.join(".git");
-        if dot_git.is_dir() {
-            return Some((dot_git, None));
-        }
-        if dot_git.is_file() {
-            let content =
-                read_bounded_file_to_string(&dot_git, MAX_GIT_METADATA_FILE_BYTES).ok()?;
-            let gitdir_str = content.trim().strip_prefix("gitdir:")?.trim();
-            if gitdir_str.is_empty() {
-                return None;
-            }
-            let gitdir = d.join(gitdir_str);
-            let worktree = extract_worktree_name(&gitdir);
-            return Some((gitdir, worktree));
-        }
-        cur = d.parent();
+fn probe_dot_git_at(d: &Path) -> Option<Result<(PathBuf, Option<String>), ()>> {
+    let dot_git = d.join(".git");
+    if dot_git.is_dir() {
+        return Some(Ok((dot_git, None)));
     }
-    None
+    dot_git.is_file().then(|| {
+        let g = read_bounded_file_to_string(&dot_git, MAX_GIT_METADATA_FILE_BYTES)
+            .ok()
+            .and_then(|c| {
+                let rel = c.trim().strip_prefix("gitdir:")?.trim();
+                (!rel.is_empty()).then(|| d.join(rel))
+            })
+            .ok_or(())?;
+        let wt = extract_worktree_name(&g);
+        Ok((g, wt))
+    })
 }
 
-/// Resolves the canonical shared Git common directory (`.git`) for `dir`, returning the same
-/// path for a main repository and all of its linked `git worktree` checkouts.
-pub(crate) fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let (gitdir, worktree) = resolve_git_repo(dir)?;
+/// Resolves the `.git` directory path and optional linked worktree name for `dir`.
+fn resolve_git_repo(dir: &Path) -> Option<(PathBuf, Option<String>)> {
+    dir.ancestors().find_map(probe_dot_git_at)?.ok()
+}
+
+fn git_common_dir(gitdir: &Path, worktree: Option<&str>) -> PathBuf {
     if let Ok(raw) =
         read_bounded_file_to_string(&gitdir.join("commondir"), MAX_GIT_METADATA_FILE_BYTES)
     {
         let rel = raw.trim();
         if !rel.is_empty() {
-            return Some(canonical_or_self(&gitdir.join(rel)));
+            return canonical_or_self(&gitdir.join(rel));
         }
     }
     let common = worktree
         .and_then(|_| gitdir.parent().and_then(Path::parent))
-        .unwrap_or(&gitdir);
-    Some(canonical_or_self(common))
+        .unwrap_or(gitdir);
+    canonical_or_self(common)
+}
+
+/// Resolves the canonical `.jj/repo` directory when `d` is a Jujutsu workspace root.
+fn probe_dot_jj_at(d: &Path) -> Option<Result<PathBuf, ()>> {
+    let dot_jj = d.join(".jj");
+    match fs::symlink_metadata(&dot_jj) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {}
+        _ => return Some(Err(())),
+    }
+    let entry = dot_jj.join("repo");
+    let target = if is_real_dir(&entry) {
+        Some(entry)
+    } else {
+        read_bounded_regular_file(&entry, MAX_GIT_METADATA_FILE_BYTES)
+            .ok()
+            .and_then(|(b, _)| {
+                let rel = std::str::from_utf8(&b)
+                    .ok()?
+                    .trim()
+                    .trim_end_matches(['/', '\\']);
+                (!rel.is_empty()).then(|| dot_jj.join(rel))
+            })
+            .filter(|p| is_real_dir(p))
+    };
+    Some(target.map(|p| canonical_or_self(&p)).ok_or(()))
+}
+
+/// Resolves the canonical shared repository directory (`.jj/repo` or `.git`) for `dir`,
+/// matching main repositories with linked Git worktrees or Jujutsu workspaces.
+pub(crate) fn resolve_vcs_common_dir(dir: &Path) -> Option<PathBuf> {
+    // Check `.jj` before `.git` at each ancestor so colocated repos match secondary `jj` workspaces.
+    dir.ancestors()
+        .find_map(|d| {
+            probe_dot_jj_at(d).or_else(|| {
+                probe_dot_git_at(d).map(|git| git.map(|(g, wt)| git_common_dir(&g, wt.as_deref())))
+            })
+        })?
+        .ok()
 }
 
 fn extract_worktree_name(gitdir: &Path) -> Option<String> {
@@ -476,5 +512,52 @@ mod tests {
             (6, 1)
         );
         assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+    }
+
+    fn mk_dir(root: &Path, rel: &str) -> PathBuf {
+        let p = root.join(rel);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn resolves_jj_workspaces_to_common_repo_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let (sub, repo) = (mk_dir(r, "m/src"), mk_dir(r, "m/.jj/repo"));
+        let wr = |p: &str, s: &str| fs::write(mk_dir(r, p).join("repo"), s).unwrap();
+        wr("rel/.jj", "../../m/.jj/repo\n");
+        wr("abs/.jj", &format!("{}/\n", repo.display()));
+        let pad = " ".repeat(MAX_GIT_METADATA_FILE_BYTES as usize + 1);
+        wr("bad/.jj", &pad);
+
+        let want = Some(canonical_or_self(&repo));
+        assert_eq!(resolve_vcs_common_dir(&sub), want);
+        assert_eq!(resolve_vcs_common_dir(&mk_dir(r, "rel/sub")), want);
+        assert_eq!(resolve_vcs_common_dir(&r.join("abs")), want);
+        assert_eq!(resolve_vcs_common_dir(&r.join("bad")), None);
+        mk_dir(r, "m/.git");
+        assert_eq!(resolve_vcs_common_dir(&r.join("m")), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jj_repo_resolution_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let (r, repo) = (d.path(), mk_dir(d.path(), "real/.jj/repo"));
+        let (ptr, tgt) = (r.join("ptr"), r.join("s-tgt"));
+        fs::write(&ptr, format!("{}\n", repo.display())).unwrap();
+        symlink(r.join("real/.jj"), mk_dir(r, "s-jj").join(".jj")).unwrap();
+        symlink(&ptr, mk_dir(r, "s-f/.jj").join("repo")).unwrap();
+        symlink(&repo, &tgt).unwrap();
+        let sd_repo = mk_dir(r, "s-d/.jj").join("repo");
+        fs::write(sd_repo, format!("{}/\n", tgt.display())).unwrap();
+
+        assert_eq!(
+            ["s-jj", "s-f", "s-d"].map(|n| resolve_vcs_common_dir(&r.join(n))),
+            [None, None, None]
+        );
     }
 }

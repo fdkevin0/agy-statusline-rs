@@ -841,6 +841,7 @@ pub(super) fn format_conversation_display_title(item: &ConversationListItem) -> 
         (false, _) => base.to_string(),
     };
     match item.status {
+        Some(ConversationStatus::Waiting) => format!("[wait] {with_sub}"),
         Some(ConversationStatus::Running) => format!("[run] {with_sub}"),
         Some(ConversationStatus::Killed) => format!("[kill] {with_sub}"),
         None => with_sub,
@@ -1314,14 +1315,12 @@ pub(super) fn render_conversations_list<W: Write>(
             &it.last_modified_local
         };
         let short_id: String = it.conversation_id.chars().take(8).collect();
-        let title_ansi = if it.status == Some(ConversationStatus::Running) {
-            Some(BANNER)
-        } else if it.parent_conversation_id.is_some() {
-            Some(SUB)
-        } else if it.title.is_none() || it.status == Some(ConversationStatus::Killed) {
-            Some(DIM)
-        } else {
-            None
+        let title_ansi = match it.status {
+            Some(ConversationStatus::Waiting) => Some("1;38;5;221"),
+            Some(ConversationStatus::Running) => Some(BANNER),
+            _ if it.parent_conversation_id.is_some() => Some(SUB),
+            Some(ConversationStatus::Killed) => Some(DIM),
+            None => it.title.is_none().then_some(DIM),
         };
         let sub_ansi = if it.subagent_count > 0 { SUB } else { DIM };
         tbl.row()
@@ -1653,5 +1652,15 @@ mod tests {
         assert!(!full_text.contains("omitted"), "{full_text}");
         assert!(full_text.contains("Turns (22):"), "{full_text}");
         assert!(full_text.contains("  1  17:01:00"), "{full_text}");
+
+        let waiting = ConversationListItem {
+            title: Some("Approve Plan".into()),
+            status: Some(ConversationStatus::Waiting),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_conversation_display_title(&waiting),
+            "[wait] Approve Plan"
+        );
     }
 }

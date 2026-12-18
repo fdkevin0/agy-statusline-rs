@@ -12,7 +12,7 @@ Safe Rust (`#![forbid(unsafe_code)]`) statusline and local usage analytics dashb
 
 ## Requirements
 
-- **Antigravity CLI `>= 1.5.30`** (and **Antigravity Desktop `>= 2.35.0`** to include `~/.gemini/antigravity` desktop conversations).
+- **Antigravity CLI `>= 1.6.0`** (and **Antigravity Desktop `>= 2.35.0`** to include `~/.gemini/antigravity` desktop conversations).
 
 ## Install
 
@@ -58,7 +58,7 @@ agy-statusline stats <conversation-id>
 
 ## Documentation
 
-- [Configuration, Widgets, TUI & Storage Reference](docs/configuration.md) — CLI flags, 33 widgets, 4 presets, 7 themes, keyboard/mouse controls, quota/Hub RPC, pricing, and XDG cache files.
+- [Configuration, Widgets, TUI & Storage Reference](docs/configuration.md) — CLI flags, 33 widgets, 4 presets, 8 themes, keyboard/mouse controls, quota/Hub RPC, pricing, and XDG cache files.
 - [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md)
 
 ## License

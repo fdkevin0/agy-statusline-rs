@@ -387,21 +387,22 @@ impl Renderer<'_> {
 
     fn render_vcs(&self, payload: &StatuslinePayload, ctx: &RenderContext<'_>) -> Option<Segment> {
         let vcs = payload.vcs.as_ref();
+        let vcs_type = clean_str(vcs.and_then(|v| v.vcs_type.as_deref()));
         let branch = vcs
             .and_then(|v| clean_str(v.branch.as_deref()).or_else(|| clean_str(v.client.as_deref())))
-            .or_else(|| clean_str(ctx.git.branch.as_deref()))?;
+            .or_else(|| clean_str(ctx.git.branch.as_deref()));
         let dirty =
             vcs.and_then(|v| v.dirty).unwrap_or(false) || ctx.git.added > 0 || ctx.git.deleted > 0;
-        let prefix = if self.cfg.glyph_mode == GlyphMode::Ascii {
-            clean_str(vcs.and_then(|v| v.vcs_type.as_deref()))
-                .map_or_else(|| self.glyphs.branch.to_string(), |t| format!("{t}:"))
-        } else {
-            self.glyphs.branch.to_string()
-        };
-        let base = if dirty {
-            format!("{prefix} {branch}*")
-        } else {
-            format!("{prefix} {branch}")
+        let (ascii, star) = (
+            self.cfg.glyph_mode == GlyphMode::Ascii,
+            if dirty { "*" } else { "" },
+        );
+        let base = match (branch, vcs_type, ascii) {
+            (Some(b), Some(t), true) => format!("{t}: {b}{star}"),
+            (Some(b), _, _) => format!("{} {b}{star}", self.glyphs.branch),
+            (None, Some(t), true) => format!("{t}{star}"),
+            (None, Some(t), false) => format!("{} {t}{star}", self.glyphs.branch),
+            (None, None, _) => return None,
         };
         let has_diff = self.cfg.show_git_diff && (ctx.git.added > 0 || ctx.git.deleted > 0);
         let full = if has_diff {

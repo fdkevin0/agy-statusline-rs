@@ -761,7 +761,7 @@ fn gemini_api_key_session_suppresses_stale_oauth_quota_fallback_while_honoring_e
         pricing: PricingSource::Disabled,
         now_unix_secs: t0 + 300,
         cost_scan_budget: ScanBudget::Unlimited,
-        quota_fallback: QuotaFallbackMode::SuppressApiKeySession,
+        quota_fallback: QuotaFallbackMode::SuppressNonConsumer,
     };
 
     // Empty stdin under GEMINI_API_KEY must NOT leak cached OAuth plan, quota, or credits 0.
@@ -783,7 +783,7 @@ fn gemini_api_key_session_suppresses_stale_oauth_quota_fallback_while_honoring_e
         "leaked: {text_suppressed:?}"
     );
 
-    // Explicit stdin quota fields still render even when SuppressApiKeySession is active.
+    // Explicit stdin quota fields still render even when SuppressNonConsumer is active.
     let explicit_json = r#"{"plan_tier":"Pro","model":{"id":"gemini-4"},"quota":{"gemini-5h":{"remaining_fraction":0.65,"reset_in_seconds":6900}}}"#;
     let text_explicit = run_statusline(explicit_json, &rt_api_key, &cfg);
     assert!(

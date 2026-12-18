@@ -7,8 +7,6 @@
 //! catalog projection still run fresh in memory.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 
 use prost::Message as _;
@@ -19,7 +17,6 @@ use super::{
 use crate::sys::fs::{atomic_write_cache, is_safe_cache_target, read_bounded_regular_file};
 
 pub(crate) const STATS_SCAN_CACHE_FILE: &str = "stats_scan_cache.pb";
-const LEGACY_STATS_SCAN_CACHE_JSON: &str = "stats_scan_cache.json";
 const STATS_SCAN_CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_STATS_SCAN_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STATS_SCAN_CACHE_ENTRIES: usize = 10_000;
@@ -105,22 +102,6 @@ struct PbStatsScanCache {
     strings: Vec<String>,
     #[prost(message, repeated, tag = "3")]
     entries: Vec<PbStatsScanEntry>,
-}
-
-fn cleanup_legacy_json_cache(pb_cache_path: &Path) {
-    if pb_cache_path.file_name() != Some(OsStr::new(STATS_SCAN_CACHE_FILE)) {
-        return;
-    }
-    let Some(parent) = pb_cache_path.parent() else {
-        return;
-    };
-    let legacy_path = parent.join(LEGACY_STATS_SCAN_CACHE_JSON);
-    if let Ok(meta) = fs::symlink_metadata(&legacy_path) {
-        let ft = meta.file_type();
-        if !ft.is_symlink() && ft.is_file() {
-            let _ = fs::remove_file(&legacy_path);
-        }
-    }
 }
 
 /// In-memory view of `stats_scan_cache.pb` tracking whether disk persistence is needed.
@@ -257,7 +238,6 @@ impl GlobalStatsCache {
 
         if atomic_write_cache(cache_path, &bytes).is_ok() {
             self.dirty = false;
-            cleanup_legacy_json_cache(cache_path);
             true
         } else {
             false
@@ -267,6 +247,8 @@ impl GlobalStatsCache {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::stats::scan::{RawTurn, ScanDiagnostics};
 
@@ -474,24 +456,6 @@ mod tests {
         assert_eq!(GlobalStatsCache::load(&path).entries.len(), 100);
     }
 
-    #[test]
-    fn global_cache_cleans_up_regular_legacy_json_after_pb_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let pb_path = dir.path().join(STATS_SCAN_CACHE_FILE);
-        let legacy_json = dir.path().join(LEGACY_STATS_SCAN_CACHE_JSON);
-        fs::write(&legacy_json, br#"{"schema_version":1,"entries":{}}"#).unwrap();
-
-        let mut cache = GlobalStatsCache::default();
-        cache.upsert(
-            "/db/a.db".to_string(),
-            sample_fp(4096, 0, 0),
-            sample_data(500),
-        );
-        assert!(cache.save_if_dirty(&pb_path));
-        assert!(pb_path.is_file());
-        assert!(!legacy_json.exists());
-    }
-
     #[cfg(unix)]
     #[test]
     fn global_cache_rejects_symlinks_on_read_and_write() {
@@ -537,19 +501,5 @@ mod tests {
             sample_data(999),
         );
         assert!(!writer.save_if_dirty(&via_sym));
-
-        // Symlinked legacy JSON sibling must NOT be unlinked when writing protobuf cache.
-        let legacy_sentinel = dir.path().join("legacy_sentinel.json");
-        fs::write(&legacy_sentinel, b"keep-me").unwrap();
-        let legacy_link = real_dir.join(LEGACY_STATS_SCAN_CACHE_JSON);
-        symlink(&legacy_sentinel, &legacy_link).unwrap();
-        seed.upsert(
-            "/db/b.db".to_string(),
-            sample_fp(8192, 0, 0),
-            sample_data(750),
-        );
-        assert!(seed.save_if_dirty(&valid_cache));
-        assert!(fs::symlink_metadata(&legacy_link).is_ok());
-        assert_eq!(fs::read(&legacy_sentinel).unwrap(), b"keep-me");
     }
 }

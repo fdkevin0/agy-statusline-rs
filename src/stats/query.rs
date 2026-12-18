@@ -12,7 +12,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::sys::fs::canonical_or_self;
-use crate::sys::git::resolve_git_common_dir;
+use crate::sys::git::resolve_vcs_common_dir;
 
 use super::metric::{MetricValue, StatsMetric, UsageCounters};
 use super::pricing::{round_usd_6, PricingCatalog};
@@ -27,6 +27,7 @@ use super::{
 };
 use crate::agy::db::compute_median;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
+use crate::agy::quota::active_non_consumer_auth;
 use crate::agy::quota::view::summarize_quota_snapshot;
 use crate::sys::time::{civil_date_from_unix_day, format_day, unix_secs_to_utc_date, TimeZoneSpec};
 
@@ -291,42 +292,42 @@ fn build_stats_quota_report(res: HubQuotaResult, now_unix_secs: u64) -> Option<S
     report.has_visible_content().then_some(report)
 }
 
-/// Precomputed directory & Git worktree matcher for `--cwd` / TUI `w` filtering.
+/// Precomputed directory & VCS worktree/workspace matcher for `--cwd` / TUI `w` filtering.
 #[derive(Debug, Clone)]
 pub(in crate::stats) struct CwdMatcher {
     target_dir: PathBuf,
-    target_git_common: Option<PathBuf>,
+    target_vcs_common: Option<PathBuf>,
 }
 
 impl CwdMatcher {
     pub(in crate::stats) fn new(dir: &Path) -> Self {
         let target_dir = canonical_or_self(dir);
-        let target_git_common = resolve_git_common_dir(&target_dir);
+        let target_vcs_common = resolve_vcs_common_dir(&target_dir);
         Self {
             target_dir,
-            target_git_common,
+            target_vcs_common,
         }
     }
 
     pub(in crate::stats) fn matches_paths(
         &self,
         workspace_paths: &[String],
-        git_cache: &mut HashMap<String, Option<PathBuf>>,
+        vcs_cache: &mut HashMap<String, Option<PathBuf>>,
     ) -> bool {
         for raw_ws in workspace_paths {
             let norm_ws = canonical_or_self(Path::new(raw_ws));
             if norm_ws.starts_with(&self.target_dir) {
                 return true;
             }
-            if let Some(target_common) = self.target_git_common.as_ref() {
-                let ws_common = git_cache
+            if let Some(target_common) = self.target_vcs_common.as_ref() {
+                let ws_common = vcs_cache
                     .entry(raw_ws.clone())
-                    .or_insert_with(|| resolve_git_common_dir(&norm_ws));
+                    .or_insert_with(|| resolve_vcs_common_dir(&norm_ws));
                 if ws_common.as_ref() == Some(target_common) {
                     return true;
                 }
             } else if self.target_dir.starts_with(&norm_ws) {
-                // Only match ancestor workspaces when not inside a Git repo so a session opened
+                // Only match ancestor workspaces when not inside a VCS repo so a session opened
                 // in a broad parent directory (e.g. `~`) does not match unrelated nested repos.
                 return true;
             }
@@ -402,7 +403,7 @@ pub(in crate::stats) fn filter_and_rank_conversations(
 ) -> Vec<usize> {
     let trimmed = query.trim();
     let cwd_matcher = cwd_filter.map(CwdMatcher::new);
-    let mut git_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut vcs_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     let candidates: Vec<(usize, &ConversationListItem)> = items
         .iter()
         .enumerate()
@@ -415,7 +416,7 @@ pub(in crate::stats) fn filter_and_rank_conversations(
         .filter(|(_, it)| {
             cwd_matcher
                 .as_ref()
-                .is_none_or(|m| m.matches_paths(&it.workspace_paths, &mut git_cache))
+                .is_none_or(|m| m.matches_paths(&it.workspace_paths, &mut vcs_cache))
         })
         .collect();
 
@@ -560,14 +561,12 @@ impl StatsDataset {
         );
         let path_env = std::env::var_os("PATH");
         if !daemon_dirs.is_empty() || cache_dir.is_some() || path_env.is_some() {
-            let gemini_api_key_set = std::env::var_os("GEMINI_API_KEY")
-                .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
             ds.quota = fetch_or_load_quota_snapshot_with(
                 daemon_dirs,
                 cache_dir,
                 now_unix_secs,
                 force_quota_refresh,
-                agy_usage_fallback_for(gemini_api_key_set, path_env.as_deref()),
+                agy_usage_fallback_for(active_non_consumer_auth(), path_env.as_deref()),
             )
             .and_then(|res| build_stats_quota_report(res, now_unix_secs));
         }
@@ -1157,6 +1156,25 @@ mod tests {
             ),
             (3, "repo-main", 1_000, "repo-wt-feat-x", "repo-main-other")
         );
+
+        let (jm, jw) = (dir.path().join("jj-main"), dir.path().join("jj-ws"));
+        std::fs::create_dir_all(jm.join("src")).unwrap();
+        std::fs::create_dir_all(jm.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(jw.join(".jj")).unwrap();
+        std::fs::write(jw.join(".jj/repo"), "../../jj-main/.jj/repo\n").unwrap();
+        let mut w = ws_item("4444", "jj-ws", &jw, 9, None);
+        w.status = Some(ConversationStatus::Waiting);
+        let jj = [
+            ws_item("5555", "jj-main", &jm, 8, None),
+            w,
+            items[2].clone(),
+        ];
+        let f = |q, d: Option<&Path>| {
+            filter_and_rank_conversations(&jj, q, false, SourceFilter::All, d)
+        };
+        assert_eq!(f("", Some(&jm.join("src"))), [0, 1]);
+        assert_eq!(f("", Some(&jw)), [0, 1]);
+        assert_eq!(f("waiting", None), [1]);
     }
 
     #[test]

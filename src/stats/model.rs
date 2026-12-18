@@ -475,6 +475,7 @@ fn is_zero_u64(v: &u64) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum ConversationStatus {
     Running,
+    Waiting,
     Killed,
 }
 
@@ -482,6 +483,7 @@ impl ConversationStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Waiting => "waiting",
             Self::Killed => "killed",
         }
     }
@@ -512,7 +514,7 @@ pub struct ConversationListItem {
     pub subagent_count: usize,
     /// Recorded step count from `conversation_summaries.db`, if available.
     pub step_count: Option<u64>,
-    /// Normalized conversation run status (`"running"` or `"killed"`), omitted when idle.
+    /// Normalized conversation run status (`"running"`, `"waiting"`, or `"killed"`), omitted when idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ConversationStatus>,
     /// Last modification Unix timestamp in seconds.

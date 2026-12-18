@@ -220,19 +220,27 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Durably and atomically writes `bytes` to `path` (`fsync` + `rename`), preserving existing
 /// file permissions and replacing the canonical target when `path` is a symlink.
+/// Rejects non-regular targets (including symlinks resolving to directories or special files).
 /// Reserved for authoritative user configuration (`settings.json`).
 pub(crate) fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (target, permissions) = match fs::symlink_metadata(path) {
+    let (target, meta) = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = fs::canonicalize(path)?;
-            let perms = fs::metadata(&target)?.permissions();
-            (target, Some(perms))
+            let meta = fs::metadata(&target)?;
+            (target, Some(meta))
         }
-        Ok(meta) => (path.to_path_buf(), Some(meta.permissions())),
+        Ok(meta) => (path.to_path_buf(), Some(meta)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
         Err(e) => return Err(e),
     };
-    atomic_write_impl(&target, bytes, permissions, true)
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let perms = meta.as_ref().map(fs::Metadata::permissions);
+    atomic_write_impl(&target, bytes, perms, true)
 }
 
 /// Atomically writes a regenerable cache file (`NamedTempFile` + `rename`, no `fsync`) to `path`,
@@ -384,6 +392,14 @@ mod tests {
         assert_eq!(fs::read(&real_target).unwrap(), b"updated");
         assert_eq!(fs::read(&link_path).unwrap(), b"updated");
         assert_eq!(file_mode(&real_target), 0o640);
+
+        let (bad_dir, bad_link) = (dotfiles.join("dir"), dir.path().join("link_dir"));
+        fs::create_dir(&bad_dir).unwrap();
+        symlink(&bad_dir, &bad_link).unwrap();
+        let err = |p| atomic_write_preserving_mode(p, b"x").unwrap_err().kind();
+        assert_eq!(err(&bad_dir), io::ErrorKind::InvalidInput);
+        assert_eq!(err(&bad_link), io::ErrorKind::InvalidInput);
+        assert!(bad_dir.is_dir());
     }
 
     #[test]

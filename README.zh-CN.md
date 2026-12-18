@@ -12,7 +12,7 @@
 
 ## 环境要求
 
-- **Antigravity CLI `>= 1.5.30`**（如需合并聚合 `~/.gemini/antigravity` 桌面端会话，需 **Antigravity Desktop `>= 2.35.0`**）。
+- **Antigravity CLI `>= 1.6.0`**（如需合并聚合 `~/.gemini/antigravity` 桌面端会话，需 **Antigravity Desktop `>= 2.35.0`**）。
 
 ## 安装
 
@@ -58,7 +58,7 @@ agy-statusline stats <conversation-id>
 
 ## 文档
 
-- [配置、组件、TUI 与存储完整参考（英文）](docs/configuration.md) — CLI 参数、33 个组件、4 套预设、7 套主题、键鼠操作、配额/Hub RPC、定价与 XDG 缓存路径。
+- [配置、组件、TUI 与存储完整参考（英文）](docs/configuration.md) — CLI 参数、33 个组件、4 套预设、8 套主题、键鼠操作、配额/Hub RPC、定价与 XDG 缓存路径。
 - [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全策略](SECURITY.md)
 
 ## 许可证

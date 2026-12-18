@@ -1,4 +1,4 @@
-//! Opportunistic zero-dependency `daemon/hub_*.json` discovery and loopback HTTP/1.1 Connect RPC client.
+//! Opportunistic zero-dependency `daemon/hub_*.json` and `daemon/cli-server.json` discovery and loopback HTTP/1.1 Connect RPC client.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -22,7 +22,7 @@ use crate::agy::quota::{
     canonicalize_bucket, load_quota_snapshot, resolve_bucket_reset, save_quota_snapshot,
     BucketReset, QuotaBucket, QuotaSnapshot, QuotaSource,
 };
-use crate::sys::fmt::{tokenize_alnum_lower, trimmed_non_empty};
+use crate::sys::fmt::{sanitize_inline_text, tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{is_real_dir, modified_timestamp, read_bounded_regular_file};
 use crate::sys::process::{run_command_stdout_bounded, BoundedCommandError};
 use crate::sys::time::parse_rfc3339_unix_secs;
@@ -53,8 +53,8 @@ pub enum AgyUsageFallback<'a> {
     /// Do not spawn `agy usage --json` (default for Hub-only probes and isolated tests).
     #[default]
     Disabled,
-    /// Skip `agy usage --json` because `GEMINI_API_KEY` is active (`agy usage` exits `2`).
-    SkippedApiKey,
+    /// Skip `agy usage --json` because a non-consumer auth mode (`GEMINI_API_KEY` or `AGY_ADC_AUTH`) is active.
+    SkippedNonConsumer(&'static str),
     /// Search explicit `path_env` for `agy` and invoke bounded `agy usage --json`.
     Enabled {
         /// Explicit `PATH` used to locate the `agy` binary.
@@ -62,16 +62,15 @@ pub enum AgyUsageFallback<'a> {
     },
 }
 
-/// Builds an [`AgyUsageFallback`] policy from explicit `GEMINI_API_KEY` state and `PATH`.
-pub(crate) fn agy_usage_fallback_for(
-    gemini_api_key_set: bool,
-    path_env: Option<&OsStr>,
-) -> AgyUsageFallback<'_> {
-    if gemini_api_key_set {
-        AgyUsageFallback::SkippedApiKey
-    } else {
-        AgyUsageFallback::Enabled { path_env }
-    }
+/// Builds an [`AgyUsageFallback`] policy from explicit non-consumer auth state and `PATH`.
+pub(crate) fn agy_usage_fallback_for<'a>(
+    non_consumer_auth: Option<&'static str>,
+    path_env: Option<&'a OsStr>,
+) -> AgyUsageFallback<'a> {
+    non_consumer_auth.map_or(
+        AgyUsageFallback::Enabled { path_env },
+        AgyUsageFallback::SkippedNonConsumer,
+    )
 }
 
 /// Discovered local Antigravity Hub / Language Server loopback endpoint.
@@ -83,7 +82,7 @@ pub struct HubEndpoint {
     pub http_port: u16,
     /// Connect RPC `x-codeium-csrf-token` header value.
     pub csrf_token: String,
-    /// Source `hub_*.json` path on disk.
+    /// Source `hub_*.json` or `cli-server.json` path on disk.
     pub path: PathBuf,
     mtime: (i64, u32),
 }
@@ -100,7 +99,18 @@ impl fmt::Debug for HubEndpoint {
     }
 }
 
-/// Outcome of [`fetch_or_load_quota_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliServerState {
+    Running {
+        pid: u32,
+        port: u16,
+        version: Option<String>,
+        mode: Option<String>,
+    },
+    Stale(u32),
+}
+
+/// Outcome of [`fetch_or_load_quota_snapshot_with`].
 #[derive(Debug, Clone)]
 pub struct HubQuotaResult {
     /// Resolved quota snapshot (live or cached).
@@ -145,12 +155,16 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+const CLI_SERVER_DISCOVERY_FILE: &str = "cli-server.json";
+
 fn is_hub_discovery_filename(name: &str) -> bool {
-    name.get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hub_"))
-        && Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    name.eq_ignore_ascii_case(CLI_SERVER_DISCOVERY_FILE)
+        || (name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("hub_"))
+            && Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json")))
 }
 
 fn is_safe_header_token(token: &str) -> bool {
@@ -235,33 +249,71 @@ fn from_json_obj<T: DeserializeOwned>(val: &Value) -> Option<T> {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct HubEndpointDto {
-    #[serde(alias = "csrf_token")]
     csrf_token: FlexStr,
-    #[serde(alias = "http_port")]
     http_port: FlexU64,
     port: FlexU64,
     pid: FlexU64,
+    version: FlexStr,
+    mode: FlexStr,
+}
+
+impl HubEndpointDto {
+    fn read(path: &Path) -> Option<(Self, fs::Metadata)> {
+        let (bytes, meta) = read_bounded_regular_file(path, MAX_HUB_DISCOVERY_FILE_BYTES).ok()?;
+        Some((serde_json::from_slice(&bytes).ok()?, meta))
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid.0.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+    }
+
+    fn port(&self) -> Option<u16> {
+        self.http_port
+            .0
+            .or(self.port.0)
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0)
+    }
+}
+
+pub(crate) fn inspect_cli_server(
+    daemon_dirs: &[PathBuf],
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<CliServerState> {
+    let clean = |s: &FlexStr| {
+        s.trimmed()
+            .map(sanitize_inline_text)
+            .filter(|v| !v.is_empty())
+    };
+    let mut first_stale = None;
+    for dir in daemon_dirs.iter().filter(|d| is_real_dir(d)) {
+        let Some((dto, _)) = HubEndpointDto::read(&dir.join(CLI_SERVER_DISCOVERY_FILE)) else {
+            continue;
+        };
+        let pid = dto.pid();
+        if pid > 0 && !is_alive(pid) {
+            first_stale.get_or_insert(CliServerState::Stale(pid));
+        } else if let Some(port) = dto.port() {
+            return Some(CliServerState::Running {
+                pid,
+                port,
+                version: clean(&dto.version),
+                mode: clean(&dto.mode),
+            });
+        }
+    }
+    first_stale
 }
 
 fn read_hub_endpoint_file<F: Fn(u32) -> bool>(path: &Path, is_alive: &F) -> Option<HubEndpoint> {
-    let (bytes, meta) = read_bounded_regular_file(path, MAX_HUB_DISCOVERY_FILE_BYTES).ok()?;
-    let dto: HubEndpointDto = serde_json::from_slice(&bytes).ok()?;
+    let (dto, meta) = HubEndpointDto::read(path)?;
     let csrf_token = dto
         .csrf_token
         .trimmed()
         .filter(|t| is_safe_header_token(t))?
         .to_string();
-    let http_port = dto
-        .http_port
-        .0
-        .or(dto.port.0)
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&p| p > 0)?;
-    let pid = dto.pid.0.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-    if pid > 0 && !is_alive(pid) {
-        return None;
-    }
-    Some(HubEndpoint {
+    let (pid, http_port) = (dto.pid(), dto.port()?);
+    (pid == 0 || is_alive(pid)).then(|| HubEndpoint {
         pid,
         http_port,
         csrf_token,
@@ -487,10 +539,6 @@ pub fn call_loopback_rpc(
         )));
     }
     serde_json::from_slice(&body).map_err(|e| invalid_data(format!("invalid JSON body: {e}")))
-}
-
-fn unwrap_rpc_response(val: &Value) -> &Value {
-    val.get("response").unwrap_or(val)
 }
 
 fn contains_any_token(tokens: &[String], needles: &[&str]) -> bool {
@@ -982,12 +1030,10 @@ pub fn parse_hub_quota_responses(
     now_unix_secs: u64,
 ) -> QuotaSnapshot {
     let mut quota = BTreeMap::new();
-    if let Some(raw_summary) = quota_summary_resp.map(unwrap_rpc_response) {
+    if let Some(raw_summary) = quota_summary_resp {
         collect_summary_buckets(raw_summary, QuotaSource::HubRpc, &mut quota, now_unix_secs);
     }
-    let user_status = user_status_resp
-        .map(unwrap_rpc_response)
-        .map(|v| v.get("userStatus").unwrap_or(v));
+    let user_status = user_status_resp.map(|v| v.get("userStatus").unwrap_or(v));
     let account = user_status.map_or_else(ExtractedAccount::default, extract_tier_and_account);
     if let Some(status) = user_status {
         infer_fallback_model_pools(status, &mut quota, now_unix_secs);
@@ -1102,25 +1148,9 @@ pub fn probe_hub_endpoint(endpoint: &HubEndpoint, now_unix_secs: u64) -> io::Res
 }
 
 /// Loads a fresh (`< 10s`) cached live quota snapshot when available, otherwise opportunistically
-/// probes local `daemon/hub_*.json` loopback endpoints and persists the merged snapshot to
+/// probes local `daemon/hub_*.json` and `daemon/cli-server.json` loopback endpoints (with an
+/// optional non-hot-path `agy usage --json` fallback) and persists the merged snapshot to
 /// `quota_snapshot.json` (falling back to any existing cached snapshot if probing fails).
-pub fn fetch_or_load_quota_snapshot(
-    daemon_dirs: &[PathBuf],
-    cache_dir: Option<&Path>,
-    now_unix_secs: u64,
-    force_refresh: bool,
-) -> Option<HubQuotaResult> {
-    fetch_or_load_quota_snapshot_with(
-        daemon_dirs,
-        cache_dir,
-        now_unix_secs,
-        force_refresh,
-        AgyUsageFallback::Disabled,
-    )
-}
-
-/// Like [`fetch_or_load_quota_snapshot`], with an optional non-hot-path `agy usage --json`
-/// fallback when no live Hub daemon is available.
 pub fn fetch_or_load_quota_snapshot_with(
     daemon_dirs: &[PathBuf],
     cache_dir: Option<&Path>,
@@ -1207,8 +1237,8 @@ where
                 Err(err) => last_err = Some(err),
             }
         }
-        AgyUsageFallback::SkippedApiKey => {
-            last_err = Some("skipped agy usage (GEMINI_API_KEY active)".into());
+        AgyUsageFallback::SkippedNonConsumer(env_var) => {
+            last_err = Some(format!("skipped agy usage ({env_var} active)"));
         }
         AgyUsageFallback::Disabled | AgyUsageFallback::Enabled { path_env: None } => {}
     }
@@ -1663,21 +1693,21 @@ mod tests {
         assert_eq!(res.snapshot.ai_credits, Some(1200));
         assert_frac(&res.snapshot, "gemini-5h", 0.90);
 
-        // SkippedApiKey must not invoke the probe and falls back to cache with diagnostic message.
+        // SkippedNonConsumer must not invoke the probe and falls back to cache with diagnostic message.
         let skipped = fetch_or_load_quota_snapshot_with_probe(
             &[],
             Some(cache.path()),
             now + HUB_RPC_FRESH_TTL_SECS + 5,
             false,
-            AgyUsageFallback::SkippedApiKey,
-            |_| panic!("probe must not execute under SkippedApiKey"),
+            agy_usage_fallback_for(Some("AGY_ADC_AUTH"), None),
+            |_| panic!("probe must not execute under SkippedNonConsumer"),
         )
         .unwrap();
         assert!(skipped.from_cache);
         assert!(skipped
             .probe_error
             .as_deref()
-            .is_some_and(|e| e.contains("GEMINI_API_KEY")));
+            .is_some_and(|e| e.contains("AGY_ADC_AUTH")));
     }
 
     #[test]
@@ -1741,5 +1771,49 @@ mod tests {
         let err_bin = write_bin("bin_err", "#!/bin/sh\nexit 2\n");
         let err = probe_agy_usage_cli(err_bin.as_os_str(), now).unwrap_err();
         assert!(err.contains("exit 2"), "got: {err}");
+    }
+
+    #[test]
+    fn discovers_and_inspects_shared_cli_server_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stale, live) = (dir.path().join("stale"), dir.path().join("live"));
+        let write = |d: &Path, json: &str| {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join(CLI_SERVER_DISCOVERY_FILE), json).unwrap();
+        };
+        write(
+            &stale,
+            r#"{"pid":999999,"port":39900,"csrfToken":"s","version":"1.5.29","mode":"local"}"#,
+        );
+        write(
+            &live,
+            r#"{"pid":4242,"port":39923,"csrfToken":"l","version":"1.6.0","mode":"local"}"#,
+        );
+
+        let alive = |pid: u32| pid == 4242;
+        let eps = discover_hub_endpoints_with(&[stale.clone(), live.clone()], alive);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(
+            (eps[0].pid, eps[0].http_port, eps[0].csrf_token.as_str()),
+            (4242, 39923, "l")
+        );
+        let running = CliServerState::Running {
+            pid: 4242,
+            port: 39923,
+            version: Some("1.6.0".into()),
+            mode: Some("local".into()),
+        };
+        assert_eq!(
+            inspect_cli_server(&[stale.clone(), live], alive),
+            Some(running)
+        );
+        assert_eq!(
+            inspect_cli_server(&[stale], alive),
+            Some(CliServerState::Stale(999_999))
+        );
+        assert_eq!(
+            inspect_cli_server(&[dir.path().join("absent")], alive),
+            None
+        );
     }
 }

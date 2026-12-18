@@ -332,7 +332,6 @@ fn renders_mode_quota_subagent_cost_completed_state_and_credit_bucket() {
     let payload = StatuslinePayload {
         agent_state: Some("reviewing".to_string()),
         cycle_mode: Some("plan".to_string()),
-        exceeds_200k_tokens: Some(true),
         cost: Some(CostInfo {
             total_usd: Some(0.45),
             subagent_usd: Some(0.12),

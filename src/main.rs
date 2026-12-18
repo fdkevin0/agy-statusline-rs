@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use agy_statusline::agy::paths as agy_paths;
+use agy_statusline::agy::quota::active_non_consumer_auth;
 use agy_statusline::agy::settings::{resolve_invoked_binary_path, set_statusline_enabled};
 use agy_statusline::cli::apply::run_apply_command;
 use agy_statusline::cli::config::run_config_tui;
@@ -103,7 +104,7 @@ enum Command {
         #[arg(long)]
         subagents: bool,
 
-        /// Restrict to conversations associated with the current directory (or its Git worktrees)
+        /// Restrict to conversations associated with the current directory (or its Git worktrees / .jj workspaces)
         #[arg(long)]
         cwd: bool,
 
@@ -580,8 +581,6 @@ fn main() -> ExitCode {
         cache_dir: cache_dir.clone(),
     };
     let cli_dir = agy_paths::cli_dir();
-    let gemini_api_key_set =
-        env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let runtime = StatuslineRuntime {
         conversations: cli_dir
             .as_deref()
@@ -591,8 +590,8 @@ fn main() -> ExitCode {
         pricing: PricingSource::Effective(SyncMode::SpawnIfStale),
         now_unix_secs: unix_now_secs(),
         cost_scan_budget: ScanBudget::Deadline(Instant::now() + STATUSLINE_COST_SCAN_BUDGET),
-        quota_fallback: if gemini_api_key_set {
-            QuotaFallbackMode::SuppressApiKeySession
+        quota_fallback: if active_non_consumer_auth().is_some() {
+            QuotaFallbackMode::SuppressNonConsumer
         } else {
             QuotaFallbackMode::AllowCached
         },
