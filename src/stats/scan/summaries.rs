@@ -1,6 +1,7 @@
 //! Centralized read-only access to `conversation_summaries.db` (`conversation_summaries` and
 //! `conversation_parents` tables) with schema probing via `PRAGMA table_info`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -189,6 +190,56 @@ fn parse_summary_timestamp_secs(raw: Option<String>) -> Option<i64> {
     }
 }
 
+fn is_windows_drive_prefix(s: &str) -> bool {
+    matches!(s.as_bytes(), [d, b':'] | [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
+}
+
+/// Decodes `%XX` escapes into UTF-8, keeping `%00` literal and falling back to `input` on invalid UTF-8.
+fn percent_decode_utf8(input: &str) -> String {
+    let (mut raw, mut b) = (Vec::with_capacity(input.len()), input.as_bytes());
+    while let Some((&first, rest)) = b.split_first() {
+        if let Some((v, tail)) = b.strip_prefix(b"%").and_then(|s| {
+            let (&[h, l], tail) = s.split_first_chunk::<2>()?;
+            let v = ((char::from(h).to_digit(16)? << 4) | char::from(l).to_digit(16)?) as u8;
+            (v != 0).then_some((v, tail))
+        }) {
+            raw.push(v);
+            b = tail;
+        } else {
+            raw.push(first);
+            b = rest;
+        }
+    }
+    String::from_utf8(raw).unwrap_or_else(|_| input.to_string())
+}
+
+fn decode_workspace_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let decoded = match trimmed.split_at_checked(7) {
+        Some((p, rest)) if p.eq_ignore_ascii_case("file://") => {
+            let body = match rest.split_at_checked(10) {
+                Some((h, _)) if h.eq_ignore_ascii_case("localhost/") => &rest[9..],
+                _ => rest,
+            };
+            let mut s = percent_decode_utf8(body);
+            if !body.starts_with('/') && !is_windows_drive_prefix(&s) {
+                s.insert_str(0, "//");
+            } else if s.strip_prefix('/').is_some_and(is_windows_drive_prefix) {
+                s.remove(0);
+            }
+            Cow::Owned(s)
+        }
+        _ => Cow::Borrowed(trimmed),
+    };
+    let path = if decoded == "/" || (decoded.len() == 3 && is_windows_drive_prefix(&decoded)) {
+        decoded.as_ref()
+    } else {
+        decoded.trim_end_matches(['/', '\\'])
+    };
+    let cleaned = sanitize_inline_text(path);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 fn extract_workspace_info(raw_uris: Option<String>) -> (Option<String>, Vec<String>) {
     let Some(raw) = raw_uris else {
         return (None, Vec::new());
@@ -199,16 +250,11 @@ fn extract_workspace_info(raw_uris: Option<String>) -> (Option<String>, Vec<Stri
     let mut primary_name: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
     for uri in uris {
-        let trimmed = uri.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let path_part = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        let Some(clean_path) = sanitize_summary_text(Some(path_part.to_string())) else {
+        let Some(clean_path) = decode_workspace_uri(&uri) else {
             continue;
         };
         if primary_name.is_none() {
-            if let Some(name) = path_part.rsplit('/').find(|seg| !seg.is_empty()) {
+            if let Some(name) = clean_path.rsplit(['/', '\\']).find(|seg| !seg.is_empty()) {
                 primary_name = sanitize_summary_text(Some(name.to_string()));
             }
         }
@@ -224,9 +270,10 @@ fn normalize_conversation_status(
     not_fully_idle: bool,
     killed: bool,
 ) -> Option<ConversationStatus> {
-    let is_running = not_fully_idle
-        || raw_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("CASCADE_RUN_STATUS_RUNNING"));
-    if is_running {
+    let upper = raw_status.map(|s| s.trim().to_ascii_uppercase());
+    if upper.as_deref().is_some_and(|s| s.contains("WAITING")) {
+        Some(ConversationStatus::Waiting)
+    } else if not_fully_idle || upper.as_deref().is_some_and(|s| s.contains("RUNNING")) {
         Some(ConversationStatus::Running)
     } else if killed {
         Some(ConversationStatus::Killed)
@@ -295,11 +342,10 @@ pub(super) fn load_conversation_summaries(root: &Path) -> HashMap<String, Indexe
                         not_fully_idle,
                         killed,
                     );
-                    let is_active = not_fully_idle
-                        || raw_status.as_deref().is_some_and(|s| {
-                            let upper = s.trim().to_ascii_uppercase();
-                            upper.contains("RUNNING") || upper.contains("WAITING")
-                        });
+                    let is_active = matches!(
+                        status,
+                        Some(ConversationStatus::Running | ConversationStatus::Waiting)
+                    );
                     let nesting_depth = row
                         .get::<_, Option<i64>>(11)
                         .ok()
@@ -379,4 +425,47 @@ pub(super) fn load_root_safety_index(root: &Path) -> RootSafetyIndex {
         }
     }
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_percent_encoded_windows_legacy_and_unc_file_uris() {
+        let eq = |u, want| assert_eq!(decode_workspace_uri(u).as_deref(), Some(want));
+        eq("file:///a/My%20Project/", "/a/My Project");
+        eq("file:///a/%E9%A1%B9%E7%9B%AE", "/a/项目");
+        eq("file://localhost/a/app%201/", "/a/app 1");
+        eq("file:///C:/a/My%20Repo/", "C:/a/My Repo");
+        eq("file:///c%3A/a/repo", "c:/a/repo");
+        eq("file://C:/a/legacy/", "C:/a/legacy");
+        eq("file://wsl.localhost/U/r/", "//wsl.localhost/U/r");
+        eq("file:///a/100%25_ok", "/a/100%_ok");
+        eq("file:///a/bad%ZZ%00", "/a/bad%ZZ%00");
+        eq("file:///a/bad%FF", "/a/bad%FF");
+        let (name, paths) = extract_workspace_info(Some(
+            r#"["file:///C:/a/My%20Repo/","file:///a/%E9%A1%B9%E7%9B%AE"]"#.into(),
+        ));
+        assert_eq!(name.as_deref(), Some("My Repo"));
+        assert_eq!(paths, ["C:/a/My Repo", "/a/项目"]);
+    }
+
+    #[test]
+    fn normalizes_waiting_running_and_killed_status_precedence() {
+        use ConversationStatus::{Killed, Running, Waiting};
+        let eq = |s, i, k, w| assert_eq!(normalize_conversation_status(s, i, k), w);
+        let (wait, run, idle) = (
+            Some("CASCADE_RUN_STATUS_WAITING_FOR_USER"),
+            Some("CASCADE_RUN_STATUS_RUNNING"),
+            Some("CASCADE_RUN_STATUS_IDLE"),
+        );
+        eq(wait, true, true, Some(Waiting));
+        eq(Some(" waiting "), false, false, Some(Waiting));
+        eq(run, false, true, Some(Running));
+        eq(idle, true, true, Some(Running));
+        eq(idle, false, true, Some(Killed));
+        eq(idle, false, false, None);
+        eq(None, false, false, None);
+    }
 }

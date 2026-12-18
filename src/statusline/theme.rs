@@ -23,7 +23,7 @@ macro_rules! table_struct {
 }
 
 table_struct! {
-    /// 256-color ANSI palette indices for statusline segments and surfaces.
+    /// ANSI palette indices (`0..=255`, or `0..=15` for [`ThemeStyle::Terminal`]) for statusline segments and surfaces.
     ///
     /// Semantic aliases: `ready` = ok, `thinking` = warn, `error` = crit / `vcs_dirty`.
     pub(super) struct Palette {
@@ -68,7 +68,11 @@ const PALETTE_LIGHT: Palette = Palette::new(
     28, 130, 25, 90, 91, 160, 54, 24, 25, 31, 29, 166, 28, 242, 248, 254, 254, 252, 255,
 );
 
-/// Returns the static 256-color palette for `theme`.
+// Standard ANSI 16-color slots (`0..=8`; avoids bright `9..=15` hues that wash out on light/Solarized themes).
+const PALETTE_TERMINAL: Palette =
+    Palette::new(2, 3, 6, 5, 5, 1, 5, 6, 4, 4, 6, 3, 2, 8, 8, 8, 8, 0, 0);
+
+/// Returns the static palette for `theme` (256-color indices, or ANSI 16-color `0..=15` for [`ThemeStyle::Terminal`]).
 ///
 /// `ThemeStyle::Mono` short-circuits ANSI color emission in the renderer, so it
 /// falls back to [`PALETTE_DEFAULT`] rather than duplicating a dummy table.
@@ -80,6 +84,7 @@ pub(super) const fn palette_for(theme: ThemeStyle) -> &'static Palette {
         ThemeStyle::TokyoNight => &PALETTE_TOKYO_NIGHT,
         ThemeStyle::Gruvbox => &PALETTE_GRUVBOX,
         ThemeStyle::Light => &PALETTE_LIGHT,
+        ThemeStyle::Terminal => &PALETTE_TERMINAL,
     }
 }
 

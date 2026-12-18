@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use agy_statusline::agy::hub::{
-    call_loopback_rpc, discover_hub_endpoints, fetch_or_load_quota_snapshot, HUB_RPC_FRESH_TTL_SECS,
+    call_loopback_rpc, discover_hub_endpoints, fetch_or_load_quota_snapshot_with, AgyUsageFallback,
+    HUB_RPC_FRESH_TTL_SECS,
 };
 use agy_statusline::agy::quota::{load_quota_snapshot, QuotaSource};
 
@@ -270,11 +271,12 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
     assert_eq!(discovered[0].http_port, server.port());
 
     // First call hits live loopback server (chunked RetrieveUserQuotaSummary + Content-Length GetUserStatus).
-    let first = fetch_or_load_quota_snapshot(
+    let first = fetch_or_load_quota_snapshot_with(
         std::slice::from_ref(&daemon_dir),
         Some(&cache_dir),
         now,
         false,
+        AgyUsageFallback::Disabled,
     )
     .unwrap();
     assert!(!first.from_cache);
@@ -312,11 +314,12 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
     assert_eq!(persisted.history["gemini-5h"].samples.len(), 1);
 
     // Second call within 10s fresh TTL returns cached snapshot without hitting the network.
-    let cached_hit = fetch_or_load_quota_snapshot(
+    let cached_hit = fetch_or_load_quota_snapshot_with(
         std::slice::from_ref(&daemon_dir),
         Some(&cache_dir),
         now + HUB_RPC_FRESH_TTL_SECS - 1,
         false,
+        AgyUsageFallback::Disabled,
     )
     .unwrap();
     assert!(cached_hit.from_cache);
@@ -325,11 +328,12 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
 
     // Shut down server and advance past TTL -> falls back to cached snapshot cleanly.
     server.stop();
-    let fallback = fetch_or_load_quota_snapshot(
+    let fallback = fetch_or_load_quota_snapshot_with(
         &[daemon_dir],
         Some(&cache_dir),
         now + HUB_RPC_FRESH_TTL_SECS + 5,
         false,
+        AgyUsageFallback::Disabled,
     )
     .unwrap();
     assert!(fallback.from_cache);
@@ -369,9 +373,21 @@ fn tier2_doctor_cli_displays_live_hub_rpc_quota_and_multi_root_stores() {
     .unwrap();
 
     let server = LoopbackHubServer::start("doctor-csrf", sample_quota_routes(false));
-    write_hub_file(&cli_daemon, "hub_doctor.json", server.port(), "doctor-csrf");
+    let (pid, port) = (std::process::id(), server.port());
+    fs::create_dir_all(&cli_daemon).unwrap();
+    fs::write(
+        cli_daemon.join("cli-server.json"),
+        format!(r#"{{"pid":{pid},"port":{port},"csrfToken":"doctor-csrf","version":"1.6.0","mode":"local"}}"#),
+    )
+    .unwrap();
 
     let text = run_agy(root, &["doctor"]);
+    assert!(
+        text.contains(&format!(
+            "Server:   running · pid {pid} · port {port} · local · v1.6.0"
+        )),
+        "{text}"
+    );
     assert!(text.contains("Tools:    git="), "{text}");
     assert!(text.contains("Conversations (desktop):"), "{text}");
     assert!(text.contains("found, 1 conversation .db file"), "{text}");

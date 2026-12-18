@@ -177,7 +177,7 @@ define_widgets! {
     Battle => ("battle", "Battle Mode", 1),
     /// Sandbox status (`sandbox ON` / `sandbox ON+net` / `sandbox off`).
     Sandbox => ("sandbox", "Sandbox Status", 1),
-    /// AGY CLI version (`v1.5.30`).
+    /// AGY CLI version (`v1.6.0`).
     Version => ("version", "AGY Version", 1),
     /// Account subscription tier (`Pro`, `Ultra`, etc.).
     Plan => ("plan", "Plan Tier", 1),
@@ -284,6 +284,8 @@ define_cycle_enum! {
         Gruvbox => "Gruvbox",
         /// High-contrast light-terminal palette.
         Light => "Light",
+        /// Native ANSI 16-color palette inheriting the host terminal theme.
+        Terminal => "Terminal",
         /// Plain text without ANSI escapes.
         Mono => "Mono",
     }
@@ -355,7 +357,7 @@ pub struct LayoutConfig {
     pub rows: Vec<Vec<WidgetId>>,
     /// Visual segment style (`plain`, `pill`, `powerline`).
     pub style: VisualStyle,
-    /// Color theme (`default`, `nord`, `catppuccin`, `tokyo_night`, `gruvbox`, `light`, `mono`).
+    /// Color theme (`default`, `nord`, `catppuccin`, `tokyo_night`, `gruvbox`, `light`, `terminal`, `mono`).
     pub theme: ThemeStyle,
     /// Separator between widgets in `Plain` style, `Mono` theme, and `NO_COLOR` mode.
     pub separator: SeparatorStyle,
@@ -730,6 +732,14 @@ mod tests {
             serde_json::from_str::<WidgetId>("\"quota_5h\"").unwrap(),
             WidgetId::Quota5h
         );
+        assert_eq!(
+            serde_json::to_string(&ThemeStyle::Terminal).unwrap(),
+            "\"terminal\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeStyle>("\"terminal\"").unwrap(),
+            ThemeStyle::Terminal
+        );
     }
 
     #[test]
@@ -822,20 +832,12 @@ mod tests {
             )
         );
 
-        // Legacy removed `"steps:asc"` sort in config.json degrades safely to default.
-        let legacy_steps = fs::read_to_string(&path)
-            .unwrap()
-            .replace("\"turns:asc\"", "\"steps:asc\"");
-        fs::write(&path, legacy_steps).unwrap();
-        assert_eq!(load_layout_config(&path).conv_list_sort, None);
-        assert_eq!(load_tui_prefs(&path).conv_sort, ConversationSort::default());
-
-        // Legacy/unknown persisted values degrade safely to defaults without discarding layout settings.
+        // Unknown persisted values degrade safely to defaults without discarding layout settings.
         let raw = fs::read_to_string(&path)
             .unwrap()
             .replace("\"io\"", "\"input+output+cache_write\"")
             .replace("\"cost:desc\"", "\"nonexistent:desc\"")
-            .replace("\"steps:asc\"", "\"badfield:asc\"");
+            .replace("\"turns:asc\"", "\"badfield:asc\"");
         fs::write(&path, raw).unwrap();
         let degraded = load_layout_config(&path);
         assert_eq!(

@@ -182,7 +182,7 @@ pub struct StatuslinePayload {
     pub conversation_title: Option<String>,
     /// Filesystem path to the active conversation transcript (`transcript.jsonl`).
     pub transcript_path: Option<String>,
-    /// AGY CLI version string (`"1.5.30"`).
+    /// AGY CLI version string (`"1.6.0"`).
     pub version: Option<String>,
     /// Product name string (e.g. `"Antigravity"`).
     pub product: Option<String>,
@@ -196,8 +196,6 @@ pub struct StatuslinePayload {
     pub email: Option<String>,
     /// Active agent metadata.
     pub agent: Option<AgentInfo>,
-    /// Whether context exceeds 200K tokens.
-    pub exceeds_200k_tokens: Option<bool>,
     /// Terminal column width.
     pub terminal_width: Option<usize>,
     /// Number of generated artifacts.
@@ -297,7 +295,7 @@ pub(crate) fn sample_preview_payload(width: usize) -> StatuslinePayload {
         "session_id": "8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
         "conversation_title": "Add AGY payload widgets",
         "transcript_path": "/tmp/agy/logs/transcript.jsonl",
-        "version": "1.5.30",
+        "version": "1.6.0",
         "product": "Antigravity",
         "cycle_mode": "plan",
         "plan_tier": "Pro",
@@ -406,8 +404,8 @@ pub enum QuotaFallbackMode {
     /// Allow falling back to a fresh cached OAuth snapshot when stdin omits quota/account fields.
     #[default]
     AllowCached,
-    /// Suppress cached OAuth quota/plan/credits fallback (e.g. `GEMINI_API_KEY` API-key sessions).
-    SuppressApiKeySession,
+    /// Suppress cached OAuth quota/plan/credits fallback (`GEMINI_API_KEY` or `AGY_ADC_AUTH` sessions).
+    SuppressNonConsumer,
 }
 
 /// Explicit runtime dependencies for [`process_statusline`].
@@ -424,7 +422,7 @@ pub struct StatuslineRuntime<'a> {
     pub now_unix_secs: u64,
     /// Execution budget for incremental SQLite conversation cost scanning.
     pub cost_scan_budget: ScanBudget,
-    /// Cached OAuth quota fallback policy (`SuppressApiKeySession` when `GEMINI_API_KEY` is set).
+    /// Cached OAuth quota fallback policy (`SuppressNonConsumer` when `GEMINI_API_KEY` or `AGY_ADC_AUTH` is active).
     pub quota_fallback: QuotaFallbackMode,
 }
 
@@ -679,8 +677,8 @@ fn resolve_statusline_quota_state(
     let has_observation =
         payload_quota.is_some() || payload_tier.is_some() || payload_email.is_some();
 
-    // API-key sessions (`GEMINI_API_KEY`) omit OAuth quota/plan/email; suppress stale OAuth fallback.
-    if quota_fallback == QuotaFallbackMode::SuppressApiKeySession && !has_observation {
+    // Non-consumer sessions (`GEMINI_API_KEY`, `AGY_ADC_AUTH`) omit OAuth quota/plan/email; suppress stale OAuth fallback.
+    if quota_fallback == QuotaFallbackMode::SuppressNonConsumer && !has_observation {
         return StatuslineQuotaState::default();
     }
 

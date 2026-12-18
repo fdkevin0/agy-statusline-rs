@@ -824,6 +824,7 @@ impl PickerScreen {
                 PickerRow::Conversation(idx) => {
                     let it = &self.items[*idx];
                     let is_active = self.active_id.as_deref() == Some(it.conversation_id.as_str());
+                    let is_waiting = it.status == Some(ConversationStatus::Waiting);
                     let is_running = it.status == Some(ConversationStatus::Running);
                     let is_killed = it.status == Some(ConversationStatus::Killed);
                     let is_sub = it.parent_conversation_id.is_some();
@@ -843,7 +844,9 @@ impl PickerScreen {
                         }
                         PickerCol::Sort(ConversationSortField::Id) => {
                             let short_id: String = it.conversation_id.chars().take(8).collect();
-                            let (prefix, style) = if is_running {
+                            let (prefix, style) = if is_waiting {
+                                (active_mark, pal.bold(Color::Yellow))
+                            } else if is_running {
                                 (active_mark, pal.bold(Color::Green))
                             } else if is_active {
                                 (active_mark, pal.bold(Color::Cyan))
@@ -853,7 +856,9 @@ impl PickerScreen {
                             Cell::from(format!("{prefix} {short_id}")).style(style)
                         }
                         PickerCol::Sort(ConversationSortField::Title) => {
-                            let style = if is_running {
+                            let style = if is_waiting {
+                                pal.bold(Color::Yellow)
+                            } else if is_running {
                                 pal.bold(Color::Green)
                             } else if is_active {
                                 pal.bold(Color::White)
@@ -1127,12 +1132,18 @@ mod tests {
         assert_eq!(p.input.value(), "");
         assert_eq!(p.handle_key(key(KeyCode::Esc)), ScreenAction::Back);
 
+        p.items[2].status = Some(ConversationStatus::Waiting);
         let mut term = test_term(120, 32);
-        let rendered = draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
+        let pal = Palette {
+            no_color: false,
+            ascii: false,
+        };
+        let rendered = draw_picker(&mut term, &mut p, true, &pal);
         assert!(
             rendered.contains(
                 "agy-statusline conversations · 3/3 · +Sub · Modified ↓ · UTC+08:00 · ● Live"
-            ),
+            ) && rendered.contains("● deadbeef")
+                && rendered.contains("[wait] Desktop UI Polish"),
             "{rendered}"
         );
         assert!(rendered.contains("b Back"));
@@ -1166,7 +1177,10 @@ mod tests {
             title_col.x1 - title_col.x0,
             1,
         );
-        assert!(rect_text(term.backend().buffer(), title_rect).contains("Title"));
+        let buf = term.backend().buffer();
+        assert!(rect_text(buf, title_rect).contains("Title"));
+        let wait_cell = buf.cell((title_col.x0, p.table_hit.data_y0 + 2)).unwrap();
+        assert_eq!(wait_cell.fg, Color::Yellow);
 
         p.handle_mouse(click_rect(title_rect), true);
         assert_eq!(p.sort, csort(ConversationSortField::Title, SortDir::Asc));

@@ -26,7 +26,7 @@ pub(crate) const LOW_CREDIT_WARN_THRESHOLD: i64 = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QuotaCapacity {
-    /// Matched first so old reports with a placeholder 0% preserve their count.
+    /// Discrete remaining credit balance.
     Credits {
         /// Remaining credit count, including an explicit zero.
         remaining_amount: i64,
@@ -840,21 +840,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn old_count_reports_drop_the_placeholder_percentage_and_pacing_flags() {
-        let window: QuotaWindowView = serde_json::from_str(
-            r#"{"label":"5h","remaining_pct":0.0,"remaining_amount":450,
-                "pace_behind":false,"will_exhaust_before_reset":false,"reset_compact":"20m"}"#,
-        )
-        .unwrap();
-        assert_eq!(window.severity(), QuotaSeverity::Ok);
-        assert_eq!(window.format_remaining(), "450");
-        assert_eq!(
-            serde_json::to_value(window).unwrap(),
-            serde_json::json!({"label":"5h","remaining_amount":450,"reset_compact":"20m"})
-        );
     }
 
     #[test]

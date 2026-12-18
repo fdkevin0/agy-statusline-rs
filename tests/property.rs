@@ -141,14 +141,15 @@ proptest! {
     #[test]
     fn prop_responsive_row_never_exceeds_terminal_width(
         style_idx in 0usize..3,
-        theme_idx in 0usize..7,
+        theme_idx in 0usize..8,
         glyph_idx in 0usize..3,
         term_width in 24usize..120,
     ) {
         let styles = [VisualStyle::Plain, VisualStyle::Pill, VisualStyle::Powerline];
         let themes = [
             ThemeStyle::Default, ThemeStyle::Nord, ThemeStyle::Catppuccin,
-            ThemeStyle::TokyoNight, ThemeStyle::Gruvbox, ThemeStyle::Light, ThemeStyle::Mono,
+            ThemeStyle::TokyoNight, ThemeStyle::Gruvbox, ThemeStyle::Light,
+            ThemeStyle::Terminal, ThemeStyle::Mono,
         ];
         let glyphs = [GlyphMode::Unicode, GlyphMode::Nerd, GlyphMode::Ascii];
 

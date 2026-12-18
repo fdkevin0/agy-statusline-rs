@@ -11,13 +11,17 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::agy::db::list_safe_conversation_dbs_in_dir;
-use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with};
+use crate::agy::hub::{
+    agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, inspect_cli_server, is_pid_alive,
+    CliServerState,
+};
 use crate::agy::paths;
 use crate::agy::quota::view::{
     classify_credit_severity, summarize_quota_snapshot, CreditSeverity, QuotaWindowView,
 };
 use crate::agy::quota::{
-    inspect_quota_snapshot_file, is_primary_ai_credits_key, SnapshotFileState,
+    active_non_consumer_auth, inspect_quota_snapshot_file, is_primary_ai_credits_key,
+    SnapshotFileState,
 };
 use crate::agy::settings::read_settings_object;
 use crate::config::layout::{try_load_layout_config, LayoutConfig};
@@ -39,7 +43,7 @@ struct DoctorEnv<'a> {
     daemon_dirs: Vec<PathBuf>,
     cache_dir: Option<&'a Path>,
     path_env: Option<&'a OsStr>,
-    gemini_api_key_set: bool,
+    non_consumer_auth: Option<&'static str>,
     now_unix_secs: u64,
     preview_width: usize,
     no_color: bool,
@@ -173,6 +177,35 @@ fn format_credit_severity_tag(severity: CreditSeverity) -> &'static str {
     }
 }
 
+fn format_cli_server_state(state: &CliServerState, cli_version: &str) -> String {
+    match state {
+        CliServerState::Stale(pid) => format!("stale · pid {pid} not running"),
+        CliServerState::Running {
+            pid,
+            port,
+            version,
+            mode,
+        } => {
+            let mut parts = vec!["running".into()];
+            parts.extend((*pid > 0).then(|| format!("pid {pid}")));
+            parts.push(format!("port {port}"));
+            parts.extend(mode.clone());
+            parts.extend(version.as_deref().map(|v| {
+                let s = v.trim_start_matches(['v', 'V']);
+                let c = cli_version.trim_start_matches(['v', 'V']);
+                if c.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && !s.eq_ignore_ascii_case(c)
+                {
+                    format!("v{s} [skew vs CLI {c}]")
+                } else {
+                    format!("v{s}")
+                }
+            }));
+            parts.join(" · ")
+        }
+    }
+}
+
 fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result<()> {
     let hub_result =
         (!env.daemon_dirs.is_empty() || env.cache_dir.is_some() || env.path_env.is_some())
@@ -182,16 +215,15 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
                     env.cache_dir,
                     env.now_unix_secs,
                     false,
-                    agy_usage_fallback_for(env.gemini_api_key_set, env.path_env),
+                    agy_usage_fallback_for(env.non_consumer_auth, env.path_env),
                 )
             })
             .flatten();
 
     let Some(res) = hub_result else {
-        let prefix = if env.gemini_api_key_set {
-            "skipped agy usage (GEMINI_API_KEY active)"
-        } else {
-            "no active Hub daemon"
+        let prefix = match env.non_consumer_auth {
+            Some(env_var) => format!("skipped agy usage ({env_var} active)"),
+            None => "no active Hub daemon".to_string(),
         };
         let detail = match env.cache_dir.map(inspect_quota_snapshot_file) {
             Some(SnapshotFileState::Symlink) => "snapshot symlink (ignored)".to_string(),
@@ -305,9 +337,12 @@ fn run_doctor_with<W: Write>(
             "not found"
         }
     };
+    let agy_version = probe_agy_version(env.path_env, AGY_VERSION_TIMEOUT);
+    let server_line = inspect_cli_server(&env.daemon_dirs, is_pid_alive)
+        .map_or_default(|s| format!("\nServer:   {}", format_cli_server_state(&s, &agy_version)));
     writeln!(
         out,
-        "agy-statusline v{}\nConfig:   {} [{cfg_state}]\nActive:   style={} · theme={} · glyphs={} · stack={}\nNO_COLOR: {}\nAGY CLI:  {}\nTools:    git={} · curl={}",
+        "agy-statusline v{}\nConfig:   {} [{cfg_state}]\nActive:   style={} · theme={} · glyphs={} · stack={}\nNO_COLOR: {}\nAGY CLI:  {}{server_line}\nTools:    git={} · curl={}",
         env!("CARGO_PKG_VERSION"),
         config_path.display(),
         cfg.style.label(),
@@ -315,7 +350,7 @@ fn run_doctor_with<W: Write>(
         cfg.glyph_mode.label(),
         cfg.stack_with_default,
         if env.no_color { "active" } else { "unset" },
-        probe_agy_version(env.path_env, AGY_VERSION_TIMEOUT),
+        agy_version,
         tool("git"),
         tool("curl"),
     )?;
@@ -414,8 +449,7 @@ pub fn run_doctor_command<W: Write>(
         daemon_dirs: paths::daemon_dirs(),
         cache_dir,
         path_env,
-        gemini_api_key_set: std::env::var_os("GEMINI_API_KEY")
-            .is_some_and(|v| !v.to_string_lossy().trim().is_empty()),
+        non_consumer_auth: active_non_consumer_auth(),
         now_unix_secs: unix_now_secs(),
         preview_width,
         no_color,
@@ -817,11 +851,32 @@ mod tests {
 
         let empty_cache = dir.path().join("empty_cache");
         let mut api_key_env = doctor_env(Vec::new(), Some(&empty_cache), None, now);
-        api_key_env.gemini_api_key_set = true;
+        api_key_env.non_consumer_auth = Some("GEMINI_API_KEY");
         let text_api = run_doctor(&cfg_path, &settings_path, &api_key_env);
         assert!(
             text_api.contains("skipped agy usage (GEMINI_API_KEY active)"),
             "text_api: {text_api}"
+        );
+    }
+
+    #[test]
+    fn format_cli_server_state_reports_running_skew_and_stale() {
+        let run = |v: &str| CliServerState::Running {
+            pid: 4242,
+            port: 39923,
+            version: Some(v.into()),
+            mode: Some("local".into()),
+        };
+        let fmt = |s| format_cli_server_state(&s, "1.6.0");
+        let base = "running · pid 4242 · port 39923 · local · ";
+        assert_eq!(
+            fmt(run("1.5.29")),
+            format!("{base}v1.5.29 [skew vs CLI 1.6.0]")
+        );
+        assert_eq!(fmt(run("1.6.0")), format!("{base}v1.6.0"));
+        assert_eq!(
+            fmt(CliServerState::Stale(12345)),
+            "stale · pid 12345 not running"
         );
     }
 }

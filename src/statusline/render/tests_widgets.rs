@@ -238,6 +238,18 @@ fn agy_payload_widgets_render_and_omit_when_absent() {
         "log:transcript.jsonl"
     );
     assert_eq!(r(WidgetId::Vcs, &payload, true), "citc: my-citc-ws*");
+    let jj = |extra, m, w| {
+        let p = serde_json::from_str(&format!(r#"{{"vcs":{{"type":"jj"{extra}}}}}"#)).unwrap();
+        assert_eq!(render_single(WidgetId::Vcs, &p, &empty_meta, m, true), w);
+    };
+    jj("", GlyphMode::Unicode, "⎇ jj\n");
+    jj(r#","dirty":true"#, GlyphMode::Unicode, "⎇ jj*\n");
+    jj(r#","dirty":true"#, GlyphMode::Ascii, "jj*\n");
+    jj(
+        r#","branch":"feat/auth""#,
+        GlyphMode::Ascii,
+        "jj: feat/auth\n",
+    );
     assert_eq!(
         r(WidgetId::Subagents, &payload, true),
         "sub 1 (Codebase Researcher)"
