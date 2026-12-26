@@ -2,11 +2,8 @@ use std::fs;
 
 use super::*;
 use crate::agy::protobuf::{encode_gen_blob, GenBlobSpec, RetrySpec, StepBlobSpec, UsageSpec};
-use crate::stats::collect_stats_with_tz;
-use crate::stats::metric::StatsMetric;
-use crate::stats::render::render_stats_report_with_metric;
 use crate::stats::test_util::{
-    build_gen_blob, gen_spec, retry_spec, rfc3339, step_origin, test_pricing_catalog, ConvDbBuilder,
+    gen_spec, retry_spec, step_origin, test_pricing_catalog, ConvDbBuilder,
 };
 
 fn raw_turn(model_enum: u64, resp: Option<&str>, disp: Option<&str>) -> RawTurn {
@@ -90,45 +87,44 @@ fn derive_model_name_is_dynamic_and_strips_only_effort_suffixes() {
 #[test]
 fn scans_empty_home_and_falls_back_to_db_mtime_when_step_missing() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let now = rfc3339("2026-11-18T12:00:00Z") as u64;
+    let cli_dir = dir.path().join(".gemini/antigravity-cli");
+    let pricing = PricingCatalog::default();
+    let scan = || {
+        scan_sqlite_conversations_with_cache(
+            &[("cli", cli_dir.clone())],
+            &TimeZoneSpec::utc(),
+            &pricing,
+            None,
+        )
+    };
 
-    let empty = collect_stats_with_tz(home, None, now, &TimeZoneSpec::utc());
-    assert_eq!((empty.totals.requests, empty.sqlite.db_files), (0, 0));
-    let mut out = Vec::new();
-    render_stats_report_with_metric(&empty, StatsMetric::Total, None, true, true, &mut out)
-        .unwrap();
-    let txt = String::from_utf8(out).unwrap();
-    assert!(!txt.contains('\x1b'));
-    assert!(
-        txt.contains("Activity (20w): no activity | Less .. == -- ## ** More"),
-        "{txt}"
-    );
-    assert!(txt.contains("       Jul         Aug            Sep         Oct         Nov"));
-    assert!(txt.contains("  Mon  .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .."));
-    assert!(txt.contains("  Sun  .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .."));
-    assert!(txt.contains("Models: none recorded"));
+    let empty = scan();
+    assert_eq!((empty.events.len(), empty.sqlite.db_files), (0, 0));
 
-    let cli_dir = home.join(".gemini/antigravity-cli");
     let uuid = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
-    ConvDbBuilder::gen_only_in(&cli_dir, uuid).gen_blob(
+    ConvDbBuilder::gen_only_in(&cli_dir, uuid).gen(
         1,
-        build_gen_blob(None, 10, "tiny-model", "", 100, 200, 100, 40, 2, 1000, None),
+        GenBlobSpec {
+            thinking_tok: 40,
+            dur_secs: 2,
+            ttft_secs: 1,
+            ..gen_spec(0, 10, "tiny-model", "", (100, 200, 100))
+        },
     );
     let conv_dir = cli_dir.join("conversations");
     fs::write(conv_dir.join(format!("{uuid}.db-wal")), b"junk").unwrap();
     fs::write(conv_dir.join("not-a-uuid.db"), b"junk").unwrap();
 
-    let pop = collect_stats_with_tz(home, None, now, &TimeZoneSpec::utc());
+    let pop = scan();
     assert_eq!(
         (
             pop.sqlite.db_files,
             pop.sqlite.completed_turns,
-            pop.windows.all_time.requests
+            pop.events.len()
         ),
         (1, 1, 1)
     );
-    assert_eq!(pop.models[0].model, "tiny-model");
+    assert_eq!(pop.events[0].model_group, "tiny-model");
 }
 
 #[test]
@@ -493,10 +489,7 @@ fn global_scan_filters_forks_aggregates_diagnostics_and_caches_with_wal_invalida
     };
 
     let first = scan();
-    assert_eq!(
-        (first.cache_misses, first.cache_hits, first.events.len()),
-        (1, 0, 2)
-    );
+    assert_eq!(first.events.len(), 2);
     let d = &first.diagnostics;
     assert_eq!(
         (
@@ -510,15 +503,18 @@ fn global_scan_filters_forks_aggregates_diagnostics_and_caches_with_wal_invalida
     );
     assert!((d.total_retry_delay_secs - 3.5).abs() < 1e-6);
     assert!(stats_cache.is_file());
+    let cache_bytes_after_first = std::fs::read(&stats_cache).unwrap();
 
+    // Warm scan hits stats_scan_cache.pb without rewriting it or losing diagnostics.
     let second = scan();
-    assert_eq!(
-        (second.cache_hits, second.cache_misses, second.events.len()),
-        (1, 0, 2)
-    );
+    assert_eq!(second.events.len(), 2);
     assert_eq!(second.diagnostics, first.diagnostics);
+    assert_eq!(
+        std::fs::read(&stats_cache).unwrap(),
+        cache_bytes_after_first
+    );
 
-    // WAL-only mutation (writer stays open) invalidates cache.
+    // WAL-only mutation (writer stays open) invalidates cache and refreshes the persisted bytes.
     conn.execute(
         "INSERT INTO gen_metadata (idx, data) VALUES (3, ?1)",
         [encode_gen_blob(GenBlobSpec {
@@ -529,9 +525,10 @@ fn global_scan_filters_forks_aggregates_diagnostics_and_caches_with_wal_invalida
     )
     .unwrap();
     let third = scan();
-    assert_eq!(
-        (third.cache_hits, third.cache_misses, third.events.len()),
-        (0, 1, 3)
+    assert_eq!(third.events.len(), 3);
+    assert_ne!(
+        std::fs::read(&stats_cache).unwrap(),
+        cache_bytes_after_first
     );
     drop(conn);
 }

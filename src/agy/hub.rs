@@ -23,7 +23,7 @@ use crate::agy::quota::{
 };
 use crate::sys::fmt::{sanitize_inline_text, tokenize_alnum_lower, trimmed_non_empty};
 use crate::sys::fs::{is_real_dir, modified_timestamp, read_bounded_regular_file};
-use crate::sys::process::{run_command_stdout_bounded, BoundedCommandError};
+use crate::sys::process::run_command_stdout_bounded;
 use crate::sys::time::parse_rfc3339_unix_secs;
 
 /// Freshness TTL (seconds) before cached Hub RPC / `agy usage` snapshots trigger a new live probe.
@@ -115,10 +115,6 @@ pub struct HubQuotaResult {
     pub snapshot: QuotaSnapshot,
     /// `true` when returned from `quota_snapshot.json` instead of a fresh live RPC call.
     pub from_cache: bool,
-    /// `true` when a live loopback probe was attempted during this call.
-    pub live_probe_attempted: bool,
-    /// Error message from the live probe attempt, if it failed before falling back to cache.
-    pub probe_error: Option<String>,
 }
 
 /// Checks whether `pid` appears alive using safe `/proc/<pid>` inspection on Linux.
@@ -949,15 +945,6 @@ fn parse_hub_quota_responses_detailed(
     (snap, has_summary_buckets)
 }
 
-/// Parses `RetrieveUserQuotaSummary` and `GetUserStatus` JSON responses into a unified [`QuotaSnapshot`].
-pub fn parse_hub_quota_responses(
-    quota_summary_resp: Option<&Value>,
-    user_status_resp: Option<&Value>,
-    now_unix_secs: u64,
-) -> QuotaSnapshot {
-    parse_hub_quota_responses_detailed(quota_summary_resp, user_status_resp, now_unix_secs).0
-}
-
 /// Parses `agy usage --json` output (`command.data.groups[].buckets[]`) into a [`QuotaSnapshot`]
 /// without populating account/tier/credit fields so merging preserves cached metadata.
 pub fn parse_agy_usage_json(raw: &Value, now_unix_secs: u64) -> Option<QuotaSnapshot> {
@@ -989,41 +976,23 @@ pub fn parse_agy_usage_json(raw: &Value, now_unix_secs: u64) -> Option<QuotaSnap
 }
 
 /// Probes `agy usage --json` in a bounded subprocess (non-hot-path only).
-fn probe_agy_usage_cli(path_env: &OsStr, now_unix_secs: u64) -> Result<QuotaSnapshot, String> {
-    let agy_bin = which::which_in("agy", Some(path_env), ".")
-        .map_err(|_| "agy binary not found".to_string())?;
+fn probe_agy_usage_cli(path_env: &OsStr, now_unix_secs: u64) -> Option<QuotaSnapshot> {
+    let agy_bin = which::which_in("agy", Some(path_env), ".").ok()?;
     let mut cmd = Command::new(&agy_bin);
     cmd.args(["usage", "--json"]);
-    let out = run_command_stdout_bounded(&mut cmd, AGY_USAGE_TIMEOUT, AGY_USAGE_MAX_STDOUT_BYTES)
-        .map_err(|err| match err {
-        BoundedCommandError::TimedOut => "agy usage timed out".to_string(),
-        BoundedCommandError::Io(e) => format!("agy usage failed: {e}"),
-    })?;
-    if out.truncated {
-        return Err("agy usage output exceeded size cap".to_string());
+    let out =
+        run_command_stdout_bounded(&mut cmd, AGY_USAGE_TIMEOUT, AGY_USAGE_MAX_STDOUT_BYTES).ok()?;
+    if out.truncated || !out.status.is_some_and(|s| s.success()) {
+        return None;
     }
-    let Some(status) = out.status else {
-        return Err("agy usage did not exit cleanly".to_string());
-    };
-    if !status.success() {
-        return Err(match status.code() {
-            Some(2) => {
-                "agy usage unavailable (exit 2; API key mode or unauthenticated)".to_string()
-            }
-            _ => format!("agy usage failed ({status})"),
-        });
-    }
-    let parsed: Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid agy usage JSON: {e}"))?;
+    let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
     parse_agy_usage_json(&parsed, now_unix_secs)
-        .ok_or_else(|| "agy usage returned no active quota buckets".to_string())
 }
 
 struct ProbedEndpoint {
     snapshot: QuotaSnapshot,
     has_summary_buckets: bool,
     has_status: bool,
-    summary_error: Option<String>,
 }
 
 fn probe_hub_endpoint_detailed(
@@ -1046,7 +1015,6 @@ fn probe_hub_endpoint_detailed(
     match (summary_res, status_res) {
         (Err(e1), Err(_)) => Err(e1),
         (summary_res, status_res) => {
-            let summary_error = summary_res.as_ref().err().map(ToString::to_string);
             let has_status = status_res.is_ok();
             let (snapshot, has_summary_buckets) = parse_hub_quota_responses_detailed(
                 summary_res.ok().as_ref(),
@@ -1057,15 +1025,9 @@ fn probe_hub_endpoint_detailed(
                 snapshot,
                 has_summary_buckets,
                 has_status,
-                summary_error,
             })
         }
     }
-}
-
-/// Probes a single discovered [`HubEndpoint`] for `RetrieveUserQuotaSummary` and `GetUserStatus`.
-pub fn probe_hub_endpoint(endpoint: &HubEndpoint, now_unix_secs: u64) -> io::Result<QuotaSnapshot> {
-    probe_hub_endpoint_detailed(endpoint, now_unix_secs).map(|probed| probed.snapshot)
 }
 
 /// Loads a fresh (`< 10s`) cached live quota snapshot when available, otherwise opportunistically
@@ -1098,7 +1060,7 @@ pub(crate) fn fetch_or_load_quota_snapshot_with_probe<F>(
     run_agy_usage: F,
 ) -> Option<HubQuotaResult>
 where
-    F: FnOnce(&OsStr) -> Result<QuotaSnapshot, String>,
+    F: FnOnce(&OsStr) -> Option<QuotaSnapshot>,
 {
     let mut cached = cache_dir.and_then(|dir| load_quota_snapshot(dir).ok().flatten());
     if let Some(snap) = &mut cached {
@@ -1113,8 +1075,6 @@ where
         return cached.map(|snapshot| HubQuotaResult {
             snapshot,
             from_cache: true,
-            live_probe_attempted: false,
-            probe_error: None,
         });
     }
 
@@ -1142,13 +1102,10 @@ where
         HubQuotaResult {
             snapshot: merged,
             from_cache: false,
-            live_probe_attempted: true,
-            probe_error: None,
         }
     };
 
     let endpoints = discover_hub_endpoints(daemon_dirs);
-    let mut last_err: Option<String> = None;
     let mut account_snap: Option<QuotaSnapshot> = None;
 
     for endpoint in &endpoints {
@@ -1157,40 +1114,21 @@ where
                 let carry_acct = (!probed.has_status).then_some(account_snap).flatten();
                 return Some(finish_live(cached, carry_acct, probed.snapshot));
             }
-            Ok(probed) => {
-                last_err = Some(probed.summary_error.unwrap_or_else(|| {
-                    "RetrieveUserQuotaSummary returned no quota buckets".into()
-                }));
-                if probed.has_status && account_snap.is_none() {
-                    account_snap = Some(probed.snapshot);
-                }
+            Ok(probed) if probed.has_status && account_snap.is_none() => {
+                account_snap = Some(probed.snapshot);
             }
-            Err(e) => last_err = Some(e.to_string()),
+            Ok(_) | Err(_) => {}
         }
     }
 
-    let mut attempted = !endpoints.is_empty();
-    match usage_fallback {
-        AgyUsageFallback::Enabled {
-            path_env: Some(paths),
-        } => {
-            attempted = true;
-            match run_agy_usage(paths) {
-                Ok(incoming) => return Some(finish_live(cached, account_snap, incoming)),
-                Err(err) => last_err = Some(err),
-            }
+    if let AgyUsageFallback::Enabled {
+        path_env: Some(paths),
+    } = usage_fallback
+    {
+        if let Some(incoming) = run_agy_usage(paths) {
+            return Some(finish_live(cached, account_snap, incoming));
         }
-        AgyUsageFallback::SkippedNonConsumer(env_var) => {
-            last_err = Some(format!("skipped agy usage ({env_var} active)"));
-        }
-        AgyUsageFallback::Disabled | AgyUsageFallback::Enabled { path_env: None } => {}
     }
-
-    let probe_error = last_err.or_else(|| {
-        endpoints
-            .is_empty()
-            .then(|| "no active Hub daemon found".into())
-    });
 
     if let Some(acct) = account_snap {
         if let Some(mut prev) = cached {
@@ -1216,23 +1154,17 @@ where
             return Some(HubQuotaResult {
                 snapshot: prev,
                 from_cache: true,
-                live_probe_attempted: true,
-                probe_error,
             });
         }
         return Some(HubQuotaResult {
             snapshot: acct,
             from_cache: false,
-            live_probe_attempted: true,
-            probe_error,
         });
     }
 
     cached.map(|snapshot| HubQuotaResult {
         snapshot,
         from_cache: true,
-        live_probe_attempted: attempted,
-        probe_error,
     })
 }
 
@@ -1308,7 +1240,7 @@ mod tests {
             }
         });
 
-        let snap = parse_hub_quota_responses(Some(&summary), Some(&status_20x), now);
+        let snap = parse_hub_quota_responses_detailed(Some(&summary), Some(&status_20x), now).0;
         assert_eq!(snap.plan_tier.as_deref(), Some("Ultra"));
         assert_eq!(snap.ultra_tier_label.as_deref(), Some("20x"));
         assert_eq!(snap.display_plan_tier().as_deref(), Some("Ultra 20x"));
@@ -1353,7 +1285,8 @@ mod tests {
                 "planStatus": { "planInfo": { "planName": "Pro" } }
             }
         });
-        let snap_5x = parse_hub_quota_responses(None, Some(&status_no_credits), now + 60);
+        let snap_5x =
+            parse_hub_quota_responses_detailed(None, Some(&status_no_credits), now + 60).0;
         assert_eq!(snap_5x.display_plan_tier().as_deref(), Some("Ultra 5x"));
         assert_eq!(snap_5x.ai_credits, None);
 
@@ -1557,10 +1490,10 @@ mod tests {
             AgyUsageFallback::Enabled {
                 path_env: Some(OsStr::new("/fake/bin")),
             },
-            |_| Ok(parsed.clone()),
+            |_| Some(parsed.clone()),
         )
         .unwrap();
-        assert!(!res.from_cache && res.live_probe_attempted);
+        assert!(!res.from_cache);
         assert_eq!(res.snapshot.source, QuotaSource::AgyCli);
         assert_eq!(
             res.snapshot.display_plan_tier().as_deref(),
@@ -1570,7 +1503,7 @@ mod tests {
         assert_eq!(res.snapshot.ai_credits, Some(1200));
         assert_frac(&res.snapshot, "gemini-5h", 0.90);
 
-        // SkippedNonConsumer must not invoke the probe and falls back to cache with diagnostic message.
+        // SkippedNonConsumer must not invoke the probe and falls back to cache cleanly.
         let skipped = fetch_or_load_quota_snapshot_with_probe(
             &[],
             Some(cache.path()),
@@ -1581,10 +1514,6 @@ mod tests {
         )
         .unwrap();
         assert!(skipped.from_cache);
-        assert!(skipped
-            .probe_error
-            .as_deref()
-            .is_some_and(|e| e.contains("AGY_ADC_AUTH")));
     }
 
     #[test]
@@ -1599,7 +1528,7 @@ mod tests {
                 ]
             }}
         });
-        let snap_both = parse_hub_quota_responses(None, Some(&status_both), now);
+        let snap_both = parse_hub_quota_responses_detailed(None, Some(&status_both), now).0;
         assert_eq!(snap_both.ai_credits, Some(800));
         assert_amt(&snap_both, "google_one_ai", 800);
         assert_amt(&snap_both, "org_prepaid_credits", 45);
@@ -1610,14 +1539,14 @@ mod tests {
                 "availableCredits": [{"creditType": "ORGANIZATION_PREPAID_AI", "creditAmount": "0"}]
             }}
         });
-        let snap_org = parse_hub_quota_responses(None, Some(&status_org), now);
+        let snap_org = parse_hub_quota_responses_detailed(None, Some(&status_org), now).0;
         assert_eq!(snap_org.ai_credits, None);
         let summary = crate::agy::quota::view::summarize_quota_snapshot(&snap_org, now);
         assert_eq!(summary.credits.len(), 1);
         assert_eq!(summary.credits[0].remaining_amount, 0);
         assert_eq!(
             summary.credits[0].severity,
-            crate::agy::quota::CreditSeverity::Critical
+            crate::agy::quota::view::CreditSeverity::Critical
         );
     }
 
@@ -1646,8 +1575,7 @@ mod tests {
         assert_frac(&snap, "gemini-5h", 0.75);
 
         let err_bin = write_bin("bin_err", "#!/bin/sh\nexit 2\n");
-        let err = probe_agy_usage_cli(err_bin.as_os_str(), now).unwrap_err();
-        assert!(err.contains("exit 2"), "got: {err}");
+        assert!(probe_agy_usage_cli(err_bin.as_os_str(), now).is_none());
     }
 
     #[test]

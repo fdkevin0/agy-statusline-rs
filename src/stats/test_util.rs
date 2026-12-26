@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
@@ -50,15 +49,6 @@ pub(super) fn tsort(field: TurnSortField, dir: SortDir) -> TurnSort {
 
 pub(super) fn csort(field: ConversationSortField, dir: SortDir) -> ConversationSort {
     ConversationSort { field, dir }
-}
-
-pub(super) fn set_file_mtime(path: &Path, secs: u64) {
-    fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
-        .unwrap();
 }
 
 pub(super) fn seed_pricing_json(cache_dir: &Path, json: &str) -> PricingCatalog {
@@ -120,40 +110,6 @@ pub(super) fn retry_spec(error: &str, reason_code: u32, delay_secs: i64) -> Retr
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper mirrors GenBlobSpec fields"
-)]
-pub(super) fn build_gen_blob(
-    step_idx: Option<u64>,
-    model_enum: u64,
-    resp_model: &str,
-    disp_name: &str,
-    input_tok: u64,
-    cache_read_tok: u64,
-    output_tok: u64,
-    thinking_tok: u64,
-    dur_secs: u64,
-    ttft_ms: u64,
-    model_cost: Option<f32>,
-) -> Vec<u8> {
-    encode_gen_blob(GenBlobSpec {
-        step_indices: step_idx.into_iter().collect(),
-        model_enum,
-        resp_model: Some(resp_model).filter(|s| !s.is_empty()),
-        disp_name: Some(disp_name).filter(|s| !s.is_empty()),
-        model_cost,
-        input_tok,
-        output_tok,
-        cache_read_tok,
-        thinking_tok,
-        ttft_secs: (ttft_ms / 1_000) as i64,
-        ttft_nanos: ((ttft_ms % 1_000) * 1_000_000) as i64,
-        dur_secs: dur_secs as i64,
-        ..Default::default()
-    })
-}
-
 pub(super) fn touch_empty_dbs(cli_root: &Path, ids: &[&str]) {
     let conv_dir = cli_root.join("conversations");
     fs::create_dir_all(&conv_dir).unwrap();
@@ -162,10 +118,10 @@ pub(super) fn touch_empty_dbs(cli_root: &Path, ids: &[&str]) {
     }
 }
 
-pub(super) struct ConvDbBuilder(Connection);
+pub(crate) struct ConvDbBuilder(Connection);
 
 impl ConvDbBuilder {
-    pub(super) fn open(db_path: &Path) -> Self {
+    pub(crate) fn open(db_path: &Path) -> Self {
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let conn = Connection::open(db_path).unwrap();
         conn.execute_batch(
@@ -176,11 +132,11 @@ impl ConvDbBuilder {
         Self(conn)
     }
 
-    pub(super) fn open_in(cli_dir: &Path, uuid: &str) -> Self {
+    pub(crate) fn open_in(cli_dir: &Path, uuid: &str) -> Self {
         Self::open(&cli_dir.join("conversations").join(format!("{uuid}.db")))
     }
 
-    pub(super) fn gen_only(db_path: &Path) -> Self {
+    pub(crate) fn gen_only(db_path: &Path) -> Self {
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let conn = Connection::open(db_path).unwrap();
         conn.execute(
@@ -191,16 +147,16 @@ impl ConvDbBuilder {
         Self(conn)
     }
 
-    pub(super) fn gen_only_in(cli_dir: &Path, uuid: &str) -> Self {
+    pub(crate) fn gen_only_in(cli_dir: &Path, uuid: &str) -> Self {
         Self::gen_only(&cli_dir.join("conversations").join(format!("{uuid}.db")))
     }
 
-    pub(super) fn wal(self) -> Self {
+    pub(crate) fn wal(self) -> Self {
         self.0.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
         self
     }
 
-    pub(super) fn trajectory_meta(self, created_at: i64) -> Self {
+    pub(crate) fn trajectory_meta(self, created_at: i64) -> Self {
         self.0
             .execute(
                 "CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (data BLOB)",
@@ -216,7 +172,7 @@ impl ConvDbBuilder {
         self
     }
 
-    pub(super) fn step(self, idx: i64, created_at_secs: i64) -> Self {
+    pub(crate) fn step(self, idx: i64, created_at_secs: i64) -> Self {
         self.0
             .execute(
                 "INSERT INTO steps (idx, step_type, metadata) VALUES (?1, 0, ?2)",
@@ -226,7 +182,7 @@ impl ConvDbBuilder {
         self
     }
 
-    pub(super) fn step_spec(self, idx: i64, step_type: i64, spec: StepBlobSpec<'_>) -> Self {
+    pub(crate) fn step_spec(self, idx: i64, step_type: i64, spec: StepBlobSpec<'_>) -> Self {
         self.0
             .execute(
                 "INSERT INTO steps (idx, step_type, metadata) VALUES (?1, ?2, ?3)",
@@ -236,11 +192,11 @@ impl ConvDbBuilder {
         self
     }
 
-    pub(super) fn gen(self, idx: i64, spec: GenBlobSpec<'_>) -> Self {
+    pub(crate) fn gen(self, idx: i64, spec: GenBlobSpec<'_>) -> Self {
         self.gen_blob(idx, encode_gen_blob(spec))
     }
 
-    pub(super) fn gen_blob(self, idx: i64, blob: impl AsRef<[u8]>) -> Self {
+    pub(crate) fn gen_blob(self, idx: i64, blob: impl AsRef<[u8]>) -> Self {
         self.0
             .execute(
                 "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
@@ -250,14 +206,23 @@ impl ConvDbBuilder {
         self
     }
 
-    pub(super) fn cost_turn(self, idx: i64, model: &str, cost: Option<f32>) -> Self {
-        self.gen_blob(
+    pub(crate) fn cost_turn(self, idx: i64, model: &str, cost: Option<f32>) -> Self {
+        self.gen(
             idx,
-            build_gen_blob(None, 10, model, "", 100, 0, 50, 0, 1, 100, cost),
+            GenBlobSpec {
+                model_enum: 10,
+                resp_model: (!model.is_empty()).then_some(model),
+                model_cost: cost,
+                input_tok: 100,
+                output_tok: 50,
+                dur_secs: 1,
+                ttft_nanos: 100_000_000,
+                ..Default::default()
+            },
         )
     }
 
-    pub(super) fn into_conn(self) -> Connection {
+    pub(crate) fn into_conn(self) -> Connection {
         self.0
     }
 }

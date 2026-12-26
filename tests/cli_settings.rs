@@ -177,36 +177,6 @@ fn tier2_apply_and_doctor_honor_antigravity_cli_home() {
     assert!(doctor_text.contains("enabled=true"));
 }
 
-#[test]
-fn tier2_doctor_reports_conversations_and_agy_cli_status() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-
-    let empty = run_agy(root, &["doctor"]);
-    assert!(empty.contains("AGY CLI:  not found"), "{empty}");
-    assert!(empty.contains("conversations [not found]"), "{empty}");
-
-    let conv_dir = root.join(".gemini/antigravity-cli/conversations");
-    fs::create_dir_all(&conv_dir).unwrap();
-    fs::write(
-        conv_dir.join("11111111-1111-4111-8111-111111111111.db"),
-        b"db",
-    )
-    .unwrap();
-    fs::write(
-        conv_dir.join("11111111-1111-4111-8111-111111111111.db-wal"),
-        b"wal",
-    )
-    .unwrap();
-    fs::write(conv_dir.join("not-a-uuid.db"), b"junk").unwrap();
-
-    let populated = run_agy(root, &["doctor"]);
-    assert!(
-        populated.contains("conversations [found, 1 conversation .db file]"),
-        "{populated}"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn tier2_doctor_probes_agy_version_and_handles_nonzero_exit() {

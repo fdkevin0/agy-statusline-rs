@@ -16,10 +16,29 @@ use common::{
     ConvDbBuilder, TestGenSpec, TestRetrySpec,
 };
 
-fn run_git(home: &Path, empty_gitconfig: &Path, args: &[&str]) {
-    let out = Command::new("git")
+fn isolated_git_path(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let git_bin = which::which("git").unwrap();
+    #[cfg(unix)]
+    {
+        let bin_dir = root.join("git-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let link = bin_dir.join("git");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&git_bin, &link).unwrap();
+        (link, bin_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        let bin_dir = git_bin.parent().unwrap().to_path_buf();
+        (git_bin, bin_dir)
+    }
+}
+
+fn run_git(git_bin: &Path, bin_dir: &Path, home: &Path, empty_gitconfig: &Path, args: &[&str]) {
+    let out = Command::new(git_bin)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", bin_dir)
         .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", empty_gitconfig)
@@ -320,39 +339,29 @@ fn cost_widget_attributes_descendant_subagent_dbs_from_conversation_summaries() 
 #[test]
 fn live_git_cli_probe_extracts_branch_and_diff_stats() {
     let dir = tempfile::tempdir().unwrap();
+    let (git_bin, git_path_dir) = isolated_git_path(dir.path());
     let empty_gitconfig = dir.path().join("empty.gitconfig");
     fs::write(&empty_gitconfig, "").unwrap();
     let repo = dir.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     let repo_str = repo.to_str().unwrap();
 
-    run_git(dir.path(), &empty_gitconfig, &["init", repo_str]);
-    run_git(
-        dir.path(),
-        &empty_gitconfig,
-        &["-C", repo_str, "checkout", "-b", "feat-live"],
-    );
+    let git = |args: &[&str]| run_git(&git_bin, &git_path_dir, dir.path(), &empty_gitconfig, args);
+    git(&["init", repo_str]);
+    git(&["-C", repo_str, "checkout", "-b", "feat-live"]);
     fs::write(repo.join("notes.txt"), "line1\nline2\n").unwrap();
-    run_git(
-        dir.path(),
-        &empty_gitconfig,
-        &["-C", repo_str, "add", "notes.txt"],
-    );
-    run_git(
-        dir.path(),
-        &empty_gitconfig,
-        &[
-            "-C",
-            repo_str,
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "init",
-        ],
-    );
+    git(&["-C", repo_str, "add", "notes.txt"]);
+    git(&[
+        "-C",
+        repo_str,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+    ]);
     fs::write(repo.join("notes.txt"), "line1\nchanged\nadded_line\n").unwrap();
 
     let payload = serde_json::json!({
@@ -362,7 +371,7 @@ fn live_git_cli_probe_extracts_branch_and_diff_stats() {
     })
     .to_string();
     let mut child = isolated_agy_cmd(dir.path())
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", &git_path_dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
         .env("NO_COLOR", "1")

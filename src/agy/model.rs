@@ -159,15 +159,6 @@ pub(crate) fn split_sanitized_model_and_effort(cleaned: &str) -> (String, Option
     (cleaned.into(), None)
 }
 
-/// Splits a sanitized model label or kebab-case slug (`Gemini 4 Carbon (High)`,
-/// `gemini-3-5-flash-extra-high`, `claude-sonnet-5-5-medium-effort`,
-/// `claude-opus-4-6-high-thinking`) into `(base, effort)`.
-#[cfg(test)]
-pub(crate) fn split_model_and_effort(raw: &str) -> (String, Option<String>) {
-    let cleaned = sanitize_inline_text(raw);
-    split_sanitized_model_and_effort(&cleaned)
-}
-
 /// Returns `true` when `display_name` already encodes `effort` as a trailing parenthetical tag
 /// (including `(<effort> thinking)`) or trailing word suffix, accounting for `x`/`extra` aliases.
 pub(crate) fn display_includes_effort(display_name: &str, effort: &str) -> bool {
@@ -215,7 +206,7 @@ mod tests {
 
     fn sm(raw: &str, model: &str, eff: Option<&str>) {
         assert_eq!(
-            split_model_and_effort(raw),
+            split_sanitized_model_and_effort(&sanitize_inline_text(raw)),
             (model.into(), eff.map(Into::into))
         );
     }

@@ -20,8 +20,8 @@ use super::{
 };
 use crate::agy::quota::view::{classify_credit_severity, QuotaSeverity};
 use crate::stats::metric::{
-    format_grouped_u64, format_pct, format_usd_short, heatmap_level_f64, MetricValue, SortDir,
-    StatsMetric, UsageCounters,
+    format_pct, format_usd_short, heatmap_level_f64, MetricValue, SortDir, StatsMetric,
+    UsageCounters,
 };
 use crate::stats::query::{
     DailySort, HeatmapWeek, ModelScope, RangePreset, SourceFilter, StatsDataset, StatsQuery,
@@ -34,7 +34,9 @@ use crate::stats::render::{
 use crate::stats::{
     CreditSeverity, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
 };
-use crate::sys::fmt::{format_tokens_string as fmt_tok, sanitize_inline_text, truncate_to_width};
+use crate::sys::fmt::{
+    format_grouped_u64, format_tokens_string as fmt_tok, sanitize_inline_text, truncate_to_width,
+};
 
 const UNICODE_BAR_EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 

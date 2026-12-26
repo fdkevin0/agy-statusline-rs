@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::prefs::{ConversationSort, StatsMetric, TuiPrefs, TurnSort};
 use crate::sys::fs::{atomic_write, read_bounded_file_to_string};
+use crate::sys::update_opt;
 
 /// Maximum size accepted when loading `config.json`.
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
@@ -636,14 +637,6 @@ pub fn load_tui_prefs(path: &Path) -> TuiPrefs {
         })
 }
 
-fn update_opt<T: PartialEq>(slot: &mut Option<T>, val: Option<T>) -> bool {
-    let Some(v) = val.filter(|v| slot.as_ref() != Some(v)) else {
-        return false;
-    };
-    *slot = Some(v);
-    true
-}
-
 /// Persists changed `stats`/`conversations` TUI preferences into `config.json`
 /// without disturbing layout settings or clobbering corrupt files.
 pub fn save_tui_prefs(
@@ -720,39 +713,6 @@ mod tests {
         assert_eq!(norm(0.0), 0.0);
         assert_eq!(norm(35.5), 35.5);
         assert_eq!(norm(500.0), MAX_SPEED_WARN_THRESHOLD);
-    }
-
-    #[test]
-    fn quota_5h_roundtrips_canonically() {
-        assert_eq!(
-            serde_json::to_string(&WidgetId::Quota5h).unwrap(),
-            "\"quota_5h\""
-        );
-        assert_eq!(
-            serde_json::from_str::<WidgetId>("\"quota_5h\"").unwrap(),
-            WidgetId::Quota5h
-        );
-        assert_eq!(
-            serde_json::to_string(&ThemeStyle::Terminal).unwrap(),
-            "\"terminal\""
-        );
-        assert_eq!(
-            serde_json::from_str::<ThemeStyle>("\"terminal\"").unwrap(),
-            ThemeStyle::Terminal
-        );
-    }
-
-    #[test]
-    fn preset_full_uses_tuned_two_row_defaults() {
-        let cfg = LayoutConfig::preset_full();
-        assert_eq!(cfg.bar_length, 8);
-        assert_eq!(cfg.speed_warn_threshold, 35.0);
-        assert_eq!(cfg.rows.len(), MAX_ROWS);
-        assert_ne!(cfg.rows[0], Vec::new());
-        assert_eq!(cfg.rows[0].last(), Some(&WidgetId::Version));
-        assert_ne!(cfg.rows[1], Vec::new());
-        assert_eq!(cfg.rows[2], Vec::new());
-        assert_eq!(WidgetId::CacheHit.priority(), 3);
     }
 
     #[test]

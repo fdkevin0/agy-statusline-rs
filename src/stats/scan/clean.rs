@@ -13,6 +13,7 @@ use super::{discover_sqlite_db_targets, format_local_minute};
 use crate::agy::db::{
     inspect_ready_sqlite_db, read_db_with_seqlock, sidecar_path, DbFileFingerprint,
 };
+use crate::stats::write_pretty_json;
 use crate::sys::fs::{is_real_dir, safe_regular_metadata, BoundedReadError};
 use crate::sys::time::TimeZoneSpec;
 
@@ -427,12 +428,6 @@ pub fn run_clean_empty_conversations_command<R: BufRead, W: Write>(
     )
 }
 
-fn write_json_report<W: Write>(report: &CleanEmptyReport, out: &mut W) -> io::Result<()> {
-    let json = serde_json::to_string_pretty(report)
-        .map_err(|e| io::Error::other(format!("failed to serialize JSON: {e}")))?;
-    writeln!(out, "{json}")
-}
-
 fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
     roots: &[(&'static str, PathBuf)],
     cache_dir: Option<&Path>,
@@ -446,7 +441,7 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
 
     if report.matched == 0 {
         return if opts.json {
-            write_json_report(&report, out)
+            write_pretty_json(&report, "clean-empty", out)
         } else {
             writeln!(out, "No empty conversations found.")
         };
@@ -454,7 +449,7 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
 
     if opts.mode == CleanEmptyMode::DryRun {
         return if opts.json {
-            write_json_report(&report, out)
+            write_pretty_json(&report, "clean-empty", out)
         } else {
             write_preview_table(&report, out)?;
             writeln!(out, "Dry run: no files were modified.")
@@ -495,7 +490,7 @@ fn run_clean_empty_conversations_command_with_tz<R: BufRead, W: Write>(
     report.reclaimed_bytes = actual_reclaimed;
 
     if opts.json {
-        return write_json_report(&report, out);
+        return write_pretty_json(&report, "clean-empty", out);
     }
     write!(
         out,
@@ -521,23 +516,12 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::stats::test_util::SummariesDbBuilder;
+    use crate::stats::test_util::{ConvDbBuilder, SummariesDbBuilder};
 
     fn create_conv_db(conv_dir: &Path, id: &str, steps_rows: i64) {
-        let conn = Connection::open(conv_dir.join(format!("{id}.db"))).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE trajectory_meta (k TEXT, v TEXT);
-             INSERT INTO trajectory_meta VALUES ('id', 'x');
-             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
+        let mut db = ConvDbBuilder::open(&conv_dir.join(format!("{id}.db")));
         for i in 0..steps_rows {
-            conn.execute(
-                "INSERT INTO steps (idx, step_type, metadata) VALUES (?1, 1, X'01')",
-                [i],
-            )
-            .unwrap();
+            db = db.step(i, 1_795_000_000 + i);
         }
     }
 

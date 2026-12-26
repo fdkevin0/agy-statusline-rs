@@ -305,19 +305,20 @@ fn run_git_diff_bounded(dir: &Path, timeout: Duration) -> Option<(u64, u64)> {
 }
 
 #[cfg(test)]
+pub(crate) struct NoopGit;
+
+#[cfg(test)]
+impl GitProbe for NoopGit {
+    fn probe(&self, _dir: &Path, _include_diff: bool) -> GitInfo {
+        GitInfo::default()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::fs::set_file_mtime as set_mtime;
     use std::cell::Cell;
-    use std::time::UNIX_EPOCH;
-
-    fn set_mtime(path: &Path, unix_secs: u64) {
-        fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(unix_secs))
-            .unwrap();
-    }
 
     fn setup_git_cache_env() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

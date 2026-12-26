@@ -3,10 +3,14 @@ use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 use super::*;
+use crate::agy::quota::view::{
+    test_bucket_credits as bucket_credits, test_bucket_pct as bucket_pct,
+    test_quota_map as quota_map,
+};
 use crate::config::layout::{GlyphMode, ThemeStyle, VisualStyle};
 use crate::statusline::{
     sample_preview_payload, AgentInfo, BattleInfo, ContextWindow, CostInfo, CurrentUsage,
-    ModelInfo, QuotaBucket, SandboxInfo, SubagentInfo, VcsInfo, VimInfo, WorkspaceInfo,
+    ModelInfo, SandboxInfo, SubagentInfo, VcsInfo, VimInfo, WorkspaceInfo,
 };
 
 fn render(
@@ -81,29 +85,6 @@ fn render_widget(widget: WidgetId, payload: &StatuslinePayload, smart_hide: bool
         GlyphMode::Unicode,
         smart_hide,
     )
-}
-
-fn bucket_pct(frac: f64, reset_secs: i64) -> QuotaBucket {
-    QuotaBucket {
-        remaining_fraction: Some(frac),
-        reset_in_seconds: Some(reset_secs),
-        ..Default::default()
-    }
-}
-
-fn bucket_credits(amt: i64, reset_secs: Option<i64>) -> QuotaBucket {
-    QuotaBucket {
-        remaining_amount: Some(amt),
-        reset_in_seconds: reset_secs,
-        ..Default::default()
-    }
-}
-
-fn quota_map<const N: usize>(entries: [(&str, QuotaBucket); N]) -> BTreeMap<String, QuotaBucket> {
-    entries
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect()
 }
 
 fn model_info(id: Option<&str>, display: Option<&str>, effort: Option<&str>) -> ModelInfo {
@@ -755,6 +736,175 @@ fn stage4_abbreviates_models_while_preserving_ctx_pct() {
     assert!(out_claude.contains("75 tok/s"));
     assert!(out_claude.contains("~$0.42"));
     assert!(visible_line_width(&out_claude) <= 55);
+}
+
+#[test]
+fn optional_widgets_enforce_confirm_override_version_prefix_sandbox_net_and_smart_hide() {
+    let empty = StatuslinePayload::default();
+    let empty_meta = ConversationMetrics::default();
+
+    // Confirm overrides idle state; false reverts to READY.
+    let pending = StatuslinePayload {
+        agent_state: Some("idle".into()),
+        tool_confirmation_pending: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        render_widget(WidgetId::State, &pending, true),
+        "◎ CONFIRM\n"
+    );
+    assert_eq!(
+        render_widget(
+            WidgetId::State,
+            &StatuslinePayload {
+                tool_confirmation_pending: Some(false),
+                ..pending
+            },
+            true
+        ),
+        "● READY\n"
+    );
+
+    // Version normalizes optional leading 'v' and omits blank strings even when smart_hide=false.
+    let ver = |v: &str| StatuslinePayload {
+        version: Some(v.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        render_widget(WidgetId::Version, &ver("1.5.11"), true),
+        "v1.5.11\n"
+    );
+    assert_eq!(
+        render_widget(WidgetId::Version, &ver(" v1.5.11 "), true),
+        "v1.5.11\n"
+    );
+    assert_eq!(render_widget(WidgetId::Version, &ver("  "), false), "");
+
+    // Sandbox allow_network + smart_hide toggling.
+    let sb = |enabled, allow_network| StatuslinePayload {
+        sandbox: Some(SandboxInfo {
+            enabled: Some(enabled),
+            allow_network,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        render_widget(WidgetId::Sandbox, &sb(true, Some(true)), true),
+        "sandbox ON+net\n"
+    );
+    assert_eq!(
+        render_widget(WidgetId::Sandbox, &sb(true, Some(false)), true),
+        "sandbox ON\n"
+    );
+    assert_eq!(
+        render_widget(WidgetId::Sandbox, &sb(false, Some(true)), true),
+        ""
+    );
+    assert_eq!(
+        render_widget(WidgetId::Sandbox, &sb(false, Some(true)), false),
+        "sandbox off\n"
+    );
+
+    // Smart-hide & active rendering for Thinking, Queue, Vim, Battle, and ASCII CacheRead prefix.
+    let think_meta = ConversationMetrics {
+        thinking_tokens: Some(4_200),
+        ..Default::default()
+    };
+    assert_eq!(
+        render_single(
+            WidgetId::Thinking,
+            &empty,
+            &think_meta,
+            GlyphMode::Unicode,
+            true
+        ),
+        "◆ think 4.2K\n"
+    );
+    assert_eq!(
+        render_single(
+            WidgetId::Thinking,
+            &empty,
+            &empty_meta,
+            GlyphMode::Unicode,
+            true
+        ),
+        ""
+    );
+    assert_eq!(
+        render_widget(
+            WidgetId::Queue,
+            &StatuslinePayload {
+                pending_input_count: Some(0),
+                ..Default::default()
+            },
+            true
+        ),
+        ""
+    );
+    assert_eq!(
+        render_widget(
+            WidgetId::Queue,
+            &StatuslinePayload {
+                pending_input_count: Some(3),
+                ..Default::default()
+            },
+            true
+        ),
+        "queue 3\n"
+    );
+    assert_eq!(
+        render_widget(
+            WidgetId::Vim,
+            &StatuslinePayload {
+                vim: Some(VimInfo {
+                    mode: Some(" normal ".into())
+                }),
+                ..Default::default()
+            },
+            true
+        ),
+        "vim NORMAL\n"
+    );
+    assert_eq!(
+        render_widget(
+            WidgetId::Battle,
+            &StatuslinePayload {
+                battle: Some(BattleInfo {
+                    status: Some("active".into()),
+                    focused_arm: Some(2)
+                }),
+                ..Default::default()
+            },
+            true
+        ),
+        "battle ACTIVE #2\n"
+    );
+    assert_eq!(
+        render_widget(
+            WidgetId::Battle,
+            &StatuslinePayload {
+                battle: Some(BattleInfo {
+                    status: Some("tie".into()),
+                    focused_arm: None
+                }),
+                ..Default::default()
+            },
+            true
+        ),
+        "battle TIE\n"
+    );
+
+    let mut ascii = mono_cfg(&[WidgetId::CacheRead, WidgetId::Quota5h]);
+    ascii.glyph_mode = GlyphMode::Ascii;
+    let cr_payload = StatuslinePayload {
+        context_window: Some(ctx_usage(200, 800)),
+        quota: Some(quota_map([("gemini-5h", bucket_pct(0.80, 3_600))])),
+        ..Default::default()
+    };
+    assert_eq!(
+        render_default(&cr_payload, &ascii),
+        "cr: 800 * 5h 80% r:1h\n"
+    );
 }
 
 #[path = "tests_widgets.rs"]

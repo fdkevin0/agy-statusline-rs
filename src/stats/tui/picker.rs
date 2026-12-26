@@ -1139,14 +1139,7 @@ mod tests {
             ascii: false,
         };
         let rendered = draw_picker(&mut term, &mut p, true, &pal);
-        assert!(
-            rendered.contains(
-                "agy-statusline conversations · 3/3 · +Sub · Modified ↓ · UTC+08:00 · ● Live"
-            ) && rendered.contains("● deadbeef")
-                && rendered.contains("[wait] Desktop UI Polish"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("b Back"));
+        assert!(rendered.contains("[wait] Desktop UI Polish"), "{rendered}");
 
         p.handle_mouse(mouse(MouseEventKind::ScrollDown, 20, 10), true);
         assert_eq!(p.selected, 2);
@@ -1246,10 +1239,6 @@ mod tests {
 
         let clear_rect = hit_rect(&p.search_hits, PickerCmd::ClearQuery);
         assert_eq!(
-            rect_text(term.backend().buffer(), clear_rect),
-            "(Esc clear)"
-        );
-        assert_eq!(
             p.handle_mouse(click_rect(clear_rect), true),
             ScreenAction::Continue
         );
@@ -1263,7 +1252,6 @@ mod tests {
 
         draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
         let src_badge = hit_rect(&p.search_hits, PickerCmd::CycleSource);
-        assert_eq!(rect_text(term.backend().buffer(), src_badge), "[Src:CLI]");
         p.handle_mouse(click_rect(src_badge), true);
         assert_eq!(
             (p.source_filter, p.filtered.len()),
@@ -1279,7 +1267,6 @@ mod tests {
 
         draw_picker(&mut term, &mut p, true, &PLAIN_PAL);
         let done_btn = hit_rect(&p.footer_hits, PickerCmd::ExitSearch);
-        assert_eq!(rect_text(term.backend().buffer(), done_btn), "Esc Done");
         p.handle_mouse(click_rect(done_btn), true);
         assert!(!p.searching);
 

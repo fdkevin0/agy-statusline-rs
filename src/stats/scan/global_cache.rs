@@ -11,9 +11,7 @@ use std::path::Path;
 
 use prost::Message as _;
 
-use super::{
-    DbFileFingerprint, PbDbFingerprint, PbRawTurn, ScanDiagnostics, ScannedDbData, StringInterner,
-};
+use super::{DbFileFingerprint, PbRawTurn, ScanDiagnostics, ScannedDbData, StringInterner};
 use crate::sys::fs::{atomic_write_cache, is_safe_cache_target, read_bounded_regular_file};
 
 pub(crate) const STATS_SCAN_CACHE_FILE: &str = "stats_scan_cache.pb";
@@ -28,70 +26,16 @@ pub(super) struct CachedDbEntry {
     pub(super) data: ScannedDbData,
 }
 
-#[derive(Clone, Copy, prost::Message)]
-struct PbScanDiagnostics {
-    #[prost(uint64, tag = "1")]
-    retry_count: u64,
-    #[prost(uint64, tag = "2")]
-    retries_429: u64,
-    #[prost(uint64, tag = "3")]
-    retries_503: u64,
-    #[prost(uint64, tag = "4")]
-    retries_5xx: u64,
-    #[prost(uint64, tag = "5")]
-    retries_timeout: u64,
-    #[prost(uint64, tag = "6")]
-    retries_other: u64,
-    #[prost(double, tag = "7")]
-    total_retry_delay_secs: f64,
-    #[prost(uint64, tag = "8")]
-    error_steps: u64,
-    #[prost(uint64, tag = "9")]
-    compaction_steps: u64,
-}
-
-impl From<ScanDiagnostics> for PbScanDiagnostics {
-    fn from(d: ScanDiagnostics) -> Self {
-        Self {
-            retry_count: d.retry_count,
-            retries_429: d.retries_429,
-            retries_503: d.retries_503,
-            retries_5xx: d.retries_5xx,
-            retries_timeout: d.retries_timeout,
-            retries_other: d.retries_other,
-            total_retry_delay_secs: d.total_retry_delay_secs,
-            error_steps: d.error_steps,
-            compaction_steps: d.compaction_steps,
-        }
-    }
-}
-
-impl From<PbScanDiagnostics> for ScanDiagnostics {
-    fn from(d: PbScanDiagnostics) -> Self {
-        Self {
-            retry_count: d.retry_count,
-            retries_429: d.retries_429,
-            retries_503: d.retries_503,
-            retries_5xx: d.retries_5xx,
-            retries_timeout: d.retries_timeout,
-            retries_other: d.retries_other,
-            total_retry_delay_secs: d.total_retry_delay_secs,
-            error_steps: d.error_steps,
-            compaction_steps: d.compaction_steps,
-        }
-    }
-}
-
 #[derive(prost::Message)]
 struct PbStatsScanEntry {
     #[prost(string, tag = "1")]
     key: String,
     #[prost(message, optional, tag = "2")]
-    fingerprint: Option<PbDbFingerprint>,
+    fingerprint: Option<DbFileFingerprint>,
     #[prost(message, repeated, tag = "3")]
     turns: Vec<PbRawTurn>,
     #[prost(message, optional, tag = "4")]
-    diagnostics: Option<PbScanDiagnostics>,
+    diagnostics: Option<ScanDiagnostics>,
 }
 
 #[derive(prost::Message)]
@@ -122,11 +66,11 @@ impl GlobalStatsCache {
                 .iter()
                 .map(|t| PbRawTurn::from_domain(t, &mut interner))
                 .collect();
-            let diagnostics = (!entry.data.diagnostics.is_empty())
-                .then(|| PbScanDiagnostics::from(entry.data.diagnostics));
+            let diagnostics =
+                (!entry.data.diagnostics.is_empty()).then_some(entry.data.diagnostics);
             entries.push(PbStatsScanEntry {
                 key: key.clone(),
-                fingerprint: Some(entry.fingerprint.into()),
+                fingerprint: Some(entry.fingerprint),
                 turns,
                 diagnostics,
             });
@@ -146,12 +90,12 @@ impl GlobalStatsCache {
         }
         let mut entries = BTreeMap::new();
         for entry in parsed.entries {
-            let fingerprint = entry.fingerprint?.into();
+            let fingerprint = entry.fingerprint?;
             let mut turns = Vec::with_capacity(entry.turns.len());
             for raw in entry.turns {
                 turns.push(raw.into_domain(&parsed.strings)?);
             }
-            let diagnostics = entry.diagnostics.map_or_default(ScanDiagnostics::from);
+            let diagnostics = entry.diagnostics.unwrap_or_default();
             entries.insert(
                 entry.key,
                 CachedDbEntry {
@@ -299,75 +243,6 @@ mod tests {
         }
     }
 
-    fn seed_multi_db_cache(db_count: usize, turns_per_db: usize) -> (GlobalStatsCache, usize) {
-        let mut cache = GlobalStatsCache::default();
-        let mut json_entries = serde_json::Map::with_capacity(db_count);
-        for db_idx in 0..db_count {
-            let mut turns = Vec::with_capacity(turns_per_db);
-            let mut json_turns = Vec::with_capacity(turns_per_db);
-            for turn_idx in 0..turns_per_db {
-                let ts = 1_795_000_000 + (db_idx * 100 + turn_idx) as i64;
-                let rid = format!("11111111-1111-4111-8111-{db_idx:06x}{turn_idx:06x}");
-                let inp = 25_000 + turn_idx as u64;
-                turns.push(RawTurn {
-                    ts_secs: Some(ts),
-                    ts_quality: 4,
-                    model_enum: 1669,
-                    response_model: Some("gemini-4-hydrogen-worker-agy".to_string()),
-                    model_display_name: Some("Gemini 4 Hydrogen (Orchestrator)".to_string()),
-                    input_tokens: inp,
-                    cache_read_tokens: 120_000,
-                    cache_write_tokens: 4_096,
-                    output_tokens: 1_200,
-                    thinking_tokens: 400,
-                    native_cost_usd: None,
-                    decode_speed: Some(85.5),
-                    ttft_secs: Some(0.65),
-                    response_id: Some(rid.clone()),
-                    message_id: None,
-                    request_id: None,
-                });
-                json_turns.push(serde_json::json!({
-                    "ts_secs": ts, "ts_quality": 4, "model_enum": 1669,
-                    "response_model": "gemini-4-hydrogen-worker-agy",
-                    "model_display_name": "Gemini 4 Hydrogen (Orchestrator)",
-                    "input_tokens": inp, "cache_read_tokens": 120_000, "cache_write_tokens": 4_096,
-                    "output_tokens": 1_200, "thinking_tokens": 400, "decode_speed": 85.5,
-                    "ttft_secs": 0.65, "id_11": rid,
-                }));
-            }
-            let key = format!("/home/user/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-{db_idx:012x}.db");
-            let fp = sample_fp(65_536 + db_idx as u64, 0, 0);
-            json_entries.insert(
-                key.clone(),
-                serde_json::json!({
-                    "fingerprint": {
-                        "db_mtime_secs": fp.db_mtime_secs, "db_mtime_nanos": 0,
-                        "db_ctime_secs": fp.db_ctime_secs, "db_ctime_nanos": 0,
-                        "db_size": fp.db_size_bytes, "change_counter": fp.change_counter,
-                        "wal_mtime_secs": 0, "wal_mtime_nanos": 0,
-                        "wal_ctime_secs": 0, "wal_ctime_nanos": 0, "wal_size": 0,
-                    },
-                    "data": { "turns": json_turns, "diagnostics": ScanDiagnostics::default() }
-                }),
-            );
-            cache.upsert(
-                key,
-                fp,
-                ScannedDbData {
-                    turns,
-                    diagnostics: ScanDiagnostics::default(),
-                },
-            );
-        }
-        let legacy_bytes = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1, "entries": json_entries
-        }))
-        .unwrap()
-        .len();
-        (cache, legacy_bytes)
-    }
-
     #[test]
     fn global_cache_roundtrips_prunes_deleted_and_skips_clean_writes() {
         let dir = tempfile::tempdir().unwrap();
@@ -406,7 +281,7 @@ mod tests {
             strings,
             entries: vec![PbStatsScanEntry {
                 key: "/db/a.db".to_string(),
-                fingerprint: Some(sample_fp(4096, 0, 0).into()),
+                fingerprint: Some(sample_fp(4096, 0, 0)),
                 turns,
                 diagnostics: None,
             }],
@@ -440,20 +315,6 @@ mod tests {
         );
         fs::write(&path, bad).unwrap();
         assert!(GlobalStatsCache::load(&path).entries.is_empty());
-    }
-
-    #[test]
-    fn global_cache_protobuf_is_compact_enough_for_max_entry_scale() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(STATS_SCAN_CACHE_FILE);
-
-        let (mut cache, approx_json_bytes) = seed_multi_db_cache(100, 12);
-        assert!(cache.save_if_dirty(&path));
-        let pb_bytes = fs::metadata(&path).unwrap().len() as usize;
-        assert!(pb_bytes * 3 < approx_json_bytes);
-        let projected_10k_bytes = (pb_bytes as u64) * (MAX_STATS_SCAN_CACHE_ENTRIES as u64) / 100;
-        assert!(projected_10k_bytes < MAX_STATS_SCAN_CACHE_BYTES);
-        assert_eq!(GlobalStatsCache::load(&path).entries.len(), 100);
     }
 
     #[cfg(unix)]

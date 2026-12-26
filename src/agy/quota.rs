@@ -2,8 +2,6 @@
 
 pub(crate) mod view;
 
-pub use view::CreditSeverity;
-
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
@@ -16,6 +14,7 @@ use crate::sys::fs::{
     atomic_write_cache, is_safe_cache_target, read_bounded_regular_file, BoundedReadError,
 };
 use crate::sys::time::parse_rfc3339_unix_secs;
+use crate::sys::update_opt;
 
 /// Rolling rate-limit bucket from AGY `quota`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -514,16 +513,6 @@ impl QuotaSnapshot {
                 })
         })
     }
-}
-
-fn update_opt<T: PartialEq>(slot: &mut Option<T>, incoming: Option<T>) -> bool {
-    if let Some(val) = incoming {
-        if slot.as_ref() != Some(&val) {
-            *slot = Some(val);
-            return true;
-        }
-    }
-    false
 }
 
 fn opt_differs<T>(a: Option<T>, b: Option<T>, differs: impl FnOnce(T, T) -> bool) -> bool {

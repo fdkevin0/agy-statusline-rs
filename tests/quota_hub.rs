@@ -201,6 +201,29 @@ fn write_hub_file(daemon_dir: &Path, filename: &str, port: u16, csrf: &str) {
     fs::write(daemon_dir.join(filename), payload).unwrap();
 }
 
+fn write_primary_hub_file(daemon_dir: &Path, port: u16, csrf: &str) {
+    write_hub_file(daemon_dir, "cli-server.json", port, csrf);
+    let pri_path = daemon_dir.join("cli-server.json");
+    let mtime = fs::metadata(&pri_path).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&pri_path)
+        .unwrap()
+        .set_modified(mtime + std::time::Duration::from_secs(10))
+        .unwrap();
+}
+
+fn weekly_summary_route(bucket: &serde_json::Value) -> RouteReply {
+    RouteReply::json(
+        200,
+        false,
+        serde_json::json!({
+            "response": { "groups": [{ "displayName": "Gemini Models", "buckets": [bucket] }] }
+        })
+        .to_string(),
+    )
+}
+
 fn sample_quota_routes(chunked_summary: bool) -> BTreeMap<String, RouteReply> {
     let summary = serde_json::json!({
         "response": {
@@ -282,8 +305,6 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
     )
     .unwrap();
     assert!(!first.from_cache);
-    assert!(first.live_probe_attempted);
-    assert_eq!(first.probe_error, None);
     assert_eq!(server.request_count(), 2);
     assert_eq!(
         server.methods_seen(),
@@ -324,8 +345,13 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
     )
     .unwrap();
     assert!(cached_hit.from_cache);
-    assert!(!cached_hit.live_probe_attempted);
     assert_eq!(server.request_count(), 2);
+
+    // Bad CSRF token is rejected with HTTP 403 before normal flow proceeds.
+    let bad_err =
+        call_loopback_rpc(server.port(), "wrong-token", "GetUserStatus", "{}").unwrap_err();
+    assert!(bad_err.to_string().contains("HTTP 403"));
+    assert_eq!(server.request_count(), 3);
 
     // Shut down server and advance past TTL -> falls back to cached snapshot cleanly.
     server.stop();
@@ -338,26 +364,7 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
     )
     .unwrap();
     assert!(fallback.from_cache);
-    assert!(fallback.live_probe_attempted);
-    assert!(fallback.probe_error.is_some());
     assert_eq!(fallback.snapshot.ai_credits, Some(480));
-}
-
-#[test]
-fn tier2_loopback_hub_rpc_rejects_bad_csrf_and_accepts_valid_token() {
-    let server = LoopbackHubServer::start("expected-token", sample_quota_routes(false));
-
-    let bad_err =
-        call_loopback_rpc(server.port(), "wrong-token", "GetUserStatus", "{}").unwrap_err();
-    assert!(bad_err.to_string().contains("HTTP 403"));
-
-    let ok_val = call_loopback_rpc(server.port(), "expected-token", "GetUserStatus", "{}").unwrap();
-    assert_eq!(
-        ok_val["userStatus"]["email"].as_str(),
-        Some("alice@example.com")
-    );
-    assert_eq!(server.request_count(), 2);
-    server.stop();
 }
 
 #[test]
@@ -463,23 +470,11 @@ fn tier2_status_only_hub_does_not_short_circuit_secondary_quota_endpoint() {
     let summary_only_routes = BTreeMap::from([
         (
             "RetrieveUserQuotaSummary".to_owned(),
-            RouteReply::json(
-                200,
-                false,
-                serde_json::json!({
-                    "response": {
-                        "groups": [{
-                            "displayName": "Gemini Models",
-                            "buckets": [{
-                                "bucketId": "gemini-weekly",
-                                "remainingFraction": 0.46,
-                                "resetTime": "2099-12-01T00:00:00Z"
-                            }]
-                        }]
-                    }
-                })
-                .to_string(),
-            ),
+            weekly_summary_route(&serde_json::json!({
+                "bucketId": "gemini-weekly",
+                "remainingFraction": 0.46,
+                "resetTime": "2099-12-01T00:00:00Z"
+            })),
         ),
         (
             "GetUserStatus".to_owned(),
@@ -495,16 +490,7 @@ fn tier2_status_only_hub_does_not_short_circuit_secondary_quota_endpoint() {
         secondary.port(),
         "sec-csrf",
     );
-    write_hub_file(&daemon_dir, "cli-server.json", primary.port(), "pri-csrf");
-    // Ensure primary sorts strictly newer than secondary via mtime.
-    let pri_path = daemon_dir.join("cli-server.json");
-    let mtime = fs::metadata(&pri_path).unwrap().modified().unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&pri_path)
-        .unwrap()
-        .set_modified(mtime + std::time::Duration::from_secs(10))
-        .unwrap();
+    write_primary_hub_file(&daemon_dir, primary.port(), "pri-csrf");
 
     let res = fetch_or_load_quota_snapshot_with(
         &[daemon_dir],
@@ -515,7 +501,6 @@ fn tier2_status_only_hub_does_not_short_circuit_secondary_quota_endpoint() {
     )
     .unwrap();
     assert!(!res.from_cache);
-    assert_eq!(res.probe_error, None);
     assert_eq!(
         res.snapshot.display_plan_tier().as_deref(),
         Some("Ultra 20x")
@@ -629,43 +614,19 @@ fn tier2_status_only_fallback_syncs_credit_buckets_and_expired_summary_falls_thr
     // 2) All-expired RetrieveUserQuotaSummary falls through to secondary Hub endpoint.
     let expired_primary_routes = BTreeMap::from([(
         "RetrieveUserQuotaSummary".to_owned(),
-        RouteReply::json(
-            200,
-            false,
-            serde_json::json!({
-                "response": {
-                    "groups": [{
-                        "displayName": "Gemini Models",
-                        "buckets": [{
-                            "bucketId": "gemini-weekly",
-                            "disabled": true,
-                            "resetTime": "2020-01-01T00:00:00Z"
-                        }]
-                    }]
-                }
-            })
-            .to_string(),
-        ),
+        weekly_summary_route(&serde_json::json!({
+            "bucketId": "gemini-weekly",
+            "disabled": true,
+            "resetTime": "2020-01-01T00:00:00Z"
+        })),
     )]);
     let fresh_secondary_routes = BTreeMap::from([(
         "RetrieveUserQuotaSummary".to_owned(),
-        RouteReply::json(
-            200,
-            false,
-            serde_json::json!({
-                "response": {
-                    "groups": [{
-                        "displayName": "Gemini Models",
-                        "buckets": [{
-                            "bucketId": "gemini-weekly",
-                            "remainingFraction": 0.62,
-                            "resetTime": "2099-12-01T00:00:00Z"
-                        }]
-                    }]
-                }
-            })
-            .to_string(),
-        ),
+        weekly_summary_route(&serde_json::json!({
+            "bucketId": "gemini-weekly",
+            "remainingFraction": 0.62,
+            "resetTime": "2099-12-01T00:00:00Z"
+        })),
     )]);
 
     let secondary = LoopbackHubServer::start("sec2-csrf", fresh_secondary_routes);
@@ -676,15 +637,7 @@ fn tier2_status_only_fallback_syncs_credit_buckets_and_expired_summary_falls_thr
         secondary.port(),
         "sec2-csrf",
     );
-    write_hub_file(&daemon_dir, "cli-server.json", primary.port(), "pri2-csrf");
-    let pri_path = daemon_dir.join("cli-server.json");
-    let mtime = fs::metadata(&pri_path).unwrap().modified().unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&pri_path)
-        .unwrap()
-        .set_modified(mtime + std::time::Duration::from_secs(10))
-        .unwrap();
+    write_primary_hub_file(&daemon_dir, primary.port(), "pri2-csrf");
 
     let live = fetch_or_load_quota_snapshot_with(
         &[daemon_dir],

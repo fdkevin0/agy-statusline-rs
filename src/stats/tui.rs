@@ -26,14 +26,13 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::metric::{format_pct, ConversationSort, SortDir, StatsMetric, TuiPrefs, TurnSort};
-use super::pricing::PricingCatalog;
+use super::pricing::{PricingCatalog, SyncMode};
 use super::scan::{
     collect_conversation_stats_report, conversation_watch_fingerprint,
     conversations_list_fingerprint, list_conversations, ConversationWatchFingerprint,
 };
 use super::{
-    load_pricing_blocking, ConversationListItem, ConversationStatsReport, ConversationsViewOptions,
-    PeriodSummary,
+    ConversationListItem, ConversationStatsReport, ConversationsViewOptions, PeriodSummary,
 };
 use crate::sys::clipboard::{copy_to_clipboard, ClipboardOutcome};
 use crate::sys::fmt::format_tokens_string as fmt_tok;
@@ -1113,7 +1112,9 @@ fn ensure_pricing_in<'a>(
     cache_dir: Option<&Path>,
 ) -> &'a PricingCatalog {
     let now = crate::sys::time::unix_now_secs();
-    slot.get_or_insert_with(|| load_pricing_blocking(cache_dir, now))
+    slot.get_or_insert_with(|| {
+        PricingCatalog::load_effective_in(cache_dir, SyncMode::BlockingIfStale, now)
+    })
 }
 
 fn update_pref<T: Copy + PartialEq>(slot: &mut T, next: Option<T>) -> Option<T> {
@@ -1669,7 +1670,11 @@ where
         |app, tz| {
             // Load synchronously before entering alternate screen so invalid/missing IDs
             // return a clean stderr error without flashing the terminal.
-            let pricing = load_pricing_blocking(opts.cache_dir, opts.now_unix_secs);
+            let pricing = PricingCatalog::load_effective_in(
+                opts.cache_dir,
+                SyncMode::BlockingIfStale,
+                opts.now_unix_secs,
+            );
             let report = collect_conversation_stats_report(
                 &app.roots,
                 conversation_query,
@@ -1710,7 +1715,11 @@ where
         on_prefs_change,
         Screen::Conversations,
         |app, tz| {
-            let pricing = load_pricing_blocking(opts.cache_dir, opts.now_unix_secs);
+            let pricing = PricingCatalog::load_effective_in(
+                opts.cache_dir,
+                SyncMode::BlockingIfStale,
+                opts.now_unix_secs,
+            );
             let items = list_conversations(&app.roots, tz, opts.cache_dir, &pricing);
             app.current_dir = view.current_dir.map(Path::to_path_buf);
             app.pricing = Some(pricing);
@@ -1728,11 +1737,9 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
-    use crate::agy::protobuf::encode_step_meta_blob;
+    use crate::agy::protobuf::{encode_gen_blob, encode_step_meta_blob, GenBlobSpec};
     use crate::stats::metric::{ConversationSortField, SortDir, TurnSortField};
-    use crate::stats::test_util::{
-        buf_text, build_gen_blob, key, test_term, ConvDbBuilder, PLAIN_PAL,
-    };
+    use crate::stats::test_util::{buf_text, gen_spec, key, test_term, ConvDbBuilder, PLAIN_PAL};
 
     fn test_app(origin: Screen, root: PathBuf) -> StatsApp {
         StatsApp {
@@ -1843,21 +1850,15 @@ mod tests {
         let conn_a = ConvDbBuilder::open_in(&root, id_a)
             .wal()
             .step(1, 1_795_500_000)
-            .gen_blob(
+            .gen(
                 1,
-                build_gen_blob(
-                    Some(1),
-                    1526,
-                    "model-alpha",
-                    "Model Alpha",
-                    1_000,
-                    4_000,
-                    500,
-                    100,
-                    5,
-                    800,
-                    Some(0.10),
-                ),
+                GenBlobSpec {
+                    thinking_tok: 100,
+                    dur_secs: 5,
+                    ttft_nanos: 800_000_000,
+                    model_cost: Some(0.10),
+                    ..gen_spec(1, 1526, "model-alpha", "Model Alpha", (1_000, 4_000, 500))
+                },
             )
             .into_conn();
 
@@ -1898,19 +1899,13 @@ mod tests {
         conn_a
             .execute(
                 "INSERT INTO gen_metadata (idx, data) VALUES (2, ?1)",
-                [build_gen_blob(
-                    Some(2),
-                    1526,
-                    "model-alpha",
-                    "Model Alpha",
-                    2_000,
-                    8_000,
-                    600,
-                    120,
-                    6,
-                    900,
-                    Some(0.20),
-                )],
+                [encode_gen_blob(GenBlobSpec {
+                    thinking_tok: 120,
+                    dur_secs: 6,
+                    ttft_nanos: 900_000_000,
+                    model_cost: Some(0.20),
+                    ..gen_spec(2, 1526, "model-alpha", "Model Alpha", (2_000, 8_000, 600))
+                })],
             )
             .unwrap();
         trigger_live_watch(&mut app);

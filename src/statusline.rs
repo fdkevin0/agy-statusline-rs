@@ -25,7 +25,7 @@ use crate::agy::quota::{
 use crate::agy::settings::{read_orchestrator_settings, OrchestratorSettings, RoleSpec};
 use crate::config::layout::{LayoutConfig, WidgetId};
 use crate::stats::{
-    estimate_conversation_cost_usd_with_pre_scanned_parent, is_pricing_fingerprint_fresh,
+    estimate_conversation_cost_detailed, is_pricing_fingerprint_fresh,
     lookup_cached_conversation_cost, maybe_spawn_pricing_sync_if_stale, pricing_cache_fingerprint,
     read_parent_conversation_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
     PricingCatalog, ScanBudget, SyncMode,
@@ -895,7 +895,7 @@ fn resolve_conversation_state(
                     (target, shard, refreshed)
                 }
             };
-            estimate_conversation_cost_usd_with_pre_scanned_parent(
+            estimate_conversation_cost_detailed(
                 dir,
                 cid,
                 || match (runtime.pricing, preloaded.as_ref()) {
@@ -917,6 +917,7 @@ fn resolve_conversation_state(
                 payload_total_subagents,
                 runtime.cost_scan_budget,
             )
+            .0
         }),
     };
 

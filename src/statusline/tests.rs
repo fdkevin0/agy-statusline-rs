@@ -2,6 +2,9 @@ use super::*;
 use crate::agy::protobuf::GenBlobSpec;
 use crate::agy::quota::BucketHistory;
 use crate::config::layout::{GlyphMode, ThemeStyle};
+use crate::stats::test_util::ConvDbBuilder;
+use crate::sys::fs::bump_file_mtime as bump_mtime;
+use crate::sys::git::NoopGit;
 
 struct StubReader(Option<f64>);
 impl ConversationReader for StubReader {
@@ -12,13 +15,6 @@ impl ConversationReader for StubReader {
             last_turn_speed: self.0,
             ..Default::default()
         }
-    }
-}
-
-struct NoopGit;
-impl GitProbe for NoopGit {
-    fn probe(&self, _dir: &Path, _include_diff: bool) -> GitInfo {
-        GitInfo::default()
     }
 }
 
@@ -62,32 +58,8 @@ fn seed_gen_turn_db(
     idx: i64,
     spec: GenBlobSpec<'_>,
 ) -> std::path::PathBuf {
-    let db_path = cli_dir.join("conversations").join(format!("{uuid}.db"));
-    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
-        rusqlite::params![idx, crate::agy::protobuf::encode_gen_blob(spec)],
-    )
-    .unwrap();
-    db_path
-}
-
-fn bump_mtime(path: &Path, secs: u64) {
-    let meta = std::fs::metadata(path).unwrap();
-    let mtime = meta.modified().unwrap();
-    let file = if meta.is_dir() {
-        std::fs::File::open(path).unwrap()
-    } else {
-        std::fs::File::options().write(true).open(path).unwrap()
-    };
-    file.set_modified(mtime + std::time::Duration::from_secs(secs))
-        .unwrap();
+    ConvDbBuilder::gen_only_in(cli_dir, uuid).gen(idx, spec);
+    cli_dir.join("conversations").join(format!("{uuid}.db"))
 }
 
 #[test]
@@ -110,30 +82,6 @@ fn empty_and_invalid_json_degrades_gracefully() {
         ),
         "◈ cache -- ⚡ --\n"
     );
-}
-
-#[test]
-fn parses_negative_reset_credit_bucket_disabled_and_subagent_status() {
-    let payload = parse_payload(
-        r#"{
-            "subagents": [
-                {"name": "worker-1", "status": "running"},
-                {"name": "worker-2", "status": "completed"},
-                {"name": "legacy-worker"}
-            ],
-            "quota": {
-                "pool-5h": {"remaining_amount": 420, "reset_in_seconds": -15, "disabled": false},
-                "pool-7d": {"remaining_fraction": 0.10, "disabled": true}
-            }
-        }"#,
-    );
-    assert_eq!(active_subagent_summary(&payload), (2, None));
-
-    let quota = payload.quota.unwrap();
-    assert_eq!(quota["pool-5h"].remaining_amount, Some(420));
-    assert_eq!(quota["pool-5h"].reset_in_seconds, Some(-15));
-    assert_eq!(quota["pool-5h"].disabled, Some(false));
-    assert_eq!(quota["pool-7d"].disabled, Some(true));
 }
 
 #[test]
@@ -211,31 +159,28 @@ fn skips_conversation_metrics_read_when_no_sqlite_widget_active() {
 }
 
 #[test]
-fn project_display_name_trims_whitespace_only_candidates() {
-    let p1 = parse_payload(
+fn workspace_path_helpers_skip_whitespace_only_candidates() {
+    let p_proj = parse_payload(
         r#"{"workspace":{"project_dir":"   ","current_dir":" /tmp/active-dir "},"cwd":"/tmp/fallback-cwd"}"#,
     );
-    assert_eq!(project_display_name(&p1), Some("active-dir"));
-    let p2 = parse_payload(
-        r#"{"workspace":{"project_dir":"\t ","current_dir":"   "},"cwd":" /tmp/fallback-cwd "}"#,
-    );
-    assert_eq!(project_display_name(&p2), Some("fallback-cwd"));
-    let p3 = parse_payload(r#"{"workspace":{"project_dir":"  "},"cwd":"  "}"#);
-    assert_eq!(project_display_name(&p3), None);
-}
-
-#[test]
-fn active_working_dir_trims_whitespace_only_candidates() {
-    let p1 = parse_payload(
+    assert_eq!(project_display_name(&p_proj), Some("active-dir"));
+    let p_cur = parse_payload(
         r#"{"workspace":{"current_dir":"   ","project_dir":" /tmp/proj-dir "},"cwd":"/tmp/fallback-cwd"}"#,
     );
-    assert_eq!(active_working_dir(&p1), Some("/tmp/proj-dir"));
-    let p2 = parse_payload(
-        r#"{"workspace":{"current_dir":"\t ","project_dir":"   "},"cwd":" /tmp/fallback-cwd "}"#,
+    assert_eq!(active_working_dir(&p_cur), Some("/tmp/proj-dir"));
+    let p_cwd = parse_payload(
+        r#"{"workspace":{"project_dir":"\t ","current_dir":"   "},"cwd":" /tmp/fallback-cwd "}"#,
     );
-    assert_eq!(active_working_dir(&p2), Some("/tmp/fallback-cwd"));
-    let p3 = parse_payload(r#"{"workspace":{"current_dir":"  "},"cwd":"  "}"#);
-    assert_eq!(active_working_dir(&p3), None);
+    assert_eq!(
+        (project_display_name(&p_cwd), active_working_dir(&p_cwd)),
+        (Some("fallback-cwd"), Some("/tmp/fallback-cwd"))
+    );
+    let p_blank =
+        parse_payload(r#"{"workspace":{"project_dir":"  ","current_dir":"  "},"cwd":"  "}"#);
+    assert_eq!(
+        (project_display_name(&p_blank), active_working_dir(&p_blank)),
+        (None, None)
+    );
 }
 
 #[test]

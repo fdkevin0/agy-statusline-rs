@@ -10,13 +10,13 @@ use std::io::{self, Write as IoWrite};
 use unicode_width::UnicodeWidthStr;
 
 use crate::agy::db::{ConversationMetrics, RetryAnomalySummary};
+use crate::agy::quota::view::{
+    classify_credit_severity, resolve_primary_credit_from_map, resolve_quota_views_for_model,
+    CreditSeverity, CreditView, QuotaWindowView,
+};
 use crate::config::layout::{LayoutConfig, SpeedMode, WidgetId, MAX_BAR_LENGTH, MIN_BAR_LENGTH};
 use crate::stats::ConversationCost;
-use crate::statusline::metrics::{
-    classify_credit_severity, context_usage, resolve_primary_credit_from_map,
-    resolve_quota_views_for_map, valid_cache_usage, CacheUsage, ContextUsage, CreditSeverity,
-    CreditView, QuotaWindowView,
-};
+use crate::statusline::metrics::{context_usage, valid_cache_usage, CacheUsage, ContextUsage};
 use crate::statusline::theme::{glyphs_for, palette_for, GlyphSet, Palette};
 use crate::statusline::{valid_cost_usd, ResolvedModel, StatuslinePayload, StatuslineQuotaState};
 use crate::sys::fmt::truncate_to_width;
@@ -232,8 +232,9 @@ impl<'a> RenderContext<'a> {
             None => (payload.quota.as_ref(), now_unix_secs),
         };
         let (quota_5h, quota_weekly) = effective_quota.map_or((None, None), |q| {
-            resolve_quota_views_for_map(
-                resolved_model,
+            resolve_quota_views_for_model(
+                resolved_model.and_then(|m| m.quota_id.as_deref()),
+                resolved_model.and_then(|m| m.display_name.as_deref()),
                 q,
                 extras.quota.history.as_ref(),
                 quota_ts,
@@ -304,21 +305,19 @@ impl<'a> RenderContext<'a> {
     }
 }
 
-/// Builds a `bar_len`-segment Unicode context progress bar (`█▓▒░·`).
-pub fn build_progress_bar(used_percentage: f64, bar_len: usize) -> (String, f64) {
-    let clamped = if used_percentage.is_finite() {
-        used_percentage.clamp(0.0, 100.0)
+/// Builds a `bar_len`-segment context progress bar using the 5-level `chars` ramp
+/// (`[full, 3/4, 1/2, 1/4, empty]`), clamping `used_percentage` to `0..=100` and
+/// `bar_len` to `MIN_BAR_LENGTH..=MAX_BAR_LENGTH`.
+pub fn build_progress_bar_with_chars(
+    used_percentage: f64,
+    bar_len: usize,
+    chars: [char; 5],
+) -> String {
+    let pct_int = if used_percentage.is_finite() {
+        used_percentage.clamp(0.0, 100.0).trunc() as usize
     } else {
-        0.0
+        0
     };
-    (
-        build_progress_bar_with_chars(clamped, bar_len, ['█', '▓', '▒', '░', '·']),
-        clamped,
-    )
-}
-
-fn build_progress_bar_with_chars(used_percentage: f64, bar_len: usize, chars: [char; 5]) -> String {
-    let pct_int = used_percentage.clamp(0.0, 100.0).trunc() as usize;
     let len = bar_len.clamp(MIN_BAR_LENGTH, MAX_BAR_LENGTH);
     let (filled, rem) = ((pct_int * len) / 100, (pct_int * len) % 100);
     (0..len)

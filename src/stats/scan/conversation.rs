@@ -341,7 +341,7 @@ pub(in crate::stats) fn list_conversations(
 ) -> Vec<ConversationListItem> {
     let targets = discover_sqlite_db_targets(roots);
     let cache_path = cache_dir.map(|d| d.join(STATS_SCAN_CACHE_FILE));
-    let (scanned_slots, _, _) = scan_sqlite_targets_indexed(&targets, cache_path.as_deref());
+    let scanned_slots = scan_sqlite_targets_indexed(&targets, cache_path.as_deref());
     let pricer = TurnPricer::build(
         pricing,
         scanned_slots

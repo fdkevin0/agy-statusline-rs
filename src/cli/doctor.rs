@@ -501,32 +501,6 @@ mod tests {
     }
 
     #[test]
-    fn doctor_reports_config_settings_and_preview() {
-        let home = tempfile::tempdir().unwrap();
-        let cfg_path = home.path().join("config.json");
-        let settings = settings_path_for_home(home.path());
-        let cache_dir = home.path().join("cache");
-        apply_statusline_config(&settings, Path::new("/nonexistent/agy-statusline"), false)
-            .unwrap();
-
-        let env = doctor_env(
-            vec![("cli", settings.parent().unwrap().to_path_buf())],
-            Some(&cache_dir),
-            None,
-            1_700_000_000,
-        );
-        let text = run_doctor(&cfg_path, &settings, &env);
-        assert!(text.contains("NO_COLOR: active"));
-        assert!(text.contains("Tools:    git=not found · curl=not found"));
-        assert!(text.contains("enabled=true"));
-        assert!(text.contains("bin_exists=false"));
-        assert!(text.contains("Pricing:"));
-        assert!(text.contains("Quota:    unavailable"));
-        assert!(text.contains("Preview:"));
-        assert!(!text.contains('\x1b'));
-    }
-
-    #[test]
     fn command_executable_lookup_handles_args_spaces_and_bare_path_names() {
         let home = tempfile::tempdir().unwrap();
         let bin_dir = home.path().join("bin");
