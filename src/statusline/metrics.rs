@@ -551,6 +551,18 @@ mod tests {
         let third_party = payload_quota(Some("claude-sonnet-4"), None, quota);
         assert_label_pct(&resolve_5h(&third_party, 0).unwrap(), "3p 5h", 80.0);
         assert_label_pct(&resolve_weekly(&third_party, 0).unwrap(), "3p 7d", 75.0);
+
+        // Symmetric guard: third-party model never cross-matches 1p `gemini-*` when `3p-*` is absent/disabled.
+        let no_active_3p = payload_quota(
+            Some("claude-opus-5-5"),
+            Some("Claude Opus 5.5"),
+            quota_map([
+                ("gemini-5h", bucket_pct(0.85, 3_600)),
+                ("gemini-weekly", bucket_pct(0.46, 172_800)),
+                ("3p-5h", bucket_disabled(1.0, 0)),
+            ]),
+        );
+        assert_eq!(resolve_quota_views(&no_active_3p, 0), (None, None));
     }
 
     #[test]
@@ -669,6 +681,45 @@ mod tests {
         assert_label_pct(carbon.long_window.as_ref().unwrap(), "carbon", 30.0);
         assert_label_pct(neon.short_window.as_ref().unwrap(), "neon 5h", 65.0);
         assert_label_pct(third_party.short_window.as_ref().unwrap(), "3p 5h", 45.0);
+        assert_eq!(
+            argon
+                .long_window
+                .as_ref()
+                .unwrap()
+                .format_pool_brief(&argon.name, true, false),
+            "7d 55% (5d)"
+        );
+        assert_eq!(
+            neon.short_window
+                .as_ref()
+                .unwrap()
+                .format_pool_brief(&neon.name, false, false),
+            "5h 65% (2h)"
+        );
+        assert_eq!(
+            third_party
+                .short_window
+                .as_ref()
+                .unwrap()
+                .format_pool_brief(&third_party.name, false, false),
+            "5h 45% (2h)"
+        );
+
+        // Non-7d qualified long windows preserve their real window token (`mo`) in grouped pool briefs.
+        let monthly_summary = summarize_quota_pools_with_history(
+            &quota_map([("gemini-argon-monthly", bucket_pct(0.55, 864_000))]),
+            None,
+            1_700_000_000,
+            1_700_000_000,
+        );
+        assert_eq!(
+            monthly_summary.pools[0]
+                .long_window
+                .as_ref()
+                .unwrap()
+                .format_pool_brief(&monthly_summary.pools[0].name, true, false),
+            "mo 55% (10d)"
+        );
         assert_eq!(summary.credits.len(), 1);
         assert_eq!(
             (
@@ -719,6 +770,36 @@ mod tests {
                 remaining_pct: 60.0,
                 pace_behind: true,
                 will_exhaust_before_reset: true,
+                burn_rate_pct_per_hr: None,
+                eta_secs: None,
+            }
+        );
+
+        // Long (>= 24h) rolling windows do not extrapolate short-horizon burn-rate history into false `!eta`.
+        let mut weekly_hist = BucketHistory::default();
+        weekly_hist.record_sample(1_000, 0.85, Some(500_000));
+        weekly_hist.record_sample(1_900, 0.80, Some(500_000));
+        let weekly_hist_map = BTreeMap::from([("gemini-weekly".to_string(), weekly_hist)]);
+        let weekly_payload = payload_quota(
+            Some("gemini-4"),
+            None,
+            quota_map([("gemini-weekly", bucket_pct(0.80, 400_000))]),
+        );
+        let q_weekly = resolve_quota_views_for_map(
+            model.as_ref(),
+            weekly_payload.quota.as_ref().unwrap(),
+            Some(&weekly_hist_map),
+            1_900,
+            1_900,
+        )
+        .1
+        .unwrap();
+        assert_eq!(
+            q_weekly.capacity,
+            QuotaCapacity::Percent {
+                remaining_pct: 80.0,
+                pace_behind: false,
+                will_exhaust_before_reset: false,
                 burn_rate_pct_per_hr: None,
                 eta_secs: None,
             }

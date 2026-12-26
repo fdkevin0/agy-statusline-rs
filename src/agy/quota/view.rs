@@ -1,6 +1,7 @@
 //! Dynamic quota pacing, burn-rate projection, credit classification, and multi-pool summaries.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +69,9 @@ pub(crate) enum QuotaSeverity {
 pub struct QuotaWindowView {
     /// Dynamic bucket label (e.g. `"5h"`, `"3p 5h"` or `"7d"`).
     pub label: String,
+    /// Canonical window token (`"5h"`, `"7d"`, `"1d"`, `"mo"`, etc.) preserved for grouped pool displays.
+    #[serde(skip)]
+    pub(crate) window_short: Option<String>,
     /// Exactly one remaining balance, flattened in `stats --json`.
     #[serde(flatten)]
     pub capacity: QuotaCapacity,
@@ -82,6 +86,55 @@ impl QuotaWindowView {
             QuotaCapacity::Credits { remaining_amount } => remaining_amount.to_string(),
             QuotaCapacity::Percent { remaining_pct, .. } => format_quota_pct(remaining_pct),
         }
+    }
+
+    pub(crate) fn pool_display_label<'a>(
+        &'a self,
+        pool_name: &str,
+        is_long_window: bool,
+    ) -> &'a str {
+        if let Some(short) = self.window_short.as_deref().filter(|s| !s.is_empty()) {
+            return short;
+        }
+        if self.label.eq_ignore_ascii_case(pool_name) {
+            if is_long_window {
+                "7d"
+            } else {
+                "5h"
+            }
+        } else if pool_name.eq_ignore_ascii_case("Claude/3P") {
+            self.label.strip_prefix("3p ").unwrap_or(&self.label)
+        } else if let Some(rest) = self
+            .label
+            .get(..pool_name.len())
+            .filter(|p| p.eq_ignore_ascii_case(pool_name))
+            .and_then(|_| self.label[pool_name.len()..].strip_prefix(' '))
+            .filter(|r| !r.is_empty())
+        {
+            rest
+        } else {
+            self.label.as_str()
+        }
+    }
+
+    pub(crate) fn format_pool_brief(
+        &self,
+        pool_name: &str,
+        is_long_window: bool,
+        include_exhaustion: bool,
+    ) -> String {
+        let mut out = format!(
+            "{} {}",
+            self.pool_display_label(pool_name, is_long_window),
+            self.format_remaining()
+        );
+        if let Some(ref reset) = self.reset_compact {
+            let _ = write!(out, " ({reset})");
+        }
+        if include_exhaustion && self.show_exhaustion_warning() {
+            out.push_str(" !");
+        }
+        out
     }
 
     pub(crate) fn has_remaining_capacity(&self) -> bool {
@@ -196,12 +249,12 @@ pub(crate) fn classify_credit_severity(amount: i64) -> CreditSeverity {
 }
 
 #[derive(Debug, Clone)]
-struct BucketDescriptor {
-    window_secs: u64,
-    win_short: String,
-    is_3p: bool,
-    provider: Option<String>,
-    qualifiers: Vec<String>,
+pub(crate) struct BucketDescriptor {
+    pub(crate) window_secs: u64,
+    pub(crate) win_short: String,
+    pub(crate) is_3p: bool,
+    pub(crate) provider: Option<String>,
+    pub(crate) qualifiers: Vec<String>,
 }
 
 /// Formats a validated remaining quota percentage (`0.0..=100.0`) without rounding sub-1% values to `0%`.
@@ -273,7 +326,7 @@ pub(crate) fn parse_window_tokens_at(
     parse_window_token(tokens.get(idx)?).map(|(secs, short)| (secs, short, 1))
 }
 
-fn parse_bucket_descriptor(key: &str) -> Option<BucketDescriptor> {
+pub(crate) fn parse_bucket_descriptor(key: &str) -> Option<BucketDescriptor> {
     let (mut window_info, mut is_3p, mut rest) = (None, false, Vec::new());
     let tokens = tokenize_alnum_lower(key);
     let mut i = 0;
@@ -305,6 +358,10 @@ fn parse_bucket_descriptor(key: &str) -> Option<BucketDescriptor> {
         provider,
         qualifiers,
     })
+}
+
+pub(super) fn is_short_window_key(key: &str) -> bool {
+    parse_bucket_descriptor(key).is_some_and(|d| d.window_secs < SECS_PER_DAY)
 }
 
 fn synthesize_label(desc: &BucketDescriptor) -> String {
@@ -355,8 +412,11 @@ fn build_quota_view(
                     ((s as f64) * 100.0 / (desc.window_secs as f64) - remaining_pct)
                         > PACE_BEHIND_DELTA_PCT
                 });
-            let burn =
-                bucket_history.map_or_default(|h| h.project_depletion(remaining_pct, rem_secs));
+            // Only project short-horizon 16x60s burn-rate ETA on short (< 24h) windows.
+            let burn = (desc.window_secs < SECS_PER_DAY)
+                .then_some(bucket_history)
+                .flatten()
+                .map_or_default(|h| h.project_depletion(remaining_pct, rem_secs));
             let will_exhaust_before_reset = burn.will_exhaust_before_reset.unwrap_or(pace_behind);
             (
                 QuotaCapacity::Percent {
@@ -378,6 +438,7 @@ fn build_quota_view(
     };
     Some(QuotaWindowView {
         label: synthesize_label(desc),
+        window_short: Some(desc.win_short.clone()),
         capacity,
         reset_compact: remaining_secs.map(format_duration_compact),
     })
@@ -463,6 +524,8 @@ fn score_bucket(
                 2
             }
         }
+        // Third-party models never cross-match known 1p provider pools when 3p buckets are absent/disabled.
+        (false, ModelAffinity::ThirdParty) if desc.provider.is_some() => return None,
         (false, ModelAffinity::ThirdParty) => 2,
         (false, ModelAffinity::Unknown) if unmatched_q == 0 => 5,
         (false, ModelAffinity::Unknown) => 3,
@@ -735,6 +798,7 @@ mod tests {
     fn pct_view(remaining_pct: f64, exhausting: bool, reset: &str) -> QuotaWindowView {
         QuotaWindowView {
             label: "5h".to_string(),
+            window_short: Some("5h".to_string()),
             capacity: QuotaCapacity::Percent {
                 remaining_pct,
                 pace_behind: exhausting,
@@ -749,6 +813,7 @@ mod tests {
     fn cred_view(amount: i64) -> QuotaWindowView {
         QuotaWindowView {
             label: "1h".to_string(),
+            window_short: Some("1h".to_string()),
             capacity: QuotaCapacity::Credits {
                 remaining_amount: amount,
             },

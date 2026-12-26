@@ -28,8 +28,8 @@ use crate::stats::query::{
     StatsView, WEEKDAY_NAMES,
 };
 use crate::stats::render::{
-    build_month_header, format_diagnostics_compact, format_quota_source_age,
-    format_quota_window_brief, ASCII_HEATMAP, UNICODE_HEATMAP,
+    build_month_header, format_diagnostics_compact, format_quota_source_age, ASCII_HEATMAP,
+    UNICODE_HEATMAP,
 };
 use crate::stats::{
     CreditSeverity, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
@@ -1176,7 +1176,7 @@ fn draw_quota_strip(frame: &mut Frame<'_>, area: Rect, q: &StatsQuotaReport, pal
                     group.push(Span::styled(", ", pal.dim()));
                 }
                 group.push(Span::styled(
-                    format_quota_window_brief(&pool.name, win, is_long),
+                    win.format_pool_brief(&pool.name, is_long, true),
                     quota_win_style(win, pal),
                 ));
             }

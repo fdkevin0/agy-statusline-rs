@@ -203,29 +203,31 @@ fn write_hub_file(daemon_dir: &Path, filename: &str, port: u16, csrf: &str) {
 
 fn sample_quota_routes(chunked_summary: bool) -> BTreeMap<String, RouteReply> {
     let summary = serde_json::json!({
-        "groups": [
-            {
-                "displayName": "Gemini Models",
-                "description": "Shared Gemini quota",
-                "buckets": [
-                    { "bucketId": "gemini-5h", "remainingFraction": 0.72, "resetTime": "2099-11-26T16:00:00Z" },
-                    { "bucketId": "gemini-weekly", "resetTime": "2099-12-01T00:00:00Z" }
-                ]
-            },
-            {
-                "displayName": "Gemini 4 Argon",
-                "buckets": [
-                    { "bucketId": "argon-weekly", "remainingFraction": 0.55, "resetTime": "2099-12-01T00:00:00Z" }
-                ]
-            },
-            {
-                "displayName": "Claude & GPT",
-                "description": "Separate from Gemini",
-                "buckets": [
-                    { "bucketId": "3p-5h", "remainingFraction": 0.35, "resetTime": "2099-11-26T14:00:00Z" }
-                ]
-            }
-        ]
+        "response": {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": "Shared Gemini quota",
+                    "buckets": [
+                        { "bucketId": "gemini-5h", "remainingFraction": 0.72, "resetTime": "2099-11-26T16:00:00Z" },
+                        { "bucketId": "gemini-weekly", "remainingFraction": 0, "resetTime": "2099-12-01T00:00:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Gemini 4 Argon",
+                    "buckets": [
+                        { "bucketId": "argon-weekly", "remainingFraction": 0.55, "resetTime": "2099-12-01T00:00:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Claude & GPT",
+                    "description": "Separate from Gemini",
+                    "buckets": [
+                        { "bucketId": "3p-5h", "remainingFraction": 0.35, "resetTime": "2099-11-26T14:00:00Z" }
+                    ]
+                }
+            ]
+        }
     });
     let user_status = serde_json::json!({
         "userStatus": {
@@ -296,7 +298,6 @@ fn tier2_loopback_hub_rpc_fetches_chunked_and_content_length_caches_and_falls_ba
         first.snapshot.quota["gemini-5h"].remaining_fraction,
         Some(0.72)
     );
-    // Proto3 omitted 0% remainingFraction with future reset -> 0.0.
     assert_eq!(
         first.snapshot.quota["gemini-weekly"].remaining_fraction,
         Some(0.0)
@@ -396,10 +397,310 @@ fn tier2_doctor_cli_displays_live_hub_rpc_quota_and_multi_root_stores() {
         "{text}"
     );
     assert!(text.contains("Pools:"), "{text}");
-    assert!(text.contains("Gemini"), "{text}");
-    assert!(text.contains("Argon"), "{text}");
-    assert!(text.contains("Claude/3P"), "{text}");
+    assert!(
+        text.contains("Gemini 5h 72%")
+            && text.contains("Argon 7d 55%")
+            && text.contains("Claude/3P 5h 35%"),
+        "{text}"
+    );
+    assert!(
+        text.find("Gemini 5h 72%").unwrap() < text.find("Argon 7d 55%").unwrap(),
+        "base Gemini pool must sort before qualified Argon: {text}"
+    );
     server.stop();
+}
+
+#[test]
+fn tier2_status_only_hub_does_not_short_circuit_secondary_quota_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = dir.path().join("daemon");
+    let cache_dir = dir.path().join("cache");
+    let now = 1_795_690_000u64;
+
+    // Seed stale cached snapshot with lower 7d (20%) and old ai_credits (480).
+    let seeded = agy_statusline::agy::quota::QuotaSnapshot {
+        updated_at: now - 600,
+        source: QuotaSource::Stdin,
+        ai_credits: Some(480),
+        quota: BTreeMap::from([(
+            "gemini-weekly".into(),
+            agy_statusline::agy::quota::QuotaBucket {
+                remaining_fraction: Some(0.20),
+                reset_time: Some("2099-12-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    agy_statusline::agy::quota::save_quota_snapshot(&cache_dir, &seeded).unwrap();
+
+    // Primary endpoint: GetUserStatus succeeds (Ultra 20x, omitted creditAmount), RetrieveUserQuotaSummary fails.
+    let status_only_routes = BTreeMap::from([
+        (
+            "RetrieveUserQuotaSummary".to_owned(),
+            RouteReply::json(500, false, r#"{"error":"upstream failed"}"#),
+        ),
+        (
+            "GetUserStatus".to_owned(),
+            RouteReply::json(
+                200,
+                false,
+                serde_json::json!({
+                    "userStatus": {
+                        "email": "alice@example.com",
+                        "userTier": {
+                            "id": "g1-ultra-tier",
+                            "name": "Google AI Ultra",
+                            "availableCredits": [{"creditType": "GOOGLE_ONE_AI", "minimumCreditAmountForUsage": "50"}]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        ),
+    ]);
+    // Secondary endpoint: RetrieveUserQuotaSummary succeeds with replenished 7d (46%), GetUserStatus fails.
+    let summary_only_routes = BTreeMap::from([
+        (
+            "RetrieveUserQuotaSummary".to_owned(),
+            RouteReply::json(
+                200,
+                false,
+                serde_json::json!({
+                    "response": {
+                        "groups": [{
+                            "displayName": "Gemini Models",
+                            "buckets": [{
+                                "bucketId": "gemini-weekly",
+                                "remainingFraction": 0.46,
+                                "resetTime": "2099-12-01T00:00:00Z"
+                            }]
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        ),
+        (
+            "GetUserStatus".to_owned(),
+            RouteReply::json(500, false, r#"{"error":"unavailable"}"#),
+        ),
+    ]);
+
+    let secondary = LoopbackHubServer::start("sec-csrf", summary_only_routes);
+    let primary = LoopbackHubServer::start("pri-csrf", status_only_routes);
+    write_hub_file(
+        &daemon_dir,
+        "hub_secondary.json",
+        secondary.port(),
+        "sec-csrf",
+    );
+    write_hub_file(&daemon_dir, "cli-server.json", primary.port(), "pri-csrf");
+    // Ensure primary sorts strictly newer than secondary via mtime.
+    let pri_path = daemon_dir.join("cli-server.json");
+    let mtime = fs::metadata(&pri_path).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&pri_path)
+        .unwrap()
+        .set_modified(mtime + std::time::Duration::from_secs(10))
+        .unwrap();
+
+    let res = fetch_or_load_quota_snapshot_with(
+        &[daemon_dir],
+        Some(&cache_dir),
+        now,
+        true,
+        AgyUsageFallback::Disabled,
+    )
+    .unwrap();
+    assert!(!res.from_cache);
+    assert_eq!(res.probe_error, None);
+    assert_eq!(
+        res.snapshot.display_plan_tier().as_deref(),
+        Some("Ultra 20x")
+    );
+    assert_eq!(res.snapshot.ai_credits, None);
+    assert_eq!(
+        res.snapshot.quota["gemini-weekly"].remaining_fraction,
+        Some(0.46)
+    );
+    primary.stop();
+    secondary.stop();
+}
+
+#[test]
+fn tier2_status_only_fallback_syncs_credit_buckets_and_expired_summary_falls_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = dir.path().join("daemon");
+    let cache_dir = dir.path().join("cache");
+    let now = 1_795_690_000u64;
+
+    // 1) Status-only fallback updates both ai_credits and quota["google_one_ai"] so reload never reverts.
+    let seeded = agy_statusline::agy::quota::QuotaSnapshot {
+        updated_at: now - 600,
+        source: QuotaSource::HubRpc,
+        ai_credits: Some(480),
+        quota: BTreeMap::from([
+            (
+                "gemini-weekly".into(),
+                agy_statusline::agy::quota::QuotaBucket {
+                    remaining_fraction: Some(0.50),
+                    reset_time: Some("2099-12-01T00:00:00Z".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "google_one_ai".into(),
+                agy_statusline::agy::quota::QuotaBucket {
+                    remaining_amount: Some(480),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    agy_statusline::agy::quota::save_quota_snapshot(&cache_dir, &seeded).unwrap();
+
+    let status_update_routes = BTreeMap::from([
+        (
+            "RetrieveUserQuotaSummary".to_owned(),
+            RouteReply::json(500, false, r#"{"error":"upstream failed"}"#),
+        ),
+        (
+            "GetUserStatus".to_owned(),
+            RouteReply::json(
+                200,
+                false,
+                serde_json::json!({
+                    "userStatus": {
+                        "userTier": {
+                            "id": "g1-ultra-tier",
+                            "name": "Google AI Ultra",
+                            "availableCredits": [
+                                {"creditType": "GOOGLE_ONE_AI", "creditAmount": "300"},
+                                {"creditType": "ORG_PREPAID_CREDITS", "creditAmount": "25"}
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        ),
+    ]);
+    let status_srv = LoopbackHubServer::start("st-csrf", status_update_routes);
+    write_hub_file(&daemon_dir, "cli-server.json", status_srv.port(), "st-csrf");
+
+    let res = fetch_or_load_quota_snapshot_with(
+        std::slice::from_ref(&daemon_dir),
+        Some(&cache_dir),
+        now,
+        true,
+        AgyUsageFallback::Disabled,
+    )
+    .unwrap();
+    assert!(res.from_cache);
+    assert_eq!(res.snapshot.ai_credits, Some(300));
+    assert_eq!(
+        res.snapshot.quota["google_one_ai"].remaining_amount,
+        Some(300)
+    );
+    assert_eq!(
+        res.snapshot.quota["org_prepaid_credits"].remaining_amount,
+        Some(25)
+    );
+    status_srv.stop();
+
+    // Reloading after server stops must retain 300 (never revert to stale 480).
+    let reloaded = fetch_or_load_quota_snapshot_with(
+        std::slice::from_ref(&daemon_dir),
+        Some(&cache_dir),
+        now + 30,
+        false,
+        AgyUsageFallback::Disabled,
+    )
+    .unwrap();
+    assert_eq!(reloaded.snapshot.ai_credits, Some(300));
+    assert_eq!(
+        reloaded.snapshot.quota["google_one_ai"].remaining_amount,
+        Some(300)
+    );
+
+    // 2) All-expired RetrieveUserQuotaSummary falls through to secondary Hub endpoint.
+    let expired_primary_routes = BTreeMap::from([(
+        "RetrieveUserQuotaSummary".to_owned(),
+        RouteReply::json(
+            200,
+            false,
+            serde_json::json!({
+                "response": {
+                    "groups": [{
+                        "displayName": "Gemini Models",
+                        "buckets": [{
+                            "bucketId": "gemini-weekly",
+                            "disabled": true,
+                            "resetTime": "2020-01-01T00:00:00Z"
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )]);
+    let fresh_secondary_routes = BTreeMap::from([(
+        "RetrieveUserQuotaSummary".to_owned(),
+        RouteReply::json(
+            200,
+            false,
+            serde_json::json!({
+                "response": {
+                    "groups": [{
+                        "displayName": "Gemini Models",
+                        "buckets": [{
+                            "bucketId": "gemini-weekly",
+                            "remainingFraction": 0.62,
+                            "resetTime": "2099-12-01T00:00:00Z"
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+    )]);
+
+    let secondary = LoopbackHubServer::start("sec2-csrf", fresh_secondary_routes);
+    let primary = LoopbackHubServer::start("pri2-csrf", expired_primary_routes);
+    write_hub_file(
+        &daemon_dir,
+        "hub_secondary.json",
+        secondary.port(),
+        "sec2-csrf",
+    );
+    write_hub_file(&daemon_dir, "cli-server.json", primary.port(), "pri2-csrf");
+    let pri_path = daemon_dir.join("cli-server.json");
+    let mtime = fs::metadata(&pri_path).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&pri_path)
+        .unwrap()
+        .set_modified(mtime + std::time::Duration::from_secs(10))
+        .unwrap();
+
+    let live = fetch_or_load_quota_snapshot_with(
+        &[daemon_dir],
+        Some(&cache_dir),
+        now + 60,
+        true,
+        AgyUsageFallback::Disabled,
+    )
+    .unwrap();
+    assert!(!live.from_cache);
+    assert_eq!(
+        live.snapshot.quota["gemini-weekly"].remaining_fraction,
+        Some(0.62)
+    );
+    primary.stop();
+    secondary.stop();
 }
 
 #[test]

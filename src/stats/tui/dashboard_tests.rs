@@ -56,6 +56,7 @@ fn daily_hdr_rect(screen: &DashboardScreen, col: DailyCol) -> Rect {
 fn qwin(label: &str, remaining_pct: f64, reset: &str) -> QuotaWindowReport {
     QuotaWindowReport {
         label: label.to_string(),
+        window_short: None,
         capacity: QuotaCapacity::Percent {
             remaining_pct,
             pace_behind: false,

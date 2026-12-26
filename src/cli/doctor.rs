@@ -16,9 +16,7 @@ use crate::agy::hub::{
     CliServerState,
 };
 use crate::agy::paths;
-use crate::agy::quota::view::{
-    classify_credit_severity, summarize_quota_snapshot, CreditSeverity, QuotaWindowView,
-};
+use crate::agy::quota::view::{classify_credit_severity, summarize_quota_snapshot, CreditSeverity};
 use crate::agy::quota::{
     active_non_consumer_auth, inspect_quota_snapshot_file, is_primary_ai_credits_key,
     SnapshotFileState,
@@ -161,14 +159,6 @@ fn inspect_conversations_dir(conv_dir: &Path) -> String {
     }
 }
 
-fn format_quota_window_brief(view: &QuotaWindowView) -> String {
-    let metric = view.format_remaining();
-    match view.reset_compact.as_deref() {
-        Some(reset) => format!("{} {metric} ({reset})", view.label),
-        None => format!("{} {metric}", view.label),
-    }
-}
-
 fn format_credit_severity_tag(severity: CreditSeverity) -> &'static str {
     match severity {
         CreditSeverity::Ok => "",
@@ -268,11 +258,15 @@ fn write_quota_section<W: Write>(env: &DoctorEnv<'_>, out: &mut W) -> io::Result
         .pools
         .iter()
         .filter_map(|pool| {
-            let windows: Vec<String> = [pool.short_window.as_ref(), pool.long_window.as_ref()]
-                .into_iter()
-                .flatten()
-                .map(format_quota_window_brief)
-                .collect();
+            let windows: Vec<String> = [
+                (pool.short_window.as_ref(), false),
+                (pool.long_window.as_ref(), true),
+            ]
+            .into_iter()
+            .filter_map(|(opt, is_long)| {
+                opt.map(|win| win.format_pool_brief(&pool.name, is_long, false))
+            })
+            .collect();
             (!windows.is_empty()).then(|| format!("{} {}", pool.name, windows.join(", ")))
         })
         .collect();
@@ -810,7 +804,7 @@ mod tests {
             "text: {text}"
         );
         assert!(
-            text.contains("Pools:    Gemini 5h 80% (1h58m) · Claude/3P 3p 5h 50% (58m)"),
+            text.contains("Pools:    Gemini 5h 80% (1h58m) · Claude/3P 5h 50% (58m)"),
             "text: {text}"
         );
     }

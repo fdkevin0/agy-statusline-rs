@@ -407,14 +407,14 @@ fn conversation_cost_cache_hits_skip_pricing_parse_and_invalidate_on_all_inputs(
 }
 
 #[test]
-fn only_current_credit_windows_can_replace_the_cached_balance() {
+fn non_expired_credit_windows_replace_cached_balance_while_expired_readings_are_ignored() {
     let cache = tempfile::tempdir().unwrap();
     let cfg = ascii_cfg(&[WidgetId::Quota5h]);
     let now = 1_795_003_200;
     let current = r#"{"quota":{"google_one_ai":{"remaining_amount":30,"reset_in_seconds":7200}}}"#;
     let expired =
         r#"{"quota":{"ai_credits":{"remaining_amount":100,"reset_time":"2020-01-01T00:00:00Z"}}}"#;
-    let older = r#"{"quota":{"ai_credits":{"remaining_amount":50,"reset_in_seconds":3600}}}"#;
+    let updated = r#"{"quota":{"ai_credits":{"remaining_amount":50,"reset_in_seconds":3600}}}"#;
     assert_eq!(run_at(cache.path(), now, expired, &cfg), "");
     assert_eq!(
         run_at(cache.path(), now, current, &cfg),
@@ -422,8 +422,11 @@ fn only_current_credit_windows_can_replace_the_cached_balance() {
     );
     run_at(cache.path(), now, expired, &cfg);
     assert_eq!(run_at(cache.path(), now, "{}", &cfg), "credits 30 r:2h\n");
-    assert_eq!(run_at(cache.path(), now, older, &cfg), "credits 30 r:2h\n");
-    assert_eq!(run_at(cache.path(), now + 7200, "{}", &cfg), "");
+    assert_eq!(
+        run_at(cache.path(), now, updated, &cfg),
+        "credits 50 r:1h\n"
+    );
+    assert_eq!(run_at(cache.path(), now + 3600, "{}", &cfg), "");
 }
 
 #[test]
@@ -435,12 +438,10 @@ fn unavailable_credits_supersede_the_cached_balance() {
         "google_one_ai":{"remaining_amount":30}
     }}"#;
     let unavailable = r#"{"quota":{"ai_credits":{"reset_in_seconds":7200}}}"#;
-    let older = r#"{"quota":{"google_one_ai":{"remaining_amount":50,"reset_in_seconds":3600}}}"#;
     assert_eq!(run_at(cache.path(), 1000, available, &cfg), "credits 30\n");
     let snapshot = load_quota_snapshot(cache.path()).unwrap().unwrap();
     assert_eq!(snapshot.ai_credits, Some(30));
     assert_eq!(run_at(cache.path(), 1060, unavailable, &cfg), "");
-    assert_eq!(run_at(cache.path(), 1080, older, &cfg), "");
     assert_eq!(run_at(cache.path(), 1120, "{}", &cfg), "");
 }
 
@@ -718,13 +719,18 @@ fn google_ai_ultra_preserves_tier_and_identical_stdin_ticks_within_60s_skip_disk
         t0 + 75
     );
 
-    // Tick 4 & 5: consume to 50%, then stale sibling sends 78% -> monotonic 50% rendered.
+    // Tick 4 & 5: consume to 50%, then rolling replenishment increases to 78% on same window ->
+    // renders live 78% directly and persists 0.78 instead of pinning at 50%.
     let text4 = run_at(cache.path(), t0 + 200, &tick_json(0.50), &cfg);
     assert!(text4.contains("50%"), "text4: {text4:?}");
     let text5 = run_at(cache.path(), t0 + 260, &tick_json(0.78), &cfg);
     assert!(
-        text5.contains("50%") && !text5.contains("78%"),
+        text5.contains("78%") && !text5.contains("50%"),
         "text5: {text5:?}"
+    );
+    assert_eq!(
+        load_quota_snapshot(cache.path()).unwrap().unwrap().quota["gemini-5h"].remaining_fraction,
+        Some(0.78)
     );
 }
 

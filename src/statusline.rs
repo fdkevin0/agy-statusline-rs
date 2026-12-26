@@ -649,15 +649,15 @@ fn record_stdin_quota_observation(
         updated_at: now_unix_secs,
         ..Default::default()
     });
-    let retained_fresher = merged.merge_quota_observation(incoming, now_unix_secs);
+    merged.merge_quota_observation(incoming, now_unix_secs);
     if merged.needs_persist(prev) {
         let _ = save_quota_snapshot(dir, &merged);
     }
     let tier = (merged.ultra_tier_label.is_some() || payload_tier.is_none())
         .then(|| merged.display_plan_tier())
         .flatten();
-    // A newer window with an unknown balance still supersedes the rejected payload.
-    StatuslineQuotaState::from_snapshot(merged, retained_fresher, tier)
+    // Always render live stdin `payload.quota` directly; snapshot supplies history, tier, and credits.
+    StatuslineQuotaState::from_snapshot(merged, false, tier)
 }
 
 fn resolve_statusline_quota_state(
