@@ -147,13 +147,20 @@ pub(crate) fn run_command_stdin_bounded(
 mod tests {
     use super::*;
 
+    fn sh_cmd(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", script]);
+        cmd
+    }
+
     fn run_sh(
         script: &str,
         timeout: Duration,
         max: u64,
     ) -> Result<BoundedStdout, BoundedCommandError> {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script]);
+        let mut cmd = sh_cmd(script);
         run_command_stdout_bounded(&mut cmd, timeout, max)
     }
 
@@ -194,16 +201,15 @@ mod tests {
     fn delivers_stdin_and_enforces_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let out_path = dir.path().join("captured.txt");
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "cat > \"$1\"", "_", out_path.to_str().unwrap()]);
+        let mut cmd = sh_cmd("cat > \"$1\"");
+        cmd.args(["_", out_path.to_str().unwrap()]);
         let id = "8d0371e1-5a05-423b-a8bc-ed75995f9a8b";
         let status =
             run_command_stdin_bounded(&mut cmd, id.as_bytes(), Duration::from_secs(5)).unwrap();
         assert!(status.success());
         assert_eq!(std::fs::read_to_string(&out_path).unwrap(), id);
 
-        let mut slow = Command::new("sh");
-        slow.args(["-c", "exec sleep 30"]);
+        let mut slow = sh_cmd("exec sleep 30");
         let err =
             run_command_stdin_bounded(&mut slow, b"hello", Duration::from_millis(50)).unwrap_err();
         assert!(matches!(err, BoundedCommandError::TimedOut));

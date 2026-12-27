@@ -7,9 +7,8 @@ use crate::agy::protobuf::{GenBlobSpec, StepBlobSpec, UsageSpec};
 use crate::stats::metric::StatsMetric;
 use crate::stats::pricing::PricingCatalog;
 use crate::stats::scan::collect_conversation_stats_report;
-use crate::stats::test_util::{
-    gen_spec, set_file_mtime, test_pricing_catalog, ConvDbBuilder, SummariesDbBuilder,
-};
+use crate::stats::test_util::{gen_spec, test_pricing_catalog, ConvDbBuilder, SummariesDbBuilder};
+use crate::sys::fs::set_file_mtime;
 use crate::sys::time::TimeZoneSpec;
 
 struct CostTestEnv {
@@ -63,7 +62,7 @@ impl CostTestEnv {
     }
 
     fn estimate_usd(&self, id: &str) -> Option<ConversationCost> {
-        estimate_conversation_cost_usd(&self.cli_dir, id, &self.pricing)
+        self.est_with(id, None, None, 0, 0, ScanBudget::Unlimited).0
     }
 
     fn est(
@@ -286,37 +285,6 @@ fn sharded_cost_cache_prunes_oldest_mru_shards() {
     assert!(!cache.join(shard_filename(id1)).exists());
     assert!(cache.join(shard_filename(id2)).exists());
     assert!(cache.join(shard_filename(id3)).exists());
-}
-
-#[test]
-fn estimate_conversation_cost_excludes_cloned_fork_turns() {
-    let env = CostTestEnv::new();
-    let parent_id = "11111111-1111-4111-8111-111111111111";
-    let fork_id = "22222222-2222-4222-8222-222222222222";
-
-    ConvDbBuilder::gen_only_in(&env.cli_dir, fork_id)
-        .gen(
-            1,
-            GenBlobSpec {
-                origin_cascade_id: Some(parent_id),
-                model_cost: Some(9.00),
-                ..gen_spec(0, 10, "m-parent", "", (100, 0, 50))
-            },
-        )
-        .gen(
-            2,
-            GenBlobSpec {
-                origin_cascade_id: Some(fork_id),
-                model_cost: Some(0.25),
-                ..gen_spec(0, 10, "m-fork", "", (100, 0, 50))
-            },
-        );
-
-    let est = env.estimate_usd(fork_id).unwrap();
-    assert_eq!(
-        (est.total_usd, est.subagent_usd, est.unpriced_turns),
-        (Some(0.25), None, 0)
-    );
 }
 
 #[test]
@@ -632,6 +600,21 @@ fn unverified_seqlock_parent_read_returns_live_cost_without_persisting_verified_
 
     fs::remove_file(env.db_path(parent)).unwrap();
     assert_eq!(env.lookup_hit(parent, 1_001, 0), None);
+
+    // Descendant Unverified slots serialize as Pending with empty turns_pb and roundtrip to Pending.
+    let slot = DbSlotState::Unverified(vec![RawTurn {
+        input_tokens: 100,
+        output_tokens: 50,
+        native_cost_usd: Some(0.15),
+        ..Default::default()
+    }]);
+    assert!(slot.is_available() && !slot.is_persisted_complete() && !slot.matches_stat(None));
+    let pb = slot.to_pb("child-id".to_string());
+    assert_eq!(
+        (pb.state, pb.turns_pb.is_empty()),
+        (PB_DB_STATE_PENDING, true)
+    );
+    assert_eq!(DbSlotState::from_pb(pb), DbSlotState::Pending);
 }
 
 #[test]
@@ -796,25 +779,4 @@ fn empty_payload_subagents_still_rechecks_topology_for_swarm_children_after_inte
         (updated.unwrap().total_usd, updated.unwrap().subagent_usd),
         (Some(1.0), Some(0.75))
     );
-}
-
-#[test]
-fn db_slot_state_unverified_is_available_for_live_render_and_serializes_as_pending() {
-    let slot = DbSlotState::Unverified(vec![RawTurn {
-        input_tokens: 100,
-        output_tokens: 50,
-        native_cost_usd: Some(0.15),
-        ..Default::default()
-    }]);
-    assert!(slot.is_available());
-    assert!(!slot.is_persisted_complete());
-    assert!(!slot.matches_stat(None));
-
-    let pb = slot.to_pb("child-id".to_string());
-    assert_eq!(pb.state, PB_DB_STATE_PENDING);
-    assert!(
-        pb.turns_pb.is_empty(),
-        "unverified slot must not serialize turn payloads"
-    );
-    assert_eq!(DbSlotState::from_pb(pb), DbSlotState::Pending);
 }

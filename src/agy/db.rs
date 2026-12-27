@@ -22,18 +22,12 @@ const SQLITE_WAL_HEADER_BYTES: u64 = 32;
 const SQLITE_MAGIC_PREFIX: &[u8; 16] = b"SQLite format 3\0";
 
 /// Compact summary of recent retry anomalies sniffed from `gen_metadata` (`chat.17`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetryAnomalySummary {
     /// Total actionable retry attempts observed across recent own turns.
     pub retry_count: u64,
     /// Actionable retries classified as HTTP 429 / rate-limit / quota exhaustion.
     pub retries_429: u64,
-    /// Actionable retries classified as HTTP 503 / capacity / overload.
-    pub retries_503: u64,
-    /// Actionable retries in all other non-canceled categories (5xx, timeout, disconnect, etc.).
-    pub retries_other: u64,
-    /// Cumulative retry backoff delay in seconds across recent retries.
-    pub total_retry_delay_secs: f64,
     /// Classification of the most recent actionable retry anomaly.
     pub latest_class: RetryStatusClass,
     /// Explicit HTTP status code (`429`, `503`, `500`, `502`, `504`, etc.) of the latest anomaly.
@@ -63,28 +57,6 @@ pub struct ConversationMetrics {
 pub trait ConversationReader {
     /// Returns conversation generation speed, TTFT, thinking tokens, and retry anomalies.
     fn conversation_metrics(&self, conversation_id: &str) -> ConversationMetrics;
-}
-
-/// Production [`ConversationReader`] backed by an AGY CLI directory (`<cli_dir>/conversations/*.db`).
-#[derive(Debug, Clone)]
-pub struct SqliteConversationReader {
-    /// AGY CLI data directory containing `conversations/<uuid>.db`.
-    pub cli_dir: PathBuf,
-}
-
-impl SqliteConversationReader {
-    /// Constructs a reader targeting an explicit AGY CLI data directory.
-    pub fn new(cli_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            cli_dir: cli_dir.into(),
-        }
-    }
-}
-
-impl ConversationReader for SqliteConversationReader {
-    fn conversation_metrics(&self, conversation_id: &str) -> ConversationMetrics {
-        query_conversation_metadata_in(&self.cli_dir, conversation_id)
-    }
 }
 
 pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
@@ -182,11 +154,6 @@ pub(crate) fn safe_sqlite_metadata(db_path: &Path) -> Option<fs::Metadata> {
         PathCheck::Valid(meta) => Some(meta),
         PathCheck::Missing | PathCheck::Unsafe => None,
     }
-}
-
-#[cfg(test)]
-pub(crate) fn is_safe_sqlite_file(db_path: &Path) -> bool {
-    safe_sqlite_metadata(db_path).is_some()
 }
 
 /// Validated non-symlink UUID conversation `.db` entry discovered in a `conversations/` directory.
@@ -298,29 +265,33 @@ pub fn is_valid_uuid(id: &str) -> bool {
         })
 }
 
-/// Extracts the canonical lowercase UUID from a `<uuid>.db` file path when its stem is a valid UUID.
-#[cfg(test)]
-fn conversation_id_from_db_path(db_path: &Path) -> Option<String> {
-    let stem = db_path.file_stem()?.to_str()?.trim();
-    is_valid_uuid(stem).then(|| stem.to_ascii_lowercase())
-}
-
 /// File-level change fingerprint for a SQLite database and its `-wal` sidecar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub(crate) struct DbFileFingerprint {
+    #[prost(int64, tag = "1")]
     pub(crate) db_mtime_secs: i64,
+    #[prost(uint32, tag = "2")]
     pub(crate) db_mtime_nanos: u32,
+    #[prost(int64, tag = "3")]
     pub(crate) db_ctime_secs: i64,
+    #[prost(uint32, tag = "4")]
     pub(crate) db_ctime_nanos: u32,
+    #[prost(uint64, tag = "5")]
     pub(crate) db_size_bytes: u64,
     /// SQLite header `header[24..28]` file change counter (`Some` when read from header).
+    #[prost(uint32, optional, tag = "6")]
     pub(crate) change_counter: Option<u32>,
     /// Normalized to `0` when `wal_size_bytes == 0` so AGY startup touching idle 0-byte
     /// `-wal` files does not trigger redundant re-scans.
+    #[prost(int64, tag = "7")]
     pub(crate) wal_mtime_secs: i64,
+    #[prost(uint32, tag = "8")]
     pub(crate) wal_mtime_nanos: u32,
+    #[prost(int64, tag = "9")]
     pub(crate) wal_ctime_secs: i64,
+    #[prost(uint32, tag = "10")]
     pub(crate) wal_ctime_nanos: u32,
+    #[prost(uint64, tag = "11")]
     pub(crate) wal_size_bytes: u64,
 }
 
@@ -430,16 +401,6 @@ pub(crate) fn inspect_ready_sqlite_db(db_path: &Path) -> Option<ReadySqliteDb> {
         fingerprint: build_db_fingerprint(&db_meta, sidecars.wal, Some(change_counter)),
         quiescent: sidecars.quiescent,
     })
-}
-
-/// Zero-lock 100-byte SQLite header readiness check run before `sqlite3_open_v2`.
-///
-/// Rejects symlinks, files shorter than 100 bytes, non-SQLite magic headers, non-empty or
-/// symlinked rollback `<db>-journal` sidecars, and uninitialized databases whose schema has
-/// neither been committed to the main DB (`page_count >= 2 && schema_cookie > 0`) nor written
-/// to a non-empty WAL sidecar (`wal_size_bytes > 32`).
-pub fn is_sqlite_db_ready_for_read(db_path: &Path) -> bool {
-    inspect_ready_sqlite_db(db_path).is_some()
 }
 
 fn sqlite_immutable_uri(path: &Path) -> Option<String> {
@@ -586,17 +547,8 @@ fn record_retry_anomaly(summary: &mut RetryAnomalySummary, attempt: &RetryAttemp
         summary.latest_status_code = attempt.status_code;
     }
     summary.retry_count = summary.retry_count.saturating_add(1);
-    let bucket = match attempt.status_class {
-        RetryStatusClass::RateLimit429 => &mut summary.retries_429,
-        RetryStatusClass::Capacity503 => &mut summary.retries_503,
-        _ => &mut summary.retries_other,
-    };
-    *bucket = bucket.saturating_add(1);
-    if let Some(d) = attempt
-        .retry_delay_secs
-        .filter(|d| d.is_finite() && *d > 0.0)
-    {
-        summary.total_retry_delay_secs += d;
+    if attempt.status_class == RetryStatusClass::RateLimit429 {
+        summary.retries_429 = summary.retries_429.saturating_add(1);
     }
 }
 
@@ -823,32 +775,6 @@ pub(crate) fn query_conversation_snapshot_for_id(
     (metrics, active_turn)
 }
 
-/// Extracts requested conversation metrics and/or active Orchestrator turn in a single `gen_metadata` pass.
-#[cfg(test)]
-fn query_conversation_snapshot_from_conn(
-    conn: &Connection,
-    needs_metrics: bool,
-    needs_orchestrator_phase: bool,
-) -> (ConversationMetrics, ActiveOrchestratorTurn) {
-    let expected_id = conn
-        .path()
-        .and_then(|p| conversation_id_from_db_path(Path::new(p)));
-    query_conversation_snapshot_for_id(
-        conn,
-        expected_id.as_deref(),
-        needs_metrics,
-        needs_orchestrator_phase,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn query_active_orchestrator_turn_from_conn(
-    conn: &Connection,
-    expected_conversation_id: Option<&str>,
-) -> ActiveOrchestratorTurn {
-    query_conversation_snapshot_for_id(conn, expected_conversation_id, false, true).1
-}
-
 /// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts conversation metrics
 /// and/or active Orchestrator turn under seqlock verification.
 pub(crate) fn query_conversation_snapshot_in(
@@ -872,15 +798,6 @@ pub(crate) fn query_conversation_snapshot_in(
         ))
     })
     .map_or_default(|(snap, _)| snap)
-}
-
-/// Resolves `<cli_dir>/conversations/<conversation_id>.db` and extracts conversation metrics
-/// under seqlock verification.
-pub(crate) fn query_conversation_metadata_in(
-    cli_dir: &Path,
-    conversation_id: &str,
-) -> ConversationMetrics {
-    query_conversation_snapshot_in(cli_dir, conversation_id, true, false).0
 }
 
 #[cfg(test)]
@@ -967,7 +884,7 @@ mod tests {
             resp: Option<&str>,
         ) {
             assert_eq!(
-                query_active_orchestrator_turn_from_conn(&self.0, Some(UUID)),
+                query_conversation_snapshot_for_id(&self.0, Some(UUID), false, true).1,
                 orch_turn(phase, disp, resp)
             );
         }
@@ -1035,57 +952,56 @@ mod tests {
     }
 
     #[test]
-    fn query_real_sqlite_db_in_temp_dir() {
-        let (dir, conn, uuid) = create_temp_conv_db();
-        let spec = GenBlobSpec {
-            output_tok: 100,
-            dur_secs: 2,
-            ..Default::default()
-        };
-        insert_gen_spec(&conn, 1, spec);
-        drop(conn);
+    fn speed_and_median_cover_odd_even_empty_invalid_and_incomplete_rows() {
+        assert_eq!(compute_median(&[]), None);
+        assert_eq!(compute_median(&[30.0, 10.0, 20.0]), Some(20.0));
+        assert_eq!(compute_median(&[40.0, 10.0, 20.0, 30.0]), Some(25.0));
 
-        let reader = SqliteConversationReader::new(dir.path());
-        assert_eq!(reader.conversation_metrics(uuid).speed, Some(50.0));
-        assert_eq!(reader.conversation_metrics("invalid").speed, None);
-    }
-
-    #[test]
-    fn falls_back_when_newest_row_is_incomplete() {
+        // Falls back past incomplete newest row and ignores invalid conversation IDs.
         let (dir, conn, uuid) = create_temp_conv_db();
-        let spec = GenBlobSpec {
-            output_tok: 100,
-            dur_secs: 2,
-            ..Default::default()
-        };
-        insert_gen_spec(&conn, 1, spec);
+        insert_gen_spec(
+            &conn,
+            1,
+            GenBlobSpec {
+                output_tok: 100,
+                dur_secs: 2,
+                ..Default::default()
+            },
+        );
         insert_gen(&conn, 2, &[0x12, 0x00]);
         drop(conn);
+        assert_eq!(
+            query_conversation_snapshot_in(dir.path(), uuid, true, false)
+                .0
+                .speed,
+            Some(50.0)
+        );
+        assert_eq!(
+            query_conversation_snapshot_in(dir.path(), "invalid", true, false)
+                .0
+                .speed,
+            None
+        );
 
-        let meta = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
-        assert_eq!(meta.speed, Some(50.0));
-    }
+        // Odd 9-turn median + weighted 5-turn speed + last turn speed.
+        let (dir_odd, conn_odd, uuid_odd) = create_temp_conv_db();
+        insert_speeds(&conn_odd, 0, &[5, 10, 20, 30, 40, 80, 90, 100, 110, 120]);
+        drop(conn_odd);
+        let m_odd = query_conversation_snapshot_in(dir_odd.path(), uuid_odd, true, false).0;
+        assert_eq!(
+            (m_odd.speed, m_odd.median_speed, m_odd.last_turn_speed),
+            (Some(100.0), Some(80.0), Some(120.0))
+        );
 
-    #[test]
-    fn median_speed_odd_nine_turns_and_weighted_five_turns() {
-        let (dir, conn, uuid) = create_temp_conv_db();
-        insert_speeds(&conn, 0, &[5, 10, 20, 30, 40, 80, 90, 100, 110, 120]);
-        drop(conn);
-
-        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
-        assert_eq!(m.speed, Some(100.0));
-        assert_eq!(m.median_speed, Some(80.0));
-        assert_eq!(m.last_turn_speed, Some(120.0));
-    }
-
-    #[test]
-    fn median_speed_even_turns_averages_middle_two() {
-        let (dir, conn, uuid) = create_temp_conv_db();
-        insert_speeds(&conn, 1, &[100, 20, 60, 40]);
-        drop(conn);
-
-        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
-        assert_eq!((m.median_speed, m.speed), (Some(50.0), Some(55.0)));
+        // Even 4-turn median averages middle two.
+        let (dir_even, conn_even, uuid_even) = create_temp_conv_db();
+        insert_speeds(&conn_even, 1, &[100, 20, 60, 40]);
+        drop(conn_even);
+        let m_even = query_conversation_snapshot_in(dir_even.path(), uuid_even, true, false).0;
+        assert_eq!(
+            (m_even.median_speed, m_even.speed),
+            (Some(50.0), Some(55.0))
+        );
     }
 
     #[test]
@@ -1101,15 +1017,95 @@ mod tests {
         insert_gen_spec(&conn, 2, GenBlobSpec::default());
         drop(conn);
 
-        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        let m = query_conversation_snapshot_in(dir.path(), uuid, true, false).0;
         assert_eq!((m.thinking_tokens, m.speed), (Some(250), Some(175.0)));
     }
 
     #[test]
-    fn compute_median_handles_empty_odd_and_even() {
-        assert_eq!(compute_median(&[]), None);
-        assert_eq!(compute_median(&[30.0, 10.0, 20.0]), Some(20.0));
-        assert_eq!(compute_median(&[40.0, 10.0, 20.0, 30.0]), Some(25.0));
+    fn header_readiness_rejects_uninitialized_and_journaled_dbs_while_accepting_wal_and_non_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let zero_db = root.join("zero.db");
+        fs::write(&zero_db, b"").unwrap();
+        assert!(inspect_ready_sqlite_db(&zero_db).is_none());
+
+        let short_db = root.join("short.db");
+        fs::write(&short_db, b"SQLite format 3\0short").unwrap();
+        assert!(inspect_ready_sqlite_db(&short_db).is_none());
+
+        let bad_magic = root.join("bad_magic.db");
+        fs::write(&bad_magic, [0x42u8; 100]).unwrap();
+        assert!(inspect_ready_sqlite_db(&bad_magic).is_none());
+
+        let mut uninit_hdr = [0u8; 100];
+        uninit_hdr[0..16].copy_from_slice(b"SQLite format 3\0");
+        uninit_hdr[18] = 1;
+        uninit_hdr[19] = 1;
+        uninit_hdr[28..32].copy_from_slice(&1u32.to_be_bytes());
+        let uninit_db = root.join("uninit.db");
+        fs::write(&uninit_db, uninit_hdr).unwrap();
+        assert!(inspect_ready_sqlite_db(&uninit_db).is_none());
+
+        fs::write(root.join("uninit.db-wal"), [0u8; 32]).unwrap();
+        assert!(inspect_ready_sqlite_db(&uninit_db).is_none());
+
+        fs::write(root.join("uninit.db-wal"), [0u8; 64]).unwrap();
+        assert!(inspect_ready_sqlite_db(&uninit_db).is_some());
+
+        let non_wal = root.join("non_wal.db");
+        let conn = Connection::open(&non_wal).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(inspect_ready_sqlite_db(&non_wal).is_some());
+
+        let journal = root.join("non_wal.db-journal");
+        fs::write(&journal, b"active-rollback-journal").unwrap();
+        assert!(inspect_ready_sqlite_db(&non_wal).is_none());
+
+        fs::write(&journal, b"").unwrap();
+        assert!(inspect_ready_sqlite_db(&non_wal).is_some());
+
+        let wal_db = root.join("live_wal.db");
+        let wal_conn = Connection::open(&wal_db).unwrap();
+        wal_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 INSERT INTO gen_metadata (idx, data) VALUES (1, X'0102');",
+            )
+            .unwrap();
+        assert!(inspect_ready_sqlite_db(&wal_db).is_some());
+        drop(wal_conn);
+        assert!(inspect_ready_sqlite_db(&wal_db).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn header_readiness_rejects_symlinked_journal_and_db() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let valid_db = root.join("real.db");
+        let conn = Connection::open(&valid_db).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        drop(conn);
+        assert!(inspect_ready_sqlite_db(&valid_db).is_some());
+
+        let sym_db = root.join("link.db");
+        symlink(&valid_db, &sym_db).unwrap();
+        assert!(inspect_ready_sqlite_db(&sym_db).is_none());
+
+        let dummy = root.join("empty_target");
+        fs::write(&dummy, b"").unwrap();
+        symlink(&dummy, root.join("real.db-journal")).unwrap();
+        assert!(inspect_ready_sqlite_db(&valid_db).is_none());
     }
 
     #[test]
@@ -1200,7 +1196,7 @@ mod tests {
         // Missing DB with clean sidecars is Missing; dangling symlink & poisoned missing are Unsafe.
         let missing = conv.join("absent.db");
         assert!(matches!(inspect_sqlite_path(&missing), PathCheck::Missing));
-        assert!(!is_safe_sqlite_file(&missing));
+        assert!(safe_sqlite_metadata(&missing).is_none());
 
         let dangling = conv.join("dangling.db");
         symlink(ext.join("does_not_exist.db"), &dangling).unwrap();
@@ -1259,14 +1255,10 @@ mod tests {
         );
         drop(conn);
 
-        let m = SqliteConversationReader::new(dir.path()).conversation_metrics(uuid);
+        let m = query_conversation_snapshot_in(dir.path(), uuid, true, false).0;
         assert_eq!((m.speed, m.ttft_secs), (Some(100.0), Some(1.0)));
         let a = m.retry_anomaly.unwrap();
-        assert_eq!(
-            (a.retry_count, a.retries_429, a.retries_503, a.retries_other),
-            (2, 1, 1, 0)
-        );
-        assert!((a.total_retry_delay_secs - 3.5).abs() < 1e-6);
+        assert_eq!((a.retry_count, a.retries_429), (2, 1));
         assert_eq!(a.latest_class, RetryStatusClass::Capacity503);
         assert_eq!(a.latest_status_code, Some(503));
     }
@@ -1331,7 +1323,7 @@ mod tests {
                 ..gen_for(9, e_disp, e_resp)
             },
         );
-        let (snap_meta, snap_turn) = query_conversation_snapshot_from_conn(&db.0, true, true);
+        let (snap_meta, snap_turn) = query_conversation_snapshot_for_id(&db.0, None, true, true);
         assert_eq!(snap_meta.speed, Some(60.0));
         assert_eq!(
             snap_turn,

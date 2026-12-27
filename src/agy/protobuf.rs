@@ -41,12 +41,8 @@
 //!   - `created_at` (`google.protobuf.Timestamp`): field `2` (`seconds=1`)
 
 use prost::Message;
-use serde::{Deserialize, Serialize};
 
 use crate::sys::fmt::{ascii_values_conflict, trimmed_non_empty};
-
-/// Maximum character length preserved for decoded `RetryAttempt.error` excerpts.
-const MAX_RETRY_ERROR_CHARS: usize = 320;
 
 /// Minimum streaming decode duration (seconds) accepted as a valid turn speed sample.
 const MIN_TURN_DECODE_SECS: f64 = 0.01;
@@ -298,8 +294,7 @@ pub struct UsageAttemptRecord {
 }
 
 /// Normalized retry/error status classification extracted from `RetryAttempt`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RetryStatusClass {
     /// HTTP 429 / `RESOURCE_EXHAUSTED` / rate-limit / quota exhaustion.
     RateLimit429,
@@ -320,11 +315,11 @@ pub enum RetryStatusClass {
     Other,
 }
 
-/// Decoded error, status classification, and backoff delay from a `RetryAttempt` protobuf message.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Decoded error presence, status classification, and backoff delay from a `RetryAttempt` protobuf message.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RetryAttemptRecord {
-    /// Trimmed error excerpt (`RetryAttempt` field `3`), capped at 320 chars.
-    pub error: Option<String>,
+    /// `true` when `RetryAttempt` field `3` carried a non-empty error message.
+    pub has_error: bool,
     /// Raw proto `reason_code` (`RetryAttempt` field `5`).
     pub reason_code: u32,
     /// Extracted HTTP status code (`429`, `503`, `500`, `502`, `504`, etc.) when identified.
@@ -340,7 +335,7 @@ impl RetryAttemptRecord {
     /// (error message, non-terminal reason code, explicit HTTP code, or positive backoff delay).
     pub fn is_anomaly(&self) -> bool {
         self.status_class != RetryStatusClass::Canceled
-            && (self.error.is_some()
+            && (self.has_error
                 || (self.reason_code > 0 && self.reason_code != 3)
                 || self.status_code.is_some()
                 || self
@@ -497,16 +492,6 @@ fn trim_opt(value: Option<&str>) -> Option<String> {
     trimmed_non_empty(value).map(str::to_string)
 }
 
-fn truncate_error_excerpt(value: Option<&str>) -> Option<String> {
-    let trimmed = trim_opt(value)?;
-    if trimmed.chars().count() <= MAX_RETRY_ERROR_CHARS {
-        return Some(trimmed);
-    }
-    let mut out: String = trimmed.chars().take(MAX_RETRY_ERROR_CHARS - 1).collect();
-    out.push('…');
-    Some(out)
-}
-
 fn extract_origin_cascade_id(entries: &[ProtoStringMapEntry]) -> Option<String> {
     entries
         .iter()
@@ -527,11 +512,10 @@ fn decode_retry_attempts(
         if let Some(usage) = retry.usage {
             usages.push(usage.into_attempt_record());
         }
-        let error = truncate_error_excerpt(retry.error.as_deref());
-        let (status_class, status_code) =
-            classify_retry_attempt(error.as_deref(), retry.reason_code);
+        let error = trimmed_non_empty(retry.error.as_deref());
+        let (status_class, status_code) = classify_retry_attempt(error, retry.reason_code);
         attempts.push(RetryAttemptRecord {
-            error,
+            has_error: error.is_some(),
             reason_code: retry.reason_code,
             status_code,
             status_class,
@@ -597,7 +581,7 @@ impl GenMetadataRecord {
     /// satisfy the minimum decode duration and [`MAX_TURN_SPEED_TPS`] bounds.
     pub fn decode_speed_tps(&self) -> Option<f64> {
         let secs = self.decode_secs?;
-        is_sane_decode_speed(self.output_tokens, secs).then(|| (self.output_tokens as f64) / secs)
+        is_sane_decode_speed(self.output_tokens, secs).then_some((self.output_tokens as f64) / secs)
     }
 
     /// Returns completed turn timing/output metrics when speed sanity bounds are satisfied.
@@ -1043,14 +1027,14 @@ mod tests {
     }
 
     fn rrec(
-        err: &str,
+        has_error: bool,
         r: u32,
         sc: Option<u16>,
         cls: RetryStatusClass,
         d: Option<f64>,
     ) -> RetryAttemptRecord {
         RetryAttemptRecord {
-            error: Some(err.into()),
+            has_error,
             reason_code: r,
             status_code: sc,
             status_class: cls,
@@ -1084,66 +1068,27 @@ mod tests {
     }
 
     #[test]
-    fn metadata_speed_valid_and_invalid() {
-        let spec = GenBlobSpec {
-            output_tok: 100,
-            dur_secs: 2,
-            ..Default::default()
-        };
-        assert_eq!(gen_rec(spec).decode_speed_tps(), Some(50.0));
+    fn resolved_output_uses_max_of_f3_and_f9_plus_f10() {
         assert_eq!(extract_gen_metadata_record(&[0x0a, 0xff]), None);
         assert_eq!(extract_gen_metadata_record(&[]), None);
-    }
 
-    #[test]
-    fn turn_metrics_extracts_ttft_and_short_decode() {
-        let spec = GenBlobSpec {
-            output_tok: 100,
-            ttft_secs: 1,
-            dur_secs: 2,
-            ..Default::default()
-        };
-        assert_eq!(
-            gen_rec(spec).turn_metrics(),
-            Some(TurnMetrics {
-                output_tokens: 100,
-                thinking_tokens: None,
-                decode_secs: 2.0,
-                ttft_secs: Some(1.0)
-            })
-        );
-    }
-
-    #[test]
-    fn turn_metrics_extracts_thinking_tokens() {
-        let spec = GenBlobSpec {
-            output_tok: 350,
-            thinking_tok: 250,
-            dur_secs: 2,
-            ..Default::default()
-        };
-        assert_eq!(
-            gen_rec(spec).turn_metrics(),
-            Some(TurnMetrics {
-                output_tokens: 350,
-                thinking_tokens: Some(250),
-                decode_secs: 2.0,
-                ttft_secs: None
-            })
-        );
-    }
-
-    #[test]
-    fn resolved_output_uses_max_of_f3_and_f9_plus_f10() {
         let split = encode_gen_blob(GenBlobSpec {
             thinking_tok: 40,
             resp_out_tok: 60,
+            ttft_secs: 1,
             dur_secs: 2,
             ..Default::default()
         });
         let r = extract_gen_metadata_record(&split).unwrap();
-        let t = r.turn_metrics().unwrap();
-        assert_eq!((t.output_tokens, t.thinking_tokens), (100, Some(40)));
+        assert_eq!(
+            r.turn_metrics(),
+            Some(TurnMetrics {
+                output_tokens: 100,
+                thinking_tokens: Some(40),
+                decode_secs: 2.0,
+                ttft_secs: Some(1.0),
+            })
+        );
         assert_eq!(
             (r.output_tokens, r.thinking_tokens, r.decode_speed_tps()),
             (100, 40, Some(50.0))
@@ -1399,11 +1344,11 @@ mod tests {
             ..Default::default()
         });
         let expected = vec![
-            rrec(e0, 429, Some(429), RateLimit429, Some(1.5)),
-            rrec(e1, 0, Some(503), Capacity503, Some(2.0)),
-            rrec(e2, 0, Some(502), Upstream5xx, Some(0.5)),
-            rrec(e3, 0, None, Timeout, Some(3.0)),
-            rrec(e4, 0, None, Canceled, None),
+            rrec(true, 429, Some(429), RateLimit429, Some(1.5)),
+            rrec(true, 0, Some(503), Capacity503, Some(2.0)),
+            rrec(true, 0, Some(502), Upstream5xx, Some(0.5)),
+            rrec(true, 0, None, Timeout, Some(3.0)),
+            rrec(true, 0, None, Canceled, None),
         ];
 
         let rec = extract_gen_metadata_record(&gen_blob).unwrap();
@@ -1419,13 +1364,7 @@ mod tests {
         });
         let step = extract_step_metadata_record(&step_blob).unwrap();
         assert_eq!(step.origin_cascade_id.as_deref(), Some(b_lo));
-        let exp_step = vec![rrec(
-            "504 Gateway Timeout",
-            504,
-            Some(504),
-            Upstream5xx,
-            Some(4.0),
-        )];
+        let exp_step = vec![rrec(true, 504, Some(504), Upstream5xx, Some(4.0))];
         assert_eq!(step.retry_attempts, exp_step);
 
         assert_cls("HTTP 500 Internal Server Error", Upstream5xx, Some(500));

@@ -11,7 +11,7 @@ use agy_statusline::agy::protobuf::{
     MAX_TURN_SPEED_TPS, MIN_TIMESTAMP_SECS,
 };
 use agy_statusline::config::layout::{GlyphMode, LayoutConfig, ThemeStyle, VisualStyle, WidgetId};
-use agy_statusline::statusline::render::{build_progress_bar, write_statusline};
+use agy_statusline::statusline::render::{build_progress_bar_with_chars, write_statusline};
 use agy_statusline::statusline::StatuslinePayload;
 use agy_statusline::sys::git::GitInfo;
 
@@ -133,9 +133,10 @@ proptest! {
         pct in any::<f64>(),
         bar_len in 0usize..100,
     ) {
-        let (bar, clamped) = build_progress_bar(pct, bar_len);
-        prop_assert!(clamped.is_finite() && (0.0..=100.0).contains(&clamped));
+        let chars = ['█', '▓', '▒', '░', '·'];
+        let bar = build_progress_bar_with_chars(pct, bar_len, chars);
         prop_assert_eq!(bar.chars().count(), bar_len.clamp(4, 40));
+        prop_assert!(bar.chars().all(|c| chars.contains(&c)));
     }
 
     #[test]

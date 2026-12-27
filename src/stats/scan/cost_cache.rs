@@ -12,8 +12,7 @@ use prost::Message as _;
 use super::summaries::resolve_descendant_conversation_ids;
 use super::{
     db_file_fingerprint, deduplicate_parent_priority_turns, extract_sqlite_db_turns,
-    merge_raw_turn, DbFileFingerprint, PbDbFingerprint, PbRawTurn, RawTurn, StringInterner,
-    TurnPricer,
+    merge_raw_turn, DbFileFingerprint, PbRawTurn, RawTurn, StringInterner, TurnPricer,
 };
 use crate::agy::db::{
     is_valid_uuid, query_conversation_snapshot_for_id, read_db_with_seqlock,
@@ -134,7 +133,7 @@ struct PbDbEntry {
     #[prost(uint32, tag = "2")]
     state: u32,
     #[prost(message, optional, tag = "3")]
-    fp: Option<PbDbFingerprint>,
+    fp: Option<DbFileFingerprint>,
     /// Pre-encoded [`PbDbTurns`] bytes; carried verbatim across incremental shard updates.
     #[prost(bytes = "vec", tag = "4")]
     turns_pb: Vec<u8>,
@@ -165,16 +164,14 @@ struct PbDbEntryHeader {
     #[prost(uint32, tag = "2")]
     state: u32,
     #[prost(message, optional, tag = "3")]
-    fp: Option<PbDbFingerprint>,
+    fp: Option<DbFileFingerprint>,
 }
 
 impl PbDbEntryHeader {
     fn matches_stat(&self, current: Option<DbFileFingerprint>) -> bool {
         match (self.state, self.fp, current) {
             (PB_DB_STATE_ABSENT, _, None) => true,
-            (PB_DB_STATE_VERIFIED, Some(fp), Some(cur)) => {
-                DbFileFingerprint::from(fp).matches_stat(&cur)
-            }
+            (PB_DB_STATE_VERIFIED, Some(fp), Some(cur)) => fp.matches_stat(&cur),
             _ => false,
         }
     }
@@ -196,7 +193,7 @@ struct ShardHeader {
     #[prost(uint32, tag = "6")]
     conv_dir_mtime_nanos: u32,
     #[prost(message, optional, tag = "7")]
-    summaries_fp: Option<PbDbFingerprint>,
+    summaries_fp: Option<DbFileFingerprint>,
     #[prost(uint64, tag = "8")]
     topology_checked_at: u64,
     #[prost(message, optional, tag = "9")]
@@ -242,7 +239,7 @@ impl ShardHeader {
         payload_total_subagents: usize,
         descendant_count: usize,
     ) -> bool {
-        let cached_sum = self.summaries_fp.map(DbFileFingerprint::from);
+        let cached_sum = self.summaries_fp;
         if cached_sum.is_some() != summaries_fp.is_some() || conv_dir_mtime != self.conv_dir_mtime()
         {
             return false;
@@ -345,9 +342,7 @@ impl DbSlotState {
         let (state, fp, turns_pb) = match self {
             Self::Pending | Self::Unverified(_) => (PB_DB_STATE_PENDING, None, Vec::new()),
             Self::Absent => (PB_DB_STATE_ABSENT, None, Vec::new()),
-            Self::Verified { fp, turns_pb } => {
-                (PB_DB_STATE_VERIFIED, Some((*fp).into()), turns_pb.clone())
-            }
+            Self::Verified { fp, turns_pb } => (PB_DB_STATE_VERIFIED, Some(*fp), turns_pb.clone()),
         };
         PbDbEntry {
             id,
@@ -361,7 +356,7 @@ impl DbSlotState {
         match (entry.state, entry.fp) {
             (PB_DB_STATE_ABSENT, _) => Self::Absent,
             (PB_DB_STATE_VERIFIED, Some(fp)) => Self::Verified {
-                fp: fp.into(),
+                fp,
                 turns_pb: entry.turns_pb,
             },
             _ => Self::Pending,
@@ -743,7 +738,7 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
             (
                 true,
                 h.conv_dir_mtime(),
-                h.summaries_fp.map(DbFileFingerprint::from),
+                h.summaries_fp,
                 h.topology_checked_at,
             )
         } else {
@@ -762,7 +757,7 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                     Some(h) => (
                         false,
                         h.conv_dir_mtime(),
-                        h.summaries_fp.map(DbFileFingerprint::from),
+                        h.summaries_fp,
                         h.topology_checked_at,
                     ),
                     None => (false, None, None, 0),
@@ -853,7 +848,7 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
                 complete,
                 conv_dir_mtime_secs: eff_conv_dir_mtime.map(|(secs, _)| secs),
                 conv_dir_mtime_nanos: eff_conv_dir_mtime.map_or(0, |(_, nanos)| nanos),
-                summaries_fp: eff_summaries_fp.map(Into::into),
+                summaries_fp: eff_summaries_fp,
                 topology_checked_at: eff_topology_checked_at,
                 pricing_fp: Some(pricing_fp),
                 cost: complete.then_some(cost).flatten(),
@@ -870,57 +865,6 @@ pub(crate) fn estimate_conversation_cost_detailed<'a>(
     }
 
     (cost, stats)
-}
-
-/// Estimates the subtotal for priced usage in a SQLite conversation and any descendant subagents,
-/// incrementally reusing cached per-DB turns under `budget` and persisting progress to
-/// `cost_<uuid>.pb`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards explicit incremental cost cache parameters"
-)]
-pub(crate) fn estimate_conversation_cost_usd_with_pre_scanned_parent<'a>(
-    cli_dir: &Path,
-    conversation_id: &str,
-    resolve_pricing: impl FnOnce() -> Cow<'a, PricingCatalog>,
-    pre_scanned_parent: Option<PreScannedParent>,
-    cache_target: Option<(&Path, PricingFileFingerprint)>,
-    existing_miss: Option<CostCacheMiss>,
-    now_unix_secs: u64,
-    payload_total_subagents: usize,
-    budget: ScanBudget,
-) -> Option<ConversationCost> {
-    estimate_conversation_cost_detailed(
-        cli_dir,
-        conversation_id,
-        resolve_pricing,
-        pre_scanned_parent,
-        cache_target,
-        existing_miss,
-        now_unix_secs,
-        payload_total_subagents,
-        budget,
-    )
-    .0
-}
-
-#[cfg(test)]
-fn estimate_conversation_cost_usd(
-    cli_dir: &Path,
-    conversation_id: &str,
-    pricing: &PricingCatalog,
-) -> Option<ConversationCost> {
-    estimate_conversation_cost_usd_with_pre_scanned_parent(
-        cli_dir,
-        conversation_id,
-        || Cow::Borrowed(pricing),
-        None,
-        None,
-        None,
-        0,
-        0,
-        ScanBudget::Unlimited,
-    )
 }
 
 #[cfg(test)]

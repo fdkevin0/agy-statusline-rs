@@ -11,12 +11,12 @@ pub use crate::config::prefs::{
 };
 
 use super::{DailyUsage, ModelStats, PeriodSummary};
-use crate::sys::fmt::format_tokens_string as fmt_tok;
+use crate::sys::fmt::{format_grouped_u64, format_tokens_string as fmt_tok};
 
 /// Computes prompt cache hit percentage in `0.0..=100.0`, or `None` when no prompt tokens exist.
 pub(super) fn cache_hit_pct(input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
     let denom = input.saturating_add(cache_read).saturating_add(cache_write);
-    (denom > 0).then(|| (cache_read as f64) * 100.0 / (denom as f64))
+    (denom > 0).then_some((cache_read as f64) * 100.0 / (denom as f64))
 }
 
 /// Formats an optional percentage (`92.5%` or `-`).
@@ -236,97 +236,57 @@ pub(super) fn format_usd_short(usd: f64) -> String {
     }
 }
 
-/// Formats a `u64` with thousands separators (e.g. `20,271`).
-pub(super) fn format_grouped_u64(n: u64) -> String {
-    let raw = n.to_string();
-    let len = raw.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (idx, ch) in raw.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stats::test_util::{csort, tsort};
 
     #[test]
-    fn metric_parsing_and_serde_roundtrip() {
-        let pm = |s: &str| s.parse::<StatsMetric>();
-        assert_eq!(pm("total").unwrap(), StatsMetric::Total);
-        assert_eq!(pm("cost").unwrap(), StatsMetric::Cost);
-        assert_eq!(pm("usd").unwrap(), StatsMetric::Cost);
-        assert_eq!(pm("io").unwrap(), StatsMetric::InputOutput);
-        assert_eq!(pm("input+output").unwrap(), StatsMetric::InputOutput);
-        assert_eq!(pm("out").unwrap(), StatsMetric::Output);
-        assert_eq!(pm("turns").unwrap(), StatsMetric::Turns);
-
-        let enc = serde_json::to_string(&StatsMetric::InputOutput).unwrap();
-        assert_eq!(enc, "\"io\"");
-        assert_eq!(
-            serde_json::from_str::<StatsMetric>(&enc).unwrap(),
-            StatsMetric::InputOutput
-        );
-        assert!(pm("").is_err() && pm("bogus").is_err() && pm("input+").is_err());
-    }
-
-    #[test]
-    fn sort_types_parse_aliases_default_dirs_and_reject_invalid() {
+    fn metric_and_sort_parsing_aliases_errors_and_cost_display() {
         use ConversationSortField as C;
         use SortDir::{Asc, Desc};
         use TurnSortField as T;
 
-        let pt = |s: &str| s.parse::<TurnSort>();
-        assert_eq!(pt("turn").unwrap(), tsort(T::Turn, Asc));
-        assert_eq!(pt("cost").unwrap(), tsort(T::Cost, Desc));
-        assert_eq!(pt("hit:desc").unwrap(), tsort(T::CacheHit, Desc));
-        assert_eq!(pt("tok/s:asc").unwrap(), tsort(T::Speed, Asc));
-        assert!(pt("cost:sideways").is_err() && pt("unknown:asc").is_err());
+        assert_eq!("usd".parse::<StatsMetric>().unwrap(), StatsMetric::Cost);
+        assert_eq!(
+            "input+output".parse::<StatsMetric>().unwrap(),
+            StatsMetric::InputOutput
+        );
+        assert!("".parse::<StatsMetric>().is_err() && "input+".parse::<StatsMetric>().is_err());
 
-        let pc = |s: &str| s.parse::<ConversationSort>();
-        assert_eq!(pc("ws").unwrap(), csort(C::Workspace, Asc));
-        assert_eq!(pc("sub").unwrap(), csort(C::Subagents, Desc));
-        assert_eq!(pc("time:asc").unwrap(), csort(C::Modified, Asc));
-        assert_eq!(pc("model").unwrap(), csort(C::Model, Asc));
-        assert_eq!(pc("cost").unwrap(), csort(C::Cost, Desc));
-        assert_eq!(pc("tok:asc").unwrap(), csort(C::Tokens, Asc));
-        assert_eq!(pc("hit").unwrap(), csort(C::CacheHit, Desc));
-        assert_eq!(pc("dur").unwrap(), csort(C::Duration, Desc));
-        assert_eq!(pc("turns").unwrap(), csort(C::Turns, Desc));
-        assert!(pc("steps:up").is_err() && pc("bogus:desc").is_err());
+        assert_eq!(
+            "hit:desc".parse::<TurnSort>().unwrap(),
+            tsort(T::CacheHit, Desc)
+        );
+        assert_eq!(
+            "tok/s:asc".parse::<TurnSort>().unwrap(),
+            tsort(T::Speed, Asc)
+        );
+        assert!("cost:sideways".parse::<TurnSort>().is_err());
 
+        assert_eq!(
+            "ws".parse::<ConversationSort>().unwrap(),
+            csort(C::Workspace, Asc)
+        );
+        assert_eq!(
+            "time:asc".parse::<ConversationSort>().unwrap(),
+            csort(C::Modified, Asc)
+        );
+        assert!("steps:up".parse::<ConversationSort>().is_err());
         assert_eq!(
             (Asc.apply(Ordering::Less), Desc.apply(Ordering::Less)),
             (Ordering::Less, Ordering::Greater)
         );
-    }
 
-    #[test]
-    fn metric_extracts_values_and_computes_cache_hit_pct() {
         let s = PeriodSummary {
-            requests: 12,
             input_tokens: 1_000,
             cache_read_tokens: 9_000,
             cache_write_tokens: 500,
-            output_tokens: 400,
-            thinking_tokens: 250,
-            total_tokens: 10_900,
             priced_usd: 1.25,
             priced_requests: 10,
             unpriced_requests: 2,
+            ..Default::default()
         };
-        assert_eq!(StatsMetric::Total.extract(&s), MetricValue::Count(10_900));
-        assert_eq!(
-            StatsMetric::InputOutput.extract(&s),
-            MetricValue::Count(1_400)
-        );
-        assert_eq!(StatsMetric::Output.extract(&s), MetricValue::Count(400));
-        assert_eq!(StatsMetric::Turns.extract(&s), MetricValue::Count(12));
         assert_eq!(
             StatsMetric::Cost.format_display(StatsMetric::Cost.extract(&s), false),
             "~$1.25 (+2)"

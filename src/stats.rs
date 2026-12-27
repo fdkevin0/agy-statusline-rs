@@ -11,7 +11,7 @@ mod query;
 mod render;
 mod scan;
 #[cfg(test)]
-mod test_util;
+pub(crate) mod test_util;
 pub(crate) mod tui;
 
 use std::collections::HashMap;
@@ -23,13 +23,15 @@ pub use metric::{
     TurnSortField,
 };
 pub use model::*;
+#[cfg(test)]
+pub(crate) use pricing::DEFAULT_PRICING_TTL_SECS;
 pub(crate) use pricing::{
     inspect_pricing_cache, is_pricing_fingerprint_fresh, maybe_spawn_pricing_sync_if_stale,
-    pricing_cache_fingerprint, DEFAULT_PRICING_TTL_SECS, MODELS_DEV_CACHE_FILE,
+    pricing_cache_fingerprint, MODELS_DEV_CACHE_FILE,
 };
 pub use pricing::{run_pricing_command, PricingAction, PricingCatalog, SyncMode};
 pub(crate) use scan::{
-    estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
+    estimate_conversation_cost_detailed, lookup_cached_conversation_cost,
     read_parent_conversation_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
 };
 pub use scan::{
@@ -184,20 +186,7 @@ fn build_weekly_usage(today_idx: i64, daily_by_day: &HashMap<i64, u64>) -> Vec<W
         .collect()
 }
 
-pub(crate) fn load_pricing_blocking(
-    cache_dir: Option<&Path>,
-    now_unix_secs: u64,
-) -> PricingCatalog {
-    PricingCatalog::load_effective_with(
-        cache_dir,
-        SyncMode::BlockingIfStale,
-        now_unix_secs,
-        DEFAULT_PRICING_TTL_SECS,
-        pricing::fetch_models_dev_via_curl,
-    )
-}
-
-fn write_pretty_json<T: serde::Serialize, W: Write>(
+pub(in crate::stats) fn write_pretty_json<T: serde::Serialize, W: Write>(
     value: &T,
     label: &str,
     out: &mut W,
@@ -205,28 +194,6 @@ fn write_pretty_json<T: serde::Serialize, W: Write>(
     let formatted = serde_json::to_string_pretty(value)
         .map_err(|e| io::Error::other(format!("failed to serialize {label} JSON: {e}")))?;
     writeln!(out, "{formatted}")
-}
-
-#[cfg(test)]
-fn collect_stats_with_tz(
-    home: &Path,
-    days: Option<u32>,
-    now_unix_secs: u64,
-    tz: &TimeZoneSpec,
-) -> StatsReport {
-    let roots = [
-        ("cli", home.join(".gemini").join("antigravity-cli")),
-        ("desktop", home.join(".gemini").join("antigravity")),
-    ];
-    let pricing = PricingCatalog::load_effective_with(
-        Some(&home.join(".cache/agy-statusline")),
-        SyncMode::Offline,
-        now_unix_secs,
-        DEFAULT_PRICING_TTL_SECS,
-        |_| unreachable!(),
-    );
-    StatsDataset::collect_for_roots(&roots, now_unix_secs, tz, &pricing)
-        .to_report_with_metric(days, StatsMetric::Total)
 }
 
 /// Shared runtime options for `agy-statusline stats` (static output and interactive TUI).
@@ -299,7 +266,11 @@ pub fn run_conversation_stats_command<W: Write>(
     json: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let pricing = load_pricing_blocking(opts.cache_dir, opts.now_unix_secs);
+    let pricing = PricingCatalog::load_effective_in(
+        opts.cache_dir,
+        SyncMode::BlockingIfStale,
+        opts.now_unix_secs,
+    );
     let tz = TimeZoneSpec::local();
     let sort_metric = if json {
         StatsMetric::Total
@@ -354,7 +325,11 @@ pub fn run_conversations_command<W: Write>(
     json: bool,
     out: &mut W,
 ) -> io::Result<()> {
-    let pricing = load_pricing_blocking(opts.cache_dir, opts.now_unix_secs);
+    let pricing = PricingCatalog::load_effective_in(
+        opts.cache_dir,
+        SyncMode::BlockingIfStale,
+        opts.now_unix_secs,
+    );
     let tz = TimeZoneSpec::local();
     let timezone = tz.format_offset_at(i64::try_from(opts.now_unix_secs).unwrap_or(i64::MAX));
     let all_items = list_conversations(roots, &tz, opts.cache_dir, &pricing);
@@ -376,241 +351,4 @@ pub fn run_conversations_command<W: Write>(
     }
 
     render_conversations_list(&matched, &timezone, view, opts, out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agy::protobuf::GenBlobSpec;
-    use crate::stats::test_util::{gen_spec, rfc3339, seed_pricing_json, ConvDbBuilder};
-
-    fn render_ascii(report: &StatsReport) -> String {
-        let mut out = Vec::new();
-        render_stats_report_with_metric(report, StatsMetric::Total, None, true, true, &mut out)
-            .unwrap();
-        String::from_utf8(out).unwrap()
-    }
-
-    #[test]
-    fn sqlite_aggregates_cli_and_desktop_roots_with_timezone_and_medians() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let uuid = "11111111-1111-4111-8111-111111111111";
-        let desk_uuid = "22222222-2222-4222-8222-222222222222";
-        let ts_today = rfc3339("2026-11-17T20:00:00Z"); // 2026-11-18T04:00:00+08:00
-        let ts_desk = rfc3339("2026-11-17T21:00:00Z");
-        let ts_old = rfc3339("2026-11-10T10:00:00Z");
-
-        ConvDbBuilder::open_in(&home.join(".gemini/antigravity-cli"), uuid)
-            .step(1, ts_today)
-            .step(2, ts_today)
-            .step(3, ts_old)
-            .gen(
-                1,
-                GenBlobSpec {
-                    thinking_tok: 150,
-                    dur_secs: 2,
-                    ttft_nanos: 400_000_000,
-                    ..gen_spec(
-                        1,
-                        1526,
-                        "model-alpha",
-                        "Model Alpha (Medium)",
-                        (1000, 9000, 200),
-                    )
-                },
-            )
-            .gen(
-                2,
-                GenBlobSpec {
-                    thinking_tok: 300,
-                    dur_secs: 2,
-                    ttft_nanos: 600_000_000,
-                    ..gen_spec(2, 1525, "model-alpha", "Model Alpha (High)", (2000, 0, 400))
-                },
-            )
-            .gen(
-                3,
-                GenBlobSpec {
-                    thinking_tok: 50,
-                    dur_secs: 1,
-                    ttft_nanos: 250_000_000,
-                    ..gen_spec(3, 1322, "worker-tiered", "", (500, 0, 100))
-                },
-            );
-
-        ConvDbBuilder::open_in(&home.join(".gemini/antigravity"), desk_uuid)
-            .step(1, ts_desk)
-            .gen(
-                1,
-                GenBlobSpec {
-                    dur_secs: 1,
-                    ttft_nanos: 300_000_000,
-                    ..gen_spec(1, 1400, "desktop-model", "", (400, 600, 100))
-                },
-            );
-
-        let tz_plus8 = TimeZoneSpec::fixed_offset(8 * 3_600);
-        let report = collect_stats_with_tz(
-            home,
-            None,
-            rfc3339("2026-11-17T22:00:00Z") as u64,
-            &tz_plus8,
-        );
-
-        assert_eq!(
-            (
-                report.today_local.as_str(),
-                report.timezone.as_str(),
-                report.today_utc.as_str()
-            ),
-            ("2026-11-18", "UTC+08:00", "2026-11-17")
-        );
-        assert_eq!(
-            (report.first_active_date.as_deref(), report.sqlite.db_files),
-            (Some("2026-11-10"), 2)
-        );
-
-        let td = &report.windows.today;
-        assert_eq!(
-            (
-                td.requests,
-                td.input_tokens,
-                td.cache_read_tokens,
-                td.output_tokens,
-                td.thinking_tokens
-            ),
-            (3, 3400, 9600, 700, 450)
-        );
-        assert_eq!(
-            (
-                report.windows.all_time.requests,
-                report.windows.all_time.priced_requests
-            ),
-            (4, 0)
-        );
-
-        assert_eq!(report.models.len(), 3);
-        assert_eq!(
-            (
-                report.models[0].model.as_str(),
-                report.models[0].requests,
-                report.models[0].thinking_tokens
-            ),
-            ("Model Alpha", 2, 450)
-        );
-        assert!((report.models[0].median_tok_per_sec.unwrap() - 150.0).abs() < 1e-6);
-        assert!((report.models[0].median_ttft_secs.unwrap() - 0.5).abs() < 1e-6);
-        assert_eq!(
-            (
-                report.models[1].model.as_str(),
-                report.models[2].model.as_str()
-            ),
-            ("desktop-model", "worker-tiered")
-        );
-
-        let text = render_ascii(&report);
-        assert!(text.contains("Local 2026-11-18 (UTC+08:00)"));
-        assert!(!text.contains("Est. Cost") && !text.contains("unpriced"));
-        assert!(text.contains("Thinking") && text.contains("Cache Hit"));
-    }
-
-    #[test]
-    fn cached_rates_and_native_cost_enable_cost_column() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let uuid = "33333333-3333-4333-8333-333333333333";
-        let ts = rfc3339("2026-11-18T10:00:00Z");
-
-        ConvDbBuilder::open_in(&home.join(".gemini/antigravity-cli"), uuid)
-            .step(1, ts)
-            .step(2, ts)
-            .gen(
-                1,
-                GenBlobSpec {
-                    dur_secs: 10,
-                    ttft_nanos: 500_000_000,
-                    ..gen_spec(
-                        1,
-                        100,
-                        "custom-pro",
-                        "Custom Pro (High)",
-                        (1_000_000, 0, 1_000_000),
-                    )
-                },
-            )
-            .gen(
-                2,
-                GenBlobSpec {
-                    model_cost: Some(0.25),
-                    dur_secs: 1,
-                    ttft_nanos: 200_000_000,
-                    ..gen_spec(2, 101, "native-billed", "Native Billed", (1_000, 0, 100))
-                },
-            );
-
-        seed_pricing_json(
-            &home.join(".cache/agy-statusline"),
-            r#"{"fetched_at":0,"models":{"custom-pro":{"input_per_mtok":2.0,"cache_read_per_mtok":0.2,"output_per_mtok":8.0}}}"#,
-        );
-
-        let report = collect_stats_with_tz(home, None, ts as u64, &TimeZoneSpec::utc());
-        assert_eq!(report.windows.all_time.priced_requests, 2);
-        assert!((report.windows.all_time.priced_usd - 10.25).abs() < 1e-6);
-
-        let text = render_ascii(&report);
-        assert!(text.contains("Est. Cost") && text.contains("~$10.25"));
-    }
-
-    #[test]
-    fn days_filter_preserves_20w_weekly_activity() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let uuid = "44444444-4444-4444-8444-444444444444";
-        let now_secs = rfc3339("2026-11-18T12:00:00Z") as u64;
-        let old_secs = rfc3339("2026-11-03T12:00:00Z");
-
-        ConvDbBuilder::open_in(&home.join(".gemini/antigravity-cli"), uuid)
-            .step(1, old_secs)
-            .gen(
-                1,
-                GenBlobSpec {
-                    dur_secs: 2,
-                    ttft_nanos: 300_000_000,
-                    ..gen_spec(1, 1526, "model-alpha", "Model Alpha", (2_500, 0, 500))
-                },
-            );
-
-        let report = collect_stats_with_tz(home, Some(7), now_secs, &TimeZoneSpec::utc());
-        assert_eq!(
-            (
-                report.filter_days,
-                report.daily.as_slice(),
-                report.models.as_slice()
-            ),
-            (Some(7), &[][..], &[][..])
-        );
-        assert_eq!(report.weekly.len(), 20);
-        let w = &report.weekly[17];
-        assert_eq!(
-            (
-                w.week_start.as_str(),
-                w.week_end.as_str(),
-                w.daily_tokens[1],
-                w.total_tokens
-            ),
-            ("2026-11-02", "2026-11-08", Some(3_000), 3_000)
-        );
-
-        let text = render_ascii(&report);
-        assert!(!text.contains("no activity"), "{text}");
-        assert!(
-            text.contains("Activity (20w): peak 3K on 2026-11-03 (Tue) | Less .. == -- ## ** More"),
-            "{text}"
-        );
-        assert!(
-            text.contains("  Tue  .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. ** .. .."),
-            "{text}"
-        );
-    }
 }

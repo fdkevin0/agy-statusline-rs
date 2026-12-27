@@ -17,7 +17,7 @@ pub(in crate::stats) use conversation::{
 };
 pub use cost_cache::ScanBudget;
 pub(crate) use cost_cache::{
-    estimate_conversation_cost_usd_with_pre_scanned_parent, lookup_cached_conversation_cost,
+    estimate_conversation_cost_detailed, lookup_cached_conversation_cost,
     read_parent_conversation_snapshot_and_turns, ConversationCost, CostCacheLookup, CostCacheMiss,
 };
 pub(crate) use global_cache::STATS_SCAN_CACHE_FILE;
@@ -53,70 +53,6 @@ pub(in crate::stats) use super::model::ScanDiagnostics;
 pub(super) struct ScannedDbData {
     pub(super) turns: Vec<RawTurn>,
     pub(super) diagnostics: ScanDiagnostics,
-}
-
-/// Shared protobuf wire representation of [`DbFileFingerprint`] used by `stats_scan_cache.pb`
-/// and `cost_<uuid>.pb`.
-#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
-pub(super) struct PbDbFingerprint {
-    #[prost(int64, tag = "1")]
-    pub(super) db_mtime_secs: i64,
-    #[prost(uint32, tag = "2")]
-    pub(super) db_mtime_nanos: u32,
-    #[prost(int64, tag = "3")]
-    pub(super) db_ctime_secs: i64,
-    #[prost(uint32, tag = "4")]
-    pub(super) db_ctime_nanos: u32,
-    #[prost(uint64, tag = "5")]
-    pub(super) db_size_bytes: u64,
-    #[prost(uint32, optional, tag = "6")]
-    pub(super) change_counter: Option<u32>,
-    #[prost(int64, tag = "7")]
-    pub(super) wal_mtime_secs: i64,
-    #[prost(uint32, tag = "8")]
-    pub(super) wal_mtime_nanos: u32,
-    #[prost(int64, tag = "9")]
-    pub(super) wal_ctime_secs: i64,
-    #[prost(uint32, tag = "10")]
-    pub(super) wal_ctime_nanos: u32,
-    #[prost(uint64, tag = "11")]
-    pub(super) wal_size_bytes: u64,
-}
-
-impl From<DbFileFingerprint> for PbDbFingerprint {
-    fn from(fp: DbFileFingerprint) -> Self {
-        Self {
-            db_mtime_secs: fp.db_mtime_secs,
-            db_mtime_nanos: fp.db_mtime_nanos,
-            db_ctime_secs: fp.db_ctime_secs,
-            db_ctime_nanos: fp.db_ctime_nanos,
-            db_size_bytes: fp.db_size_bytes,
-            change_counter: fp.change_counter,
-            wal_mtime_secs: fp.wal_mtime_secs,
-            wal_mtime_nanos: fp.wal_mtime_nanos,
-            wal_ctime_secs: fp.wal_ctime_secs,
-            wal_ctime_nanos: fp.wal_ctime_nanos,
-            wal_size_bytes: fp.wal_size_bytes,
-        }
-    }
-}
-
-impl From<PbDbFingerprint> for DbFileFingerprint {
-    fn from(pb: PbDbFingerprint) -> Self {
-        Self {
-            db_mtime_secs: pb.db_mtime_secs,
-            db_mtime_nanos: pb.db_mtime_nanos,
-            db_ctime_secs: pb.db_ctime_secs,
-            db_ctime_nanos: pb.db_ctime_nanos,
-            db_size_bytes: pb.db_size_bytes,
-            change_counter: pb.change_counter,
-            wal_mtime_secs: pb.wal_mtime_secs,
-            wal_mtime_nanos: pb.wal_mtime_nanos,
-            wal_ctime_secs: pb.wal_ctime_secs,
-            wal_ctime_nanos: pb.wal_ctime_nanos,
-            wal_size_bytes: pb.wal_size_bytes,
-        }
-    }
 }
 
 /// String table interner shared by protobuf scan caches to deduplicate repeated model strings.
@@ -239,22 +175,12 @@ pub(super) fn format_local_minute(tz: &TimeZoneSpec, unix_secs: i64) -> String {
     dt.get(..16).unwrap_or(&dt).to_string()
 }
 
-/// Full output of a global SQLite scan including diagnostics and per-DB cache stats.
+/// Full output of a global SQLite scan including diagnostics.
 #[derive(Debug, Clone)]
 pub(crate) struct GlobalScanResult {
     pub(crate) sqlite: SqliteStats,
     pub(crate) events: Vec<UsageEvent>,
     pub(crate) diagnostics: ScanDiagnostics,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read in tests to assert scan cache hit counts")
-    )]
-    pub(crate) cache_hits: usize,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read in tests to assert scan cache miss counts")
-    )]
-    pub(crate) cache_misses: usize,
 }
 
 /// Derives a clean display model group name strictly from AGY metadata without hardcoded models.
@@ -989,12 +915,11 @@ fn scan_missed_targets_parallel(misses: &[(usize, String, &DbTarget)]) -> Vec<Sc
 fn scan_sqlite_targets_indexed(
     targets: &[DbTarget],
     cache_path: Option<&Path>,
-) -> (Vec<Option<ScannedDbData>>, usize, usize) {
+) -> Vec<Option<ScannedDbData>> {
     let mut cache = cache_path.map(global_cache::GlobalStatsCache::load);
     let mut slots: Vec<Option<ScannedDbData>> = vec![None; targets.len()];
     let mut live_keys: HashSet<String> = HashSet::with_capacity(targets.len());
     let mut misses: Vec<(usize, String, &DbTarget)> = Vec::new();
-    let mut cache_hits = 0usize;
 
     for (idx, target) in targets.iter().enumerate() {
         let key = canonical_or_self(&target.path)
@@ -1005,14 +930,12 @@ fn scan_sqlite_targets_indexed(
         if let (Some(c), Some(fp_val)) = (cache.as_ref(), fp) {
             if let Some(hit) = c.matching(&key, fp_val) {
                 slots[idx] = Some(hit.clone());
-                cache_hits += 1;
                 continue;
             }
         }
         misses.push((idx, key, target));
     }
 
-    let cache_misses = misses.len();
     let scanned_misses = scan_missed_targets_parallel(&misses);
     for (slot_idx, key, res_opt) in scanned_misses {
         if let Some((data, verified_fp)) = res_opt {
@@ -1028,20 +951,19 @@ fn scan_sqlite_targets_indexed(
         c.save_if_dirty(path);
     }
 
-    (slots, cache_hits, cache_misses)
+    slots
 }
 
 fn scan_sqlite_targets_with_cache(
     targets: &[DbTarget],
     cache_path: Option<&Path>,
-) -> (Vec<(&'static str, ScannedDbData)>, usize, usize) {
-    let (slots, cache_hits, cache_misses) = scan_sqlite_targets_indexed(targets, cache_path);
-    let results = targets
+) -> Vec<(&'static str, ScannedDbData)> {
+    let slots = scan_sqlite_targets_indexed(targets, cache_path);
+    targets
         .iter()
         .zip(slots)
         .filter_map(|(target, data)| data.map(|d| (target.source, d)))
-        .collect();
-    (results, cache_hits, cache_misses)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1406,8 +1328,7 @@ fn project_sqlite_conversations<'a>(
 }
 
 /// Scans all SQLite conversation DBs across `roots` using an optional explicit per-DB cache path,
-/// returning projected usage events, SQLite speed/TTFT stats, retry/error/compaction diagnostics,
-/// and per-DB cache hit/miss counts.
+/// returning projected usage events, SQLite speed/TTFT stats, and retry/error/compaction diagnostics.
 pub(crate) fn scan_sqlite_conversations_with_cache(
     roots: &[(&'static str, PathBuf)],
     tz: &TimeZoneSpec,
@@ -1415,7 +1336,7 @@ pub(crate) fn scan_sqlite_conversations_with_cache(
     cache_path: Option<&Path>,
 ) -> GlobalScanResult {
     let targets = discover_sqlite_db_targets(roots);
-    let (scanned, cache_hits, cache_misses) = scan_sqlite_targets_with_cache(&targets, cache_path);
+    let scanned = scan_sqlite_targets_with_cache(&targets, cache_path);
     let mut diagnostics = ScanDiagnostics::default();
     for (_, data) in &scanned {
         diagnostics.merge(&data.diagnostics);
@@ -1431,8 +1352,6 @@ pub(crate) fn scan_sqlite_conversations_with_cache(
         sqlite,
         events,
         diagnostics,
-        cache_hits,
-        cache_misses,
     }
 }
 

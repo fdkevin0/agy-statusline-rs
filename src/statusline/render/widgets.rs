@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::agy::db::{OrchestratorPhase, RetryAnomalySummary};
 use crate::agy::protobuf::RetryStatusClass;
+use crate::agy::quota::view::{CreditSeverity, QuotaCapacity, QuotaSeverity, QuotaWindowView};
 use crate::config::layout::{GlyphMode, WidgetId};
-use crate::statusline::metrics::{CreditSeverity, QuotaCapacity, QuotaSeverity, QuotaWindowView};
 use crate::statusline::theme::Palette;
 use crate::statusline::{
     active_subagent_summary, project_display_name, ModelEffort, ResolvedModel, StatuslinePayload,

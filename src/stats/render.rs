@@ -1,6 +1,5 @@
 //! Terminal report and 20-week activity heatmap renderer for `agy-statusline stats`.
 
-use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use jiff::civil::Date;
@@ -14,8 +13,8 @@ use super::metric::{
 use super::query::{group_conversations_by_workspace, update_peak, HeatmapWeek, WEEKDAY_NAMES};
 use super::{
     ConversationListItem, ConversationStatsReport, ConversationStatus, ConversationsViewOptions,
-    DailyUsage, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
-    StatsReport, ACTIVITY_WEEKS,
+    DailyUsage, ModelStats, PeriodSummary, ScanDiagnostics, StatsQuotaReport, StatsReport,
+    ACTIVITY_WEEKS,
 };
 use crate::agy::quota::view::{classify_credit_severity, QuotaSeverity};
 use crate::stats::CreditSeverity;
@@ -473,33 +472,6 @@ pub(super) fn format_quota_source_age(q: &StatsQuotaReport) -> String {
     }
 }
 
-pub(super) fn format_quota_window_brief(
-    pool_name: &str,
-    win: &QuotaWindowReport,
-    is_long_window: bool,
-) -> String {
-    let metric = win.format_remaining();
-    let display_label = if win.label.eq_ignore_ascii_case(pool_name) {
-        if is_long_window {
-            "7d"
-        } else {
-            "5h"
-        }
-    } else if pool_name.eq_ignore_ascii_case("Claude/3P") {
-        win.label.strip_prefix("3p ").unwrap_or(&win.label)
-    } else {
-        win.label.as_str()
-    };
-    let mut out = format!("{display_label} {metric}");
-    if let Some(ref reset) = win.reset_compact {
-        let _ = write!(out, " ({reset})");
-    }
-    if win.show_exhaustion_warning() {
-        out.push_str(" !");
-    }
-    out
-}
-
 fn format_retry_inner(diag: &ScanDiagnostics, ascii: bool, compact: bool) -> Option<String> {
     if diag.retry_count == 0 {
         return None;
@@ -643,7 +615,7 @@ fn write_quota_section<W: Write>(
                     QuotaSeverity::Warn => YELLOW,
                     QuotaSeverity::Ok => GREEN,
                 };
-                Some(ctx.style(code, &format_quota_window_brief(&pool.name, win, is_long)))
+                Some(ctx.style(code, &win.format_pool_brief(&pool.name, is_long, true)))
             })
             .collect();
             (!wins.is_empty())

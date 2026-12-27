@@ -319,28 +319,9 @@ mod tests {
             updated["effortByBase"],
             serde_json::json!({"gemini-4-carbon": "high"})
         );
-    }
-
-    #[test]
-    fn read_orchestrator_settings_projects_minimal_struct_with_bom_and_unrelated_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        write_settings(
-            dir.path(),
-            "\u{feff}{\"trustedWorkspaces\":[\"/a\",\"/b\"],\"orchestrator\":{\"planner\":\" Gemini 4 Carbon (High) \",\"executor\":123}}",
-        );
-
-        assert_eq!(
-            read_orchestrator_settings(dir.path()),
-            Some(orch(Some(role("Gemini 4 Carbon", Some("high"))), None)),
-            "BOM + unrelated keys parsed into RoleSpec"
-        );
 
         write_settings(dir.path(), r#"{"orchestrator":null}"#);
-        assert_eq!(
-            read_orchestrator_settings(dir.path()),
-            None,
-            "null orchestrator yields None"
-        );
+        assert_eq!(read_orchestrator_settings(dir.path()), None);
     }
 
     #[test]

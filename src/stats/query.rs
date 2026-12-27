@@ -15,15 +15,15 @@ use crate::sys::fs::canonical_or_self;
 use crate::sys::git::resolve_vcs_common_dir;
 
 use super::metric::{MetricValue, StatsMetric, UsageCounters};
-use super::pricing::{round_usd_6, PricingCatalog};
+use super::pricing::{round_usd_6, PricingCatalog, SyncMode};
 use super::scan::{
     scan_sqlite_conversations_with_cache, ScanDiagnostics, UsageEvent, UsageSource,
     STATS_SCAN_CACHE_FILE,
 };
 use super::{
-    activity_week_mondays, build_weekly_usage, finalize_models, load_pricing_blocking,
-    ConversationListItem, ConversationStatus, DailyUsage, ModelAccumulator, ModelStats,
-    PeriodSummary, SqliteStats, StatsQuotaReport, StatsReport, WindowSummaries, DAYS_PER_WEEK,
+    activity_week_mondays, build_weekly_usage, finalize_models, ConversationListItem,
+    ConversationStatus, DailyUsage, ModelAccumulator, ModelStats, PeriodSummary, SqliteStats,
+    StatsQuotaReport, StatsReport, WindowSummaries, DAYS_PER_WEEK,
 };
 use crate::agy::db::compute_median;
 use crate::agy::hub::{agy_usage_fallback_for, fetch_or_load_quota_snapshot_with, HubQuotaResult};
@@ -549,7 +549,8 @@ impl StatsDataset {
         now_unix_secs: u64,
         force_quota_refresh: bool,
     ) -> Self {
-        let pricing = load_pricing_blocking(cache_dir, now_unix_secs);
+        let pricing =
+            PricingCatalog::load_effective_in(cache_dir, SyncMode::BlockingIfStale, now_unix_secs);
         let tz = TimeZoneSpec::local();
         let scan_cache_path = cache_dir.map(|dir| dir.join(STATS_SCAN_CACHE_FILE));
         let mut ds = Self::collect_for_roots_with_cache(
@@ -571,17 +572,6 @@ impl StatsDataset {
             .and_then(|res| build_stats_quota_report(res, now_unix_secs));
         }
         ds
-    }
-
-    /// Scans explicit SQLite roots with an explicit timezone and pricing catalog (no disk scan cache).
-    #[cfg(test)]
-    pub(super) fn collect_for_roots(
-        roots: &[(&'static str, PathBuf)],
-        now_unix_secs: u64,
-        tz: &TimeZoneSpec,
-        pricing: &PricingCatalog,
-    ) -> Self {
-        Self::collect_for_roots_with_cache(roots, now_unix_secs, tz, pricing, None)
     }
 
     /// Scans explicit SQLite roots with an explicit timezone, pricing catalog, and optional scan cache path.
@@ -908,7 +898,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::agy::quota::{CreditSeverity, QuotaBucket, QuotaSnapshot, QuotaSource};
+    use crate::agy::quota::view::CreditSeverity;
+    use crate::agy::quota::{QuotaBucket, QuotaSnapshot, QuotaSource};
     use crate::stats::test_util::{day, usage_event};
 
     fn sample_dataset() -> StatsDataset {
@@ -1091,6 +1082,40 @@ mod tests {
             ),
             (0, 0)
         );
+
+        // `--days` filters daily/model tables while preserving the full 20-week activity grid.
+        let old_ds = StatsDataset::for_tests(
+            day("2026-11-18"),
+            "2026-11-18",
+            "UTC",
+            "2026-11-18",
+            Some("2026-11-03".to_string()),
+            SqliteStats::default(),
+            true,
+            false,
+            vec![usage_event(
+                UsageSource::Cli,
+                day("2026-11-03"),
+                "Model Alpha",
+                "model-alpha",
+                (2_500, 0, 0, 500, 0),
+                (None, None, None),
+            )],
+        );
+        let rep = old_ds.to_report_with_metric(Some(7), StatsMetric::Total);
+        assert_eq!(
+            (
+                rep.filter_days,
+                rep.daily.as_slice(),
+                rep.models.as_slice(),
+                rep.weekly.len()
+            ),
+            (Some(7), &[][..], &[][..], 20)
+        );
+        assert_eq!(
+            (rep.weekly[17].daily_tokens[1], rep.weekly[17].total_tokens),
+            (Some(3_000), 3_000)
+        );
     }
 
     #[test]
@@ -1217,8 +1242,6 @@ mod tests {
                 ai_credits: None,
             },
             from_cache: true,
-            live_probe_attempted: false,
-            probe_error: None,
         };
 
         let report = build_stats_quota_report(res, now).unwrap();

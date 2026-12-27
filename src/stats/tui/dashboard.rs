@@ -20,21 +20,23 @@ use super::{
 };
 use crate::agy::quota::view::{classify_credit_severity, QuotaSeverity};
 use crate::stats::metric::{
-    format_grouped_u64, format_pct, format_usd_short, heatmap_level_f64, MetricValue, SortDir,
-    StatsMetric, UsageCounters,
+    format_pct, format_usd_short, heatmap_level_f64, MetricValue, SortDir, StatsMetric,
+    UsageCounters,
 };
 use crate::stats::query::{
     DailySort, HeatmapWeek, ModelScope, RangePreset, SourceFilter, StatsDataset, StatsQuery,
     StatsView, WEEKDAY_NAMES,
 };
 use crate::stats::render::{
-    build_month_header, format_diagnostics_compact, format_quota_source_age,
-    format_quota_window_brief, ASCII_HEATMAP, UNICODE_HEATMAP,
+    build_month_header, format_diagnostics_compact, format_quota_source_age, ASCII_HEATMAP,
+    UNICODE_HEATMAP,
 };
 use crate::stats::{
     CreditSeverity, ModelStats, PeriodSummary, QuotaWindowReport, ScanDiagnostics, StatsQuotaReport,
 };
-use crate::sys::fmt::{format_tokens_string as fmt_tok, sanitize_inline_text, truncate_to_width};
+use crate::sys::fmt::{
+    format_grouped_u64, format_tokens_string as fmt_tok, sanitize_inline_text, truncate_to_width,
+};
 
 const UNICODE_BAR_EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 
@@ -1176,7 +1178,7 @@ fn draw_quota_strip(frame: &mut Frame<'_>, area: Rect, q: &StatsQuotaReport, pal
                     group.push(Span::styled(", ", pal.dim()));
                 }
                 group.push(Span::styled(
-                    format_quota_window_brief(&pool.name, win, is_long),
+                    win.format_pool_brief(&pool.name, is_long, true),
                     quota_win_style(win, pal),
                 ));
             }

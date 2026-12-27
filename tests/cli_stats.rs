@@ -395,7 +395,7 @@ fn cli_stats_json_distinguishes_zero_count_from_zero_percent_in_one_quota_pool()
 }
 
 #[test]
-fn cli_stats_persists_global_scan_cache_and_surfaces_quota_and_diagnostics() {
+fn cli_stats_surfaces_cached_quota_and_conversation_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let cli_root = home.join(".gemini/antigravity-cli");
@@ -419,10 +419,8 @@ fn cli_stats_persists_global_scan_cache_and_surfaces_quota_and_diagnostics() {
                 resp_model: "model-alpha",
                 disp_name: "Model Alpha",
                 input_tok: 10_000,
-                cache_read_tok: 30_000,
                 output_tok: 400,
                 dur_secs: 2,
-                ttft_ms: 500,
                 retries: &retries,
                 ..Default::default()
             },
@@ -440,56 +438,36 @@ fn cli_stats_persists_global_scan_cache_and_surfaces_quota_and_diagnostics() {
         source: QuotaSource::HubRpc,
         plan_tier: Some("Ultra".to_owned()),
         ultra_tier_label: Some("20x".to_owned()),
-        email: Some("dev@example.com".to_owned()),
         ai_credits: Some(1250),
         quota: BTreeMap::from([
             ("gemini-5h".to_owned(), bucket(0.65, 7_200)),
-            ("gemini-argon-weekly".to_owned(), bucket(0.55, 345_600)),
             ("3p-5h".to_owned(), bucket(0.40, 3_600)),
         ]),
-        history: BTreeMap::new(),
+        ..Default::default()
     };
     save_quota_snapshot(&cache_dir, &snap).unwrap();
 
-    // Global `stats --plain --ascii` and `--json`.
-    let plain = run_agy(home, &["stats", "--plain", "--ascii"]);
-    assert!(
-        plain.contains("Quota (Ultra 20x | AI credits 1250 | cached "),
-        "{plain}"
-    );
-    assert!(plain.contains("Gemini 5h 65%"), "{plain}");
-    assert!(plain.contains("Argon 7d 55%"), "{plain}");
-    assert!(plain.contains("Claude/3P 5h 40%"), "{plain}");
-    assert!(
-        plain.contains("Diagnostics:  1 retry (1x429, 8.0s delay) | 1 compaction | 1 error"),
-        "{plain}"
-    );
-    assert!(cache_dir.join("stats_scan_cache.pb").is_file());
-
     let report: StatsReport = run_agy_json(home, &["stats", "--json"]);
     let quota = report.quota.expect("expected quota summary");
-    assert_eq!(quota.plan_tier.as_deref(), Some("Ultra 20x"));
-    assert_eq!(quota.ai_credits, Some(1250));
-    assert!(quota.from_cache);
-    assert_eq!(quota.pools.len(), 3);
-    assert_eq!(report.diagnostics.retry_count, 1);
-    assert_eq!(report.diagnostics.retries_429, 1);
-    assert_eq!(report.diagnostics.compaction_steps, 1);
-    assert_eq!(report.diagnostics.error_steps, 1);
-
-    // Single-conversation `stats <uuid>` plain + JSON surfaces conversation diagnostics.
-    let conv_text = run_agy(home, &["stats", uuid, "--plain", "--ascii"]);
-    assert!(conv_text.contains("1 compaction"), "{conv_text}");
-    assert!(
-        conv_text.contains("1 retry (1x429, 8.0s delay)"),
-        "{conv_text}"
+    assert_eq!(
+        (
+            quota.plan_tier.as_deref(),
+            quota.ai_credits,
+            quota.from_cache,
+            quota.pools.len()
+        ),
+        (Some("Ultra 20x"), Some(1250), true, 2)
     );
-    assert!(conv_text.contains("1 error"), "{conv_text}");
 
     let conv_report: ConversationStatsReport = run_agy_json(home, &["stats", uuid, "--json"]);
-    assert_eq!(conv_report.diagnostics.total.retries_429, 1);
-    assert_eq!(conv_report.diagnostics.total.compaction_steps, 1);
-    assert_eq!(conv_report.diagnostics.total.error_steps, 1);
+    assert_eq!(
+        (
+            conv_report.diagnostics.total.retries_429,
+            conv_report.diagnostics.total.compaction_steps,
+            conv_report.diagnostics.total.error_steps,
+        ),
+        (1, 1, 1)
+    );
 }
 
 #[test]

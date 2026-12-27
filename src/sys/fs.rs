@@ -264,6 +264,30 @@ pub(crate) fn atomic_write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn set_file_mtime(path: &Path, unix_secs: u64) {
+    use std::time::{Duration, UNIX_EPOCH};
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(unix_secs))
+        .unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn bump_file_mtime(path: &Path, secs: u64) {
+    let meta = fs::metadata(path).unwrap();
+    let mtime = meta.modified().unwrap();
+    let file = if meta.is_dir() {
+        fs::File::open(path).unwrap()
+    } else {
+        fs::File::options().write(true).open(path).unwrap()
+    };
+    file.set_modified(mtime + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

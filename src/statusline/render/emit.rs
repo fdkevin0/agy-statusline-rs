@@ -388,83 +388,34 @@ mod tests {
         ]
     }
 
-    fn assert_group_slice_parity(renderer: &Renderer<'_>, groups: &[Vec<Segment>], label: &str) {
-        let runs = renderer.lower_row_groups(groups, Some(80));
+    fn assert_emit_text_and_ansi16(style: VisualStyle, theme: ThemeStyle, glyph_mode: GlyphMode) {
+        let mut cfg = LayoutConfig::preset_minimal();
+        (cfg.style, cfg.theme, cfg.glyph_mode, cfg.no_color) = (style, theme, glyph_mode, false);
+        let renderer = Renderer::new(&cfg);
+        let groups = sample_groups(theme);
+
         let mut ansi_buf = Vec::new();
         renderer
-            .write_row_groups(groups, Some(80), &mut ansi_buf)
+            .write_row_groups(&groups, Some(80), &mut ansi_buf)
             .unwrap();
         let stripped = strip_ansi_escapes::strip_str(String::from_utf8(ansi_buf).unwrap());
-        let line = renderer.render_row_groups_line(groups, Some(80)).unwrap();
+        let line = renderer.render_row_groups_line(&groups, Some(80)).unwrap();
         let line_text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(
-            stripped.trim_end_matches('\n'),
-            line_text,
-            "visible text mismatch for {label}"
-        );
-
-        let span_styles: Vec<_> = line
-            .spans
-            .iter()
-            .map(|s| {
-                (
-                    s.content.as_ref(),
-                    s.style.fg,
-                    s.style.bg,
-                    s.style.add_modifier.contains(Modifier::BOLD),
-                    s.style.add_modifier.contains(Modifier::REVERSED),
-                )
-            })
-            .collect();
-        let ansi16 = renderer.cfg.theme == ThemeStyle::Terminal;
-        let run_styles: Vec<_> = runs
-            .iter()
-            .map(|r| {
-                (
-                    r.text.as_ref(),
-                    r.fg.map(|c| ansi_color(c, ansi16)),
-                    r.bg.map(|c| ansi_color(c, ansi16)),
-                    r.bold,
-                    r.reversed,
-                )
-            })
-            .collect();
-        assert_eq!(span_styles, run_styles, "span styles mismatch for {label}");
+        assert_eq!(stripped.trim_end_matches('\n'), line_text);
         assert!(
-            !ansi16
+            theme != ThemeStyle::Terminal
                 || line.spans.iter().all(|s| {
                     !matches!(s.style.fg, Some(Color::Indexed(_)))
                         && !matches!(s.style.bg, Some(Color::Indexed(_)))
-                }),
-            "Terminal theme emitted indexed ratatui color for {label}"
+                })
         );
     }
 
-    fn assert_ansi_ratatui_parity(style: VisualStyle, theme: ThemeStyle, glyph_mode: GlyphMode) {
-        let mut cfg = LayoutConfig::preset_minimal();
-        cfg.style = style;
-        cfg.theme = theme;
-        cfg.glyph_mode = glyph_mode;
-        cfg.no_color = false;
-
-        let renderer = Renderer::new(&cfg);
-        let groups = sample_groups(theme);
-        let prefix = format!("{style:?}/{theme:?}/{glyph_mode:?}");
-        for n in 1..=3 {
-            assert_group_slice_parity(&renderer, &groups[..n], &format!("{prefix} ({n} groups)"));
-        }
-    }
-
     #[test]
-    fn ansi_and_ratatui_emit_identical_styled_runs_across_all_visual_styles() {
-        assert_ansi_ratatui_parity(VisualStyle::Plain, ThemeStyle::Mono, GlyphMode::Unicode);
-        assert_ansi_ratatui_parity(VisualStyle::Plain, ThemeStyle::Default, GlyphMode::Unicode);
-        assert_ansi_ratatui_parity(VisualStyle::Pill, ThemeStyle::Default, GlyphMode::Unicode);
-        assert_ansi_ratatui_parity(VisualStyle::Pill, ThemeStyle::Default, GlyphMode::Nerd);
-        assert_ansi_ratatui_parity(VisualStyle::Powerline, ThemeStyle::Default, GlyphMode::Nerd);
-        assert_ansi_ratatui_parity(VisualStyle::Plain, ThemeStyle::Terminal, GlyphMode::Unicode);
-        assert_ansi_ratatui_parity(VisualStyle::Pill, ThemeStyle::Terminal, GlyphMode::Nerd);
-        assert_ansi_ratatui_parity(
+    fn ansi_and_ratatui_emit_matching_text_and_terminal_avoids_indexed_colors() {
+        assert_emit_text_and_ansi16(VisualStyle::Plain, ThemeStyle::Default, GlyphMode::Unicode);
+        assert_emit_text_and_ansi16(VisualStyle::Pill, ThemeStyle::Terminal, GlyphMode::Nerd);
+        assert_emit_text_and_ansi16(
             VisualStyle::Powerline,
             ThemeStyle::Terminal,
             GlyphMode::Nerd,

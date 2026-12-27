@@ -7,40 +7,48 @@ use serde::{Deserialize, Serialize};
 use crate::agy::protobuf::{RetryAttemptRecord, RetryStatusClass};
 use crate::agy::quota::is_primary_ai_credits_key;
 pub use crate::agy::quota::view::{
-    CreditView as QuotaCreditReport, QuotaCapacity, QuotaPoolSummary as QuotaPoolReport,
-    QuotaWindowView as QuotaWindowReport,
+    CreditSeverity, CreditView as QuotaCreditReport, QuotaCapacity,
+    QuotaPoolSummary as QuotaPoolReport, QuotaWindowView as QuotaWindowReport,
 };
-pub use crate::agy::quota::CreditSeverity;
 
 /// Aggregated retry, error-step, and compaction-checkpoint diagnostics extracted from SQLite DBs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, prost::Message)]
 pub struct ScanDiagnostics {
     /// Total actionable retry attempts (excluding user cancellations).
     #[serde(default)]
+    #[prost(uint64, tag = "1")]
     pub retry_count: u64,
     /// Actionable retries classified as HTTP 429 / rate limit / quota exhaustion.
     #[serde(default)]
+    #[prost(uint64, tag = "2")]
     pub retries_429: u64,
     /// Actionable retries classified as HTTP 503 / capacity / overloaded.
     #[serde(default)]
+    #[prost(uint64, tag = "3")]
     pub retries_503: u64,
     /// Actionable retries classified as HTTP 500/502/504 upstream errors.
     #[serde(default)]
+    #[prost(uint64, tag = "4")]
     pub retries_5xx: u64,
     /// Actionable retries classified as timeouts.
     #[serde(default)]
+    #[prost(uint64, tag = "5")]
     pub retries_timeout: u64,
     /// All other actionable retries (disconnect, model output, unclassified).
     #[serde(default)]
+    #[prost(uint64, tag = "6")]
     pub retries_other: u64,
     /// Cumulative retry backoff delay in seconds.
     #[serde(default)]
+    #[prost(double, tag = "7")]
     pub total_retry_delay_secs: f64,
     /// Count of own error steps (`steps.step_type == 17`).
     #[serde(default)]
+    #[prost(uint64, tag = "8")]
     pub error_steps: u64,
     /// Count of own compaction checkpoint steps (`steps.step_type == 23`).
     #[serde(default)]
+    #[prost(uint64, tag = "9")]
     pub compaction_steps: u64,
 }
 

@@ -619,7 +619,7 @@ fn spawn_background_pricing_sync() {
 }
 
 /// Fetches `url` using `curl` with bounded connect/total timeouts and response size limit.
-pub(super) fn fetch_models_dev_via_curl(url: &str) -> io::Result<String> {
+fn fetch_models_dev_via_curl(url: &str) -> io::Result<String> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL", "--connect-timeout", "5", "--max-time", "15", url]);
     let out =

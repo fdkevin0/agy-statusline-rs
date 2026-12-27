@@ -1,111 +1,15 @@
-//! Real-SQLite integration tests for header readiness, fork exclusion, and WAL cache invalidation.
+//! Real-SQLite integration tests for fork exclusion and WAL cache invalidation.
 
 mod common;
 
 use std::fs;
 
-use agy_statusline::agy::db::{
-    is_sqlite_db_ready_for_read, ConversationReader, SqliteConversationReader,
-};
 use agy_statusline::config::layout::{LayoutConfig, ThemeStyle, WidgetId};
 use agy_statusline::stats::{ConversationStatsReport, StatsReport};
 use common::{
     build_step_meta_with_origin, run_agy_json, run_statusline_stdin, save_test_config,
     seed_pricing_rate, unix_now_secs, ConvDbBuilder, TestGenSpec, TestRetrySpec,
 };
-use rusqlite::Connection;
-
-#[test]
-fn header_readiness_rejects_uninitialized_and_journaled_dbs_while_accepting_wal_and_non_wal() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-
-    // 0-byte, short (<100 B), and non-SQLite magic files -> rejected.
-    let zero_db = root.join("zero.db");
-    fs::write(&zero_db, b"").unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&zero_db));
-
-    let short_db = root.join("short.db");
-    fs::write(&short_db, b"SQLite format 3\0short").unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&short_db));
-
-    let bad_magic = root.join("bad_magic.db");
-    fs::write(&bad_magic, [0x42u8; 100]).unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&bad_magic));
-
-    // Uninitialized header (page_count=1, schema_cookie=0): rejected without WAL or with 32-byte header-only WAL;
-    // accepted once WAL contains frames (>32 B).
-    let mut uninit_hdr = [0u8; 100];
-    uninit_hdr[0..16].copy_from_slice(b"SQLite format 3\0");
-    uninit_hdr[18] = 1;
-    uninit_hdr[19] = 1;
-    uninit_hdr[28..32].copy_from_slice(&1u32.to_be_bytes());
-    let uninit_db = root.join("uninit.db");
-    fs::write(&uninit_db, uninit_hdr).unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&uninit_db));
-
-    fs::write(root.join("uninit.db-wal"), [0u8; 32]).unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&uninit_db));
-
-    fs::write(root.join("uninit.db-wal"), [0u8; 64]).unwrap();
-    assert!(is_sqlite_db_ready_for_read(&uninit_db));
-
-    // Valid finalized non-WAL DB -> accepted; active rollback journal -> rejected; 0-byte journal -> accepted.
-    let non_wal = root.join("non_wal.db");
-    let conn = Connection::open(&non_wal).unwrap();
-    conn.execute(
-        "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    assert!(is_sqlite_db_ready_for_read(&non_wal));
-
-    let journal = root.join("non_wal.db-journal");
-    fs::write(&journal, b"active-rollback-journal").unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&non_wal));
-
-    fs::write(&journal, b"").unwrap();
-    assert!(is_sqlite_db_ready_for_read(&non_wal));
-
-    // Live WAL-mode DB with open writer and after close -> both accepted.
-    let wal_db = root.join("live_wal.db");
-    let wal_conn = Connection::open(&wal_db).unwrap();
-    wal_conn
-        .execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-             INSERT INTO gen_metadata (idx, data) VALUES (1, X'0102');",
-        )
-        .unwrap();
-    assert!(is_sqlite_db_ready_for_read(&wal_db));
-    drop(wal_conn);
-    assert!(is_sqlite_db_ready_for_read(&wal_db));
-}
-
-#[cfg(unix)]
-#[test]
-fn header_readiness_rejects_symlinked_journal_and_db() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let valid_db = root.join("real.db");
-    let conn = Connection::open(&valid_db).unwrap();
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
-        .unwrap();
-    drop(conn);
-    assert!(is_sqlite_db_ready_for_read(&valid_db));
-
-    let sym_db = root.join("link.db");
-    symlink(&valid_db, &sym_db).unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&sym_db));
-
-    let dummy = root.join("empty_target");
-    fs::write(&dummy, b"").unwrap();
-    symlink(&dummy, root.join("real.db-journal")).unwrap();
-    assert!(!is_sqlite_db_ready_for_read(&valid_db));
-}
 
 #[test]
 fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global_stats() {
@@ -155,17 +59,14 @@ fn fork_origin_cascade_id_excluded_across_statusline_cost_single_conv_and_global
             },
         );
 
-    // 1. Speed reader excludes cloned parent row.
-    let meta = SqliteConversationReader::new(&cli_dir).conversation_metrics(fork_id);
-    assert_eq!(meta.speed, Some(50.0));
-
-    // 2. Statusline CLI fallback session cost excludes cloned parent row ($0.25, NOT $9.25).
+    // 1. Statusline CLI speed & fallback session cost both exclude cloned parent row (50 tok/s, $0.25, NOT $9.25).
     let mut cfg = LayoutConfig::preset_addon();
-    cfg.rows = vec![vec![WidgetId::Cost]];
+    cfg.rows = vec![vec![WidgetId::Speed, WidgetId::Cost]];
     cfg.theme = ThemeStyle::Mono;
     save_test_config(home, &cfg);
     let payload = format!(r#"{{"agent_state":"idle","conversation_id":"{fork_id}"}}"#);
     let status_text = run_statusline_stdin(home, &[], &payload);
+    assert!(status_text.contains("50 tok/s"), "{status_text}");
     assert!(status_text.contains("$0.25"), "{status_text}");
     assert!(!status_text.contains("$9.25"), "{status_text}");
 

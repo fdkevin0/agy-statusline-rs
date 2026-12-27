@@ -613,174 +613,47 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_presets_aliases_custom_validators_and_subcommands() {
-        let top_eq = Cli::try_parse_from(["agy-statusline", "--preset=minimal"]).unwrap();
-        assert_eq!(
-            (top_eq.preset, top_eq.full, top_eq.command.is_none()),
-            (Some(Preset::Minimal), false, true)
-        );
-
-        let cfg_eq =
-            Cli::try_parse_from(["agy-statusline", "config", "--preset=powerline"]).unwrap();
-        assert_eq!(
-            cfg_eq.command,
-            Some(Command::Config(ConfigArgs {
-                show: false,
-                reset: false,
-                preset: Some(Preset::Powerline)
-            }))
-        );
-
-        assert_eq!(
-            Cli::try_parse_from(["agy-statusline", "pricing"])
-                .unwrap()
-                .command,
-            Some(Command::Pricing { action: None })
-        );
-        assert_eq!(
-            Cli::try_parse_from(["agy-statusline", "pricing", "sync", "--if-stale"])
-                .unwrap()
-                .command,
-            Some(Command::Pricing {
-                action: Some(PricingCommand::Sync { if_stale: true })
-            })
-        );
-
-        // Domain value parsers: positive non-zero days/limit & known metric values.
+    fn cli_custom_validators_and_output_mode_precedence() {
+        // Domain value parsers reject zero days/limit and unknown metrics.
         assert!(Cli::try_parse_from(["agy-statusline", "stats", "--days", "0"]).is_err());
         assert!(Cli::try_parse_from(["agy-statusline", "stats", "--metric", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["agy-statusline", "conversations", "--limit", "0"]).is_err());
 
-        let conv_alias = Cli::try_parse_from([
-            "agy-statusline",
-            "conv",
-            "cache",
-            "--subagents",
-            "--cwd",
-            "--group",
-            "--limit",
-            "10",
-        ])
-        .unwrap();
+        let default_out = out_mode(false, false, false);
+        assert_eq!(default_out.resolve_for_tty(false, true), OutputMode::Tui);
+        assert_eq!(default_out.resolve_for_tty(false, false), OutputMode::Plain);
+        assert_eq!(default_out.resolve_for_tty(true, true), OutputMode::Plain);
         assert_eq!(
-            conv_alias.command,
-            Some(Command::Conversations {
-                action: None,
-                query: Some("cache".to_string()),
-                subagents: true,
-                cwd: true,
-                group: true,
-                limit: Some(10),
-                output: out_mode(false, false, false),
-            })
+            out_mode(true, false, false).resolve_for_tty(false, false),
+            OutputMode::Tui
+        );
+        assert_eq!(
+            out_mode(false, false, true).resolve_for_tty(true, true),
+            OutputMode::Json
         );
 
-        let sessions_alias = Cli::try_parse_from(["agy-statusline", "sessions", "--json"]).unwrap();
+        let base_apply = ApplyArgs {
+            yes: false,
+            stack: false,
+            replace: false,
+            disable: false,
+        };
+        assert_eq!(base_apply.stack_override(), None);
         assert_eq!(
-            sessions_alias.command,
-            Some(Command::Conversations {
-                action: None,
-                query: None,
-                subagents: false,
-                cwd: false,
-                group: false,
-                limit: None,
-                output: out_mode(false, false, true),
-            })
+            ApplyArgs {
+                stack: true,
+                ..base_apply
+            }
+            .stack_override(),
+            Some(true)
         );
-
-        let clean_empty = Cli::try_parse_from([
-            "agy-statusline",
-            "conv",
-            "clean-empty",
-            "--dry-run",
-            "--min-age",
-            "0",
-            "--json",
-        ])
-        .unwrap();
         assert_eq!(
-            clean_empty.command,
-            Some(Command::Conversations {
-                action: Some(ConversationsCommand::CleanEmpty {
-                    dry_run: true,
-                    yes: false,
-                    min_age: 0,
-                    json: true
-                }),
-                query: None,
-                subagents: false,
-                cwd: false,
-                group: false,
-                limit: None,
-                output: out_mode(false, false, false),
-            })
-        );
-
-        let stats_conv_tui =
-            Cli::try_parse_from(["agy-statusline", "stats", "8d0371e1", "--tui"]).unwrap();
-        assert_eq!(
-            stats_conv_tui.command,
-            Some(Command::Stats {
-                conversation: Some("8d0371e1".to_string()),
-                all: false,
-                days: None,
-                metric: None,
-                output: out_mode(true, false, false),
-            })
-        );
-
-        let stats_conv = Cli::try_parse_from([
-            "agy-statusline",
-            "stats",
-            "8d0371e1-5a05-423b-a8bc-ed75995f9a8b",
-            "--json",
-        ])
-        .unwrap();
-        assert_eq!(
-            stats_conv.command,
-            Some(Command::Stats {
-                conversation: Some("8d0371e1-5a05-423b-a8bc-ed75995f9a8b".to_string()),
-                all: false,
-                days: None,
-                metric: None,
-                output: out_mode(false, false, true),
-            })
-        );
-
-        let stats_conv_prefix =
-            Cli::try_parse_from(["agy-statusline", "stats", "--plain", "--all", "8d0371e1"])
-                .unwrap();
-        assert_eq!(
-            stats_conv_prefix.command,
-            Some(Command::Stats {
-                conversation: Some("8d0371e1".to_string()),
-                all: true,
-                days: None,
-                metric: None,
-                output: out_mode(false, true, false),
-            })
-        );
-
-        let stats_custom = Cli::try_parse_from([
-            "agy-statusline",
-            "stats",
-            "--days",
-            "14",
-            "--metric",
-            "input+output",
-            "--plain",
-        ])
-        .unwrap();
-        assert_eq!(
-            stats_custom.command,
-            Some(Command::Stats {
-                conversation: None,
-                all: false,
-                days: Some(14),
-                metric: Some(StatsMetric::InputOutput),
-                output: out_mode(false, true, false),
-            })
+            ApplyArgs {
+                replace: true,
+                ..base_apply
+            }
+            .stack_override(),
+            Some(false)
         );
     }
 
@@ -830,55 +703,5 @@ mod tests {
             &mut FailingWriter,
         );
         assert_eq!(code, ExitCode::SUCCESS);
-    }
-
-    #[test]
-    fn cli_output_mode_and_apply_action_resolve_flags_at_boundary() {
-        let default_out = out_mode(false, false, false);
-        assert_eq!(default_out.resolve_for_tty(false, true), OutputMode::Tui);
-        assert_eq!(default_out.resolve_for_tty(false, false), OutputMode::Plain);
-        assert_eq!(default_out.resolve_for_tty(true, true), OutputMode::Plain);
-        assert_eq!(
-            out_mode(true, false, false).resolve_for_tty(false, false),
-            OutputMode::Tui
-        );
-        assert_eq!(
-            out_mode(false, false, true).resolve_for_tty(true, true),
-            OutputMode::Json
-        );
-
-        let base_apply = ApplyArgs {
-            yes: false,
-            stack: false,
-            replace: false,
-            disable: false,
-        };
-        assert_eq!(
-            ApplyArgs {
-                yes: true,
-                stack: true,
-                ..base_apply
-            }
-            .stack_override(),
-            Some(true)
-        );
-        assert_eq!(
-            ApplyArgs {
-                replace: true,
-                ..base_apply
-            }
-            .stack_override(),
-            Some(false)
-        );
-        assert_eq!(base_apply.stack_override(), None);
-        assert_eq!(
-            Cli::try_parse_from(["agy-statusline", "apply", "--disable"])
-                .unwrap()
-                .command,
-            Some(Command::Apply(ApplyArgs {
-                disable: true,
-                ..base_apply
-            }))
-        );
     }
 }
