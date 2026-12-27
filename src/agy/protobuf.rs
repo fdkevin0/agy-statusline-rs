@@ -581,7 +581,7 @@ impl GenMetadataRecord {
     /// satisfy the minimum decode duration and [`MAX_TURN_SPEED_TPS`] bounds.
     pub fn decode_speed_tps(&self) -> Option<f64> {
         let secs = self.decode_secs?;
-        is_sane_decode_speed(self.output_tokens, secs).then(|| (self.output_tokens as f64) / secs)
+        is_sane_decode_speed(self.output_tokens, secs).then_some((self.output_tokens as f64) / secs)
     }
 
     /// Returns completed turn timing/output metrics when speed sanity bounds are satisfied.

@@ -16,7 +16,7 @@ use crate::sys::fmt::{format_grouped_u64, format_tokens_string as fmt_tok};
 /// Computes prompt cache hit percentage in `0.0..=100.0`, or `None` when no prompt tokens exist.
 pub(super) fn cache_hit_pct(input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
     let denom = input.saturating_add(cache_read).saturating_add(cache_write);
-    (denom > 0).then(|| (cache_read as f64) * 100.0 / (denom as f64))
+    (denom > 0).then_some((cache_read as f64) * 100.0 / (denom as f64))
 }
 
 /// Formats an optional percentage (`92.5%` or `-`).
